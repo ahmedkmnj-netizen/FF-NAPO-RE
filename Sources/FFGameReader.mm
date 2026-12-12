@@ -1381,6 +1381,13 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     return out;
 }
 
+// #95: projection target follows the OVERLAY view bounds (portrait when
+// our own app is front, landscape over Free Fire) — the init-time
+// max/min values were always-landscape and broke portrait rebuilds.
+- (void)setScreenW:(float)w h:(float)h {
+    if (w > 1.f && h > 1.f) { _screenW = w; _screenH = h; }
+}
+
 // ============================================================
 // Fl0rk VP-matrix W2S (esp/Core/GameLogic GetViewMatrix/WorldToScreen)
 // ============================================================
