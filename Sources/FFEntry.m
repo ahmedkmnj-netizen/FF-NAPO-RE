@@ -30,6 +30,7 @@
     UIButton *_startBtn;
     UIButton *_stopBtn;
     UIButton *_scanBtn;
+    UIButton *_copyBtn;
     NSMutableArray *_processList;
     NSTimer *_timer;
     CLLocationManager *_locMgr;   // background keep-alive (aim while in game)
@@ -133,6 +134,17 @@
     lt.textColor = [UIColor cyanColor];
     lt.font = [UIFont boldSystemFontOfSize:13];
     [self.view addSubview:lt];
+
+    // COPY ALL — dumps the entire log to the clipboard in one tap
+    _copyBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    _copyBtn.frame = CGRectMake(w - 110, y - 4, 95, 30);
+    [_copyBtn setTitle:@"📋 COPY ALL" forState:UIControlStateNormal];
+    _copyBtn.backgroundColor = [UIColor colorWithWhite:0.18 alpha:1];
+    [_copyBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    _copyBtn.titleLabel.font = [UIFont boldSystemFontOfSize:12];
+    _copyBtn.layer.cornerRadius = 6;
+    [_copyBtn addTarget:self action:@selector(copyLog) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:_copyBtn];
     y += 26;
     
     CGFloat lh = self.view.bounds.size.height - y - 30;
@@ -393,6 +405,17 @@
 // ============================================================
 // LOG
 // ============================================================
+
+- (void)copyLog {
+    NSString *txt = self->_logView.text ?: @"";
+    if (txt.length == 0) {
+        [self log:@"Log is empty" level:@"INFO"];
+        return;
+    }
+    [UIPasteboard generalPasteboard].string = txt;
+    [self log:[NSString stringWithFormat:@"Copied %lu chars of log to clipboard",
+               (unsigned long)txt.length] level:@"OK"];
+}
 
 - (void)log:(NSString *)msg level:(NSString *)level {
     NSDateFormatter *fmt = [NSDateFormatter new];

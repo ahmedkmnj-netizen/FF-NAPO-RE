@@ -1582,8 +1582,16 @@ static BOOL FFVPish(const float *m) {
         }
     }
 
-    [self log:[NSString stringWithFormat:@"Reading %d entities from 0x%llX (%@)",
-                count, entries, isDictionary ? @"Dictionary" : @"List"]];
+    {   // change-only: this line used to fire2×/s and flood the panel
+        static int sLastEntN = -1;
+        static uint64_t sLastEntA = 0;
+        if (count != sLastEntN || entries != sLastEntA) {
+            sLastEntN = count;
+            sLastEntA = entries;
+            [self log:[NSString stringWithFormat:@"Reading %d entities from 0x%llX (%@)",
+                        count, entries, isDictionary ? @"Dictionary" : @"List"]];
+        }
+    }
     _probeNatN = 0;   // refill each tick for calibrate
     uint64_t backupNats[6]; int nBackup = 0;  // dict natives — merged AFTER players
     uint64_t backupEnts[6] = {0, 0, 0, 0, 0, 0};
@@ -1915,9 +1923,15 @@ static BOOL FFVPish(const float *m) {
             fabsf(wp.x) > 2000.f || fabsf(wp.z) > 2000.f ||
             (fabsf(wp.x) < 0.01f && fabsf(wp.y) < 0.01f && fabsf(wp.z) < 0.01f)) {
             skipPos++;
-            if (samples < 2) { samples++;
-                [self log:[NSString stringWithFormat:
-                    @"skip pos: (%.1f,%.1f,%.1f) off=0x%X", wp.x, wp.y, wp.z, _posOffset]];
+            {   // throttled: was 4×/s spam during pos failures
+                static CFAbsoluteTime sSkipLogAt = 0;
+                CFAbsoluteTime tNow = CFAbsoluteTimeGetCurrent();
+                if (samples < 2 || tNow - sSkipLogAt > 15.0) {
+                    samples++;
+                    sSkipLogAt = tNow;
+                    [self log:[NSString stringWithFormat:
+                        @"skip pos: (%.1f,%.1f,%.1f) off=0x%X", wp.x, wp.y, wp.z, _posOffset]];
+                }
             }
             continue;
         }

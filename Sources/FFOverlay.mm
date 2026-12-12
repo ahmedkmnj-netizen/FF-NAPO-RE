@@ -251,13 +251,11 @@ typedef struct {
             [boxP addObject:p];
         }
     }
-    // Throttled diagnostic: proves whether update_data builds boxes
-    static CFAbsoluteTime sBoxLog = 0;
-    static NSInteger sLastN = -1;
-    CFAbsoluteTime nowT = CACurrentMediaTime();
-    if ((NSInteger)boxes.count != sLastN || nowT - sBoxLog > 3.0) {
+    // Diagnostic: log ONLY on change (was3s repeat → spam)
+    static NSInteger sLastN = -1, sLastP = -1;
+    if ((NSInteger)boxes.count != sLastN || (NSInteger)players.count != sLastP) {
         sLastN = (NSInteger)boxes.count;
-        sBoxLog = nowT;
+        sLastP = (NSInteger)players.count;
         FFOLog([NSString stringWithFormat:@"ESP boxes=%lu players=%lu",
                 (unsigned long)boxes.count, (unsigned long)players.count]);
     }
