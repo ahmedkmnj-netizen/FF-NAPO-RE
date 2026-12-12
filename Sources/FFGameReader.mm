@@ -740,28 +740,46 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag,
         float dx = x - _camPos.x, dy = y - _camPos.y, dz = z - _camPos.z;
         return dx * dx + dy * dy + dz * dz <= 2000.f * 2000.f;
     };
-    // Path 1 (world entities): chase Transform -> m_CachedPtr -> native
-    // and read the locked camera offset (same native-Transform class).
-    if (_posOffset > 0) {
+    // Path 1 (world entities): chase Transform -> m_CachedPtr -> native.
+    // run87: entity native position lives at 0xD0/D4/D8 (chase#2
+    // (17.0,12.6,75.5), chase#3 (67.9,11.5,17.0) — W-valid ~120 m from
+    // the camera) while 0x58 — the CAMERA object's offset — reads
+    // (0,0,0) on entity natives. Order: D0 first, locked camera offset
+    // second, then a bounded native-window scan.
+    {
         uint64_t tr = 0, nat = 0;
         [mem read:entity + OFF_ENTITY_TRANSFORM to:&tr size:8];
         if (tr >= 0x100000000ULL && tr <= 0x800000000ULL) {
             [mem read:tr + OFF_MANAGED_CACHED_PTR to:&nat size:8];
             tr0 = tr; nat0 = nat;
             if (nat >= 0x100000000ULL && nat <= 0x800000000ULL) {
-                float fx = 0, fy = 0, fz = 0;
-                rd0 = [mem read:nat + _posOffset to:&fx size:4] ? 1 : 0;
-                if (_posOffZ > 0) [mem read:nat + _posOffZ to:&fz size:4];
-                if (_posOffY > 0) [mem read:nat + _posOffY to:&fy size:4];
-                raw0[0] = fx; raw0[1] = fy; raw0[2] = fz;
-                if (isfinite(fx) && isfinite(fy) && isfinite(fz)) {
-                    if (fy < -200.f || fy > 2000.f) fy = 0.f;
-                    // W gate: reject (0,0,0)/config/pointer junk —
-                    // callers skip pos=0 instead of drawing origin
-                    // boxes (run78 origin-boxes).
-                    if (FFValidTripletW(fx, fy, fz) && distOK(fx, fy, fz)) {
-                        v.x = fx; v.y = fy; v.z = fz;
-                        return v;
+                int tryOff[3] = {0xD0, _posOffset, 0};  // 0 -> scan marker
+                for (int ti = 0; ti < 3; ti++) {
+                    int lo = (ti < 2) ? tryOff[ti] : 0x10;
+                    int hi = (ti < 2) ? tryOff[ti] : 0x160;
+                    if (ti == 1 && tryOff[1] == tryOff[0]) continue;
+                    for (int off = lo; off <= hi; off += 4) {
+                        if (ti == 2 && (off == 0xD0 || off == _posOffset))
+                            continue;
+                        float c3[3] = {0, 0, 0};
+                        BOOL rd = [mem read:nat + (uint64_t)off to:c3 size:12];
+                        if (ti == 0) {
+                            rd0 = rd ? 1 : 0;
+                            raw0[0] = c3[0]; raw0[1] = c3[1]; raw0[2] = c3[2];
+                        }
+                        if (!rd) continue;
+                        if (!isfinite(c3[0]) || !isfinite(c3[1]) ||
+                            !isfinite(c3[2])) continue;
+                        float fy = c3[1];
+                        if (fy < -200.f || fy > 2000.f) fy = 0.f;
+                        // W gate: reject (0,0,0)/config/pointer junk —
+                        // callers skip pos=0 instead of drawing origin
+                        // boxes (run78 origin-boxes).
+                        if (FFValidTripletW(c3[0], fy, c3[2]) &&
+                            distOK(c3[0], fy, c3[2])) {
+                            v.x = c3[0]; v.y = fy; v.z = c3[2];
+                            return v;
+                        }
                     }
                 }
             }
@@ -788,17 +806,22 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag,
             [self log:[NSString stringWithUTF8String:fl2]];
         }
     }
-    // Path 2 (Player/roster layout): inline position @0xD0 — the local
-    // player shows D0:68.5 D4:11.4 D8:17.7 in run81 and lobby avatars
-    // were the same in run73. World entities have no float there, so
-    // this fails safely to zeros.
-    float ix = 0, iy = 0, iz = 0;
-    if ([mem read:entity + 0xD0 to:&ix size:4] &&
-        [mem read:entity + 0xD4 to:&iy size:4] &&
-        [mem read:entity + 0xD8 to:&iz size:4] &&
-        isfinite(ix) && isfinite(iy) && isfinite(iz) &&
-        FFValidTripletW(ix, iy, iz) && distOK(ix, iy, iz)) {
-        v.x = ix; v.y = iy; v.z = iz;
+    // Path 2 (raw object): the LOCAL player's transform pointer is
+    // empty (run85 chase#1 tr=0x0) so Path1 never runs for it — its
+    // position sits inline on the raw object (run87 L flt 1A0:68.0
+    // 1A4:11.4 1A8:15.9; run81 showed the same values at 0xD0).
+    // Scan the raw window; W + distance gates reject junk.
+    for (int off = 0x10; off <= 0x3F4; off += 4) {
+        float c3[3] = {0, 0, 0};
+        if (![mem read:entity + (uint64_t)off to:c3 size:12]) continue;
+        if (!isfinite(c3[0]) || !isfinite(c3[1]) || !isfinite(c3[2]))
+            continue;
+        float fy = c3[1];
+        if (fy < -200.f || fy > 2000.f) fy = 0.f;
+        if (FFValidTripletW(c3[0], fy, c3[2]) && distOK(c3[0], fy, c3[2])) {
+            v.x = c3[0]; v.y = fy; v.z = c3[2];
+            return v;
+        }
     }
     return v;
 }
@@ -1537,6 +1560,11 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
                         if (wn) { accepted = YES; worldAcc++; fromWorld = YES; }
                         else { klassFail++; continue; }
                     }
+                } else {
+                    // exact Player klass — display fallback when the
+                    // nickname offset is empty (run87 skip name '(nil)'
+                    // killed an hp=100 player)
+                    worldTag = FFKlassName(mem, k) ?: @"Player";
                 }
             }
             uint64_t tr = 0;
@@ -1570,8 +1598,8 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
             }
             FFPlayer *p = [FFPlayer new];
             [p updateFromAddress:entity];
-            if (fromWorld && p.name.length == 0 && worldTag.length)
-                p.name = worldTag;   // klass-name display (kfn path)
+            if (p.name.length == 0 && worldTag.length)
+                p.name = worldTag;   // klass-name display (kfn/exact path)
             if (p.address) { [players addObject:p]; added++; }
         }
     }
