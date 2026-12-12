@@ -49,6 +49,8 @@ typedef struct {
     NSArray<NSValue *>          *_boxesData;
     NSArray<FFPlayer *>         *_boxPlayers;  // parallel snapshot for HP/name
     CALayer                     *_dot;         // diagnostic: proves window visible
+    CALayer                     *_testRect;    // #94 magenta center rect
+    CALayer                     *_testCorner;  // #94 green corner square
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -71,6 +73,17 @@ typedef struct {
                                 CGRectGetMidY(self.bounds) - 3, 6, 6);
         [self.layer addSublayer:_dot];
 
+        // #94 UNMISTAKABLE test pattern (visible = window compositing works):
+        // magenta hollow rect at center + green square top-left.
+        _testRect = [CALayer layer];
+        _testRect.borderColor = [UIColor magentaColor].CGColor;
+        _testRect.borderWidth = 4.0;
+        _testRect.cornerRadius = 6.0;
+        [self.layer addSublayer:_testRect];
+        _testCorner = [CALayer layer];
+        _testCorner.backgroundColor = [UIColor greenColor].CGColor;
+        [self.layer addSublayer:_testCorner];
+
         _linkBoxes = [CADisplayLink displayLinkWithTarget:self selector:@selector(updateBoxes)];
         [_linkBoxes addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
         _linkData = [CADisplayLink displayLinkWithTarget:self selector:@selector(update_data)];
@@ -84,6 +97,9 @@ typedef struct {
     if (self.superview) self.frame = self.superview.bounds;
     _dot.frame = CGRectMake(CGRectGetMidX(self.bounds) - 3,
                             CGRectGetMidY(self.bounds) - 3, 6, 6);
+    _testRect.frame = CGRectMake(CGRectGetMidX(self.bounds) - 150,
+                                 CGRectGetMidY(self.bounds) - 100, 300, 200);
+    _testCorner.frame = CGRectMake(20, 20, 70, 70);
     [self updateBoxes];
 }
 
@@ -98,6 +114,24 @@ typedef struct {
     NSUInteger count = _boxesData.count;
     FFConfig *cfg = [FFConfig shared];
     _dot.hidden = !cfg.espEnabled;
+    _testRect.hidden = !cfg.espEnabled;
+    _testCorner.hidden = !cfg.espEnabled;
+
+    // #94 box coordinate diagnostic (1 per 15 s while boxes exist)
+    if (count > 0) {
+        static CFAbsoluteTime sBoxLogAt = 0;
+        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+        if (now - sBoxLogAt > 15.0) {
+            sBoxLogAt = now;
+            FFESPBox b0;
+            [_boxesData[0] getValue:&b0];
+            FFOLog([NSString stringWithFormat:
+                @"box0=(%.0f,%.0f,%.0f,%.0f) view=%.0fx%.0f n=%lu",
+                b0.x, b0.y, b0.width, b0.height,
+                self.bounds.size.width, self.bounds.size.height,
+                (unsigned long)count]);
+        }
+    }
 
     if (count == 0) {
         for (CALayer *l in _boxLayers)   [l removeFromSuperlayer];
@@ -291,6 +325,17 @@ typedef struct {
 // delegate structure: landscape window + SBS registration)
 // ============================================================
 
+// Fl0rk HUDLandscapeContainerViewController — the window's rootViewController
+// MUST declare landscape: _setInterfaceOrientation: consults it, otherwise
+// the window adopts our portrait app orientation and content lands off-screen.
+@interface FFHUDContainerVC : UIViewController @end
+@implementation FFHUDContainerVC
+- (void)viewDidLoad { [super viewDidLoad]; self.view.backgroundColor = [UIColor clearColor]; }
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskLandscape; }
+- (BOOL)shouldAutorotate { return YES; }
+- (UIInterfaceOrientation)preferredInterfaceOrientationForPresentation { return UIInterfaceOrientationLandscapeRight; }
+@end
+
 @implementation FFOverlay {
     UIWindow *_window;
     FFESPView *_view;
@@ -333,17 +378,32 @@ typedef struct {
         if (ori != UIInterfaceOrientationLandscapeLeft)
             ori = UIInterfaceOrientationLandscapeRight;
 
-        CGRect sb = UIScreen.mainScreen.bounds;
-        CGFloat W = MAX(sb.size.width, sb.size.height);
-        CGFloat H = MIN(sb.size.width, sb.size.height);
-        CGRect frame = CGRectMake(0, 0, W, H);
+        // ==== Fl0rk EXACT structure (HUDMainApplicationDelegate) ====
+        // landscape container rootViewController + Auto-Layout ESP view +
+        // frame/center → _setInterfaceOrientation: → transform/frame →
+        // makeKeyAndVisible → explicit layout pass → SBS register.
+        FFHUDContainerVC *container = [[FFHUDContainerVC alloc] init];
 
-        self->_window = [[FFSystemWindow alloc] initWithFrame:frame];
-        CGAffineTransform rot = (ori == UIInterfaceOrientationLandscapeLeft)
-            ? CGAffineTransformMakeRotation(-M_PI_2)
-            : CGAffineTransformMakeRotation(M_PI_2);
-        self->_window.transform = rot;
-        self->_window.frame = frame;
+        self->_view = [[FFESPView alloc] initWithFrame:CGRectZero];
+        self->_view.translatesAutoresizingMaskIntoConstraints = NO;
+        self->_view.backgroundColor = [UIColor clearColor];
+        self->_view.opaque = NO;
+        self->_view.userInteractionEnabled = NO;
+        [container.view addSubview:self->_view];
+        [NSLayoutConstraint activateConstraints:@[
+            [self->_view.leadingAnchor constraintEqualToAnchor:container.view.leadingAnchor],
+            [self->_view.trailingAnchor constraintEqualToAnchor:container.view.trailingAnchor],
+            [self->_view.topAnchor constraintEqualToAnchor:container.view.topAnchor],
+            [self->_view.bottomAnchor constraintEqualToAnchor:container.view.bottomAnchor]]];
+
+        self->_window = [[FFSystemWindow alloc] initWithFrame:CGRectZero];
+        [self->_window setRootViewController:container];
+
+        CGRect screenBounds = UIScreen.mainScreen.bounds;
+        if (UIInterfaceOrientationIsLandscape(ori))
+            screenBounds = CGRectMake(0, 0, CGRectGetHeight(screenBounds), CGRectGetWidth(screenBounds));
+        [self->_window setFrame:screenBounds];
+        self->_window.center = CGPointMake(CGRectGetMidX(screenBounds), CGRectGetMidY(screenBounds));
 
         SEL setOrientSel = NSSelectorFromString(@"_setInterfaceOrientation:");
         if ([self->_window respondsToSelector:setOrientSel]) {
@@ -358,19 +418,54 @@ typedef struct {
             }
         }
 
+        if (UIInterfaceOrientationIsLandscape(ori)) {
+            CGAffineTransform rot = (ori == UIInterfaceOrientationLandscapeLeft)
+                ? CGAffineTransformMakeRotation(-M_PI_2)
+                : CGAffineTransformMakeRotation(M_PI_2);
+            self->_window.transform = rot;
+            self->_window.frame = screenBounds;
+        } else {
+            self->_window.transform = CGAffineTransformIdentity;
+            self->_window.frame = screenBounds;
+        }
+        self->_window.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+
         self->_window.windowLevel = 10000010.0;
         self->_window.backgroundColor = [UIColor clearColor];
         self->_window.userInteractionEnabled = NO;
 
-        self->_view = [[FFESPView alloc] initWithFrame:self->_window.bounds];
-        self->_view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        [self->_window addSubview:self->_view];
+        [self->_window setHidden:NO];
+        [self->_window makeKeyAndVisible];
 
-        self->_window.hidden = NO;
+        [container.view setNeedsLayout];
+        [container.view layoutIfNeeded];
+        self->_view.frame = container.view.bounds;
+
         [self registerWithSBS:3];
 
-        FFOLog([NSString stringWithFormat:@"Overlay shown (system window, level=10000010, ori=%ld)",
+        FFOLog([NSString stringWithFormat:@"Overlay shown (Fl0rk structure, level=10000010, ori=%ld)",
                 (long)ori]);
+
+        // #94 one-shot structural dump → next log pinpoints display issues
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            unsigned int ctx = 0;
+            SEL selCtx = NSSelectorFromString(@"_contextId");
+            if (self->_window && [self->_window respondsToSelector:selCtx])
+                ctx = ((unsigned int (*)(id, SEL))objc_msgSend)(self->_window, selCtx);
+            FFOLog([NSString stringWithFormat:
+                @"VIS hid=%d lev=%.0f winF=%@ winB=%@ tf=(%.2f,%.2f) rvc=%d "
+                @"viewF=%@ sup=%p dotSup=%d ctx=%u",
+                self->_window.hidden, self->_window.windowLevel,
+                NSStringFromCGRect(self->_window.frame),
+                NSStringFromCGRect(self->_window.bounds),
+                self->_window.transform.a, self->_window.transform.b,
+                self->_window.rootViewController ? 1 : 0,
+                self->_view ? NSStringFromCGRect(self->_view.frame) : @"nil",
+                self->_view.superview,
+                self->_view ? (self->_view.layer.sublayers.count > 0 ? 1 : 0) : 0,
+                ctx]);
+        });
     });
 }
 

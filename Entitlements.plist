@@ -16,5 +16,15 @@
     <true/>
     <key>platform-application</key>
     <true/>
+    <!-- #94: overlay-over-other-apps. Without these SpringBoard silently
+         ignores registerWindowWithContextID:atLevel: → nothing visible. -->
+    <key>com.apple.springboard.accessibility-window-hosting</key>
+    <true/>
+    <key>com.apple.backboard.client</key>
+    <true/>
+    <key>com.apple.QuartzCore.displayable-context</key>
+    <true/>
+    <key>com.apple.QuartzCore.secure-mode</key>
+    <true/>
 </dict>
 </plist>
