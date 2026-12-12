@@ -66,6 +66,8 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
     uint64_t _vpNat;              // native object holding the VP matrix
     uint32_t _vpOff;              // matrix offset on that native object
     BOOL     _vpOK;               // probe passed → w2s uses Fl0rk formula
+    CFAbsoluteTime _vpNextProbe;  // lazy probe retry clock (5 s)
+    BOOL     _vpFailLogged;       // first-failure log only (no spam)
     float    _vpCur[16];          // per-frame refresh (beginFrameVP)
 }
 
@@ -481,7 +483,8 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
         _camObj = camObj;
         [self log:[NSString stringWithFormat:@"CameraControllerManager: 0x%llX Camera*: 0x%llX",
                     mgr, camObj]];
-        [self probeVP];   // Fl0rk: locate view-proj matrix on camera native
+        // probeVP runs lazily in beginFrameVP (needs a resolved local pos
+        // for the center-of-screen validation — see #93)
     } else {
         _camMgr = 0;
         [self log:@"CameraControllerManager not at Match+0xD8"];
@@ -1381,79 +1384,117 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
 // ============================================================
 // Fl0rk VP-matrix W2S (esp/Core/GameLogic GetViewMatrix/WorldToScreen)
 // ============================================================
-// Perspective-VP signature (Fl0rk WorldToScreen w-row: m3,m7,m11,m15)
+// VP validation v2 (#93): v1 (m11≈±1, m15≈0) matched the PROJECTION
+// matrix P (row3=(0,0,-1,0), m5=f=1.73 — identical every session) and
+// rejected the real VP → w=-z_world<0.5 → every entity culled → boxes=0.
+// Real VP: row3 = -viewZ = unit backward INCLUDING translation (m15≠0);
+// row1 = f·viewRow → |m5|>1.05 proves the focal length is baked in.
 static BOOL FFVPish(const float *m) {
-    return fabsf(m[11]) > 0.9f && fabsf(m[11]) < 1.1f &&
-           fabsf(m[15]) < 0.05f && fabsf(m[3])  < 0.05f && fabsf(m[7]) < 0.05f &&
-           m[0] > 0.1f && m[0] < 8.f && m[5] > 0.1f && m[5] < 8.f;
+    float r3 = m[3] * m[3] + m[7] * m[7] + m[11] * m[11];
+    if (r3 < 0.8f || r3 > 1.2f) return NO;                  // unit backward row
+    if (!(fabsf(m[15]) > 0.01f || fabsf(m[12]) > 0.01f ||
+          fabsf(m[13]) > 0.01f)) return NO;                 // pure P has none
+    if (!(fabsf(m[0]) > 0.05f && fabsf(m[0]) < 10.f &&
+          fabsf(m[5]) > 0.05f && fabsf(m[5]) < 10.f)) return NO;
+    if (!(fabsf(m[5]) > 1.05f || fabsf(m[0]) > 1.05f)) return NO;  // focal proof
+    return YES;
 }
 
 - (void)probeVP {
     _vpOK = NO; _vpNat = 0;
     FFMemory *mem = [FFMemory shared];
 
-    // (1) Fl0rk EXACT path (GameLogic.mm GetViewMatrix):
-    //     cameraMain = CameraControllerManager +0x18 → +0x10 native → +0xD8
+    // Empirical check: the TPS camera frames the local player, so a real
+    // VP must project the local head near the screen center. This alone
+    // rejects P (w<0.5 → off-screen) and view-only matrices.
+    float lx = _localPos[0], ly = _localPos[1] + 1.6f, lz = _localPos[2];
+    auto usable = [&](const float *m) -> BOOL {
+        if (!FFVPish(m)) return NO;
+        float w = m[3] * lx + m[7] * ly + m[11] * lz + m[15];
+        if (w < 0.5f) return NO;
+        float sx = _screenW * 0.5f +
+                   (m[0]*lx + m[4]*ly + m[8]*lz + m[12]) / w * (_screenW * 0.5f);
+        float sy = _screenH * 0.5f -
+                   (m[1]*lx + m[5]*ly + m[9]*lz + m[13]) / w * (_screenH * 0.5f);
+        return isfinite(sx) && isfinite(sy) &&
+               fabsf(sx - _screenW * 0.5f) < _screenW * 0.35f &&
+               fabsf(sy - _screenH * 0.5f) < _screenH * 0.35f;
+    };
+
+    // Candidate natives: (A) Fl0rk chain manager+0x18→+0x10,
+    // (B) managed Camera* → +0x10 (m_CachedPtr)
+    uint64_t natA = 0, natB = 0;
     if (_camMgr >= 0x100000000ULL && _camMgr <= 0x800000000ULL) {
-        uint64_t camMain = 0, nat0 = 0;
+        uint64_t camMain = 0;
         [mem read:_camMgr + 0x18 to:&camMain size:8];
-        if (camMain >= 0x100000000ULL && camMain <= 0x800000000ULL) {
-            [mem read:camMain + 0x10 to:&nat0 size:8];
-            if (nat0 >= 0x100000000ULL && nat0 <= 0x800000000ULL) {
-                float m[16];
-                BOOL ok = YES;
-                for (int i = 0; i < 16; i++) {
-                    if (![mem readFloat:nat0 + 0xD8 + (uint64_t)i * 4 to:&m[i]]) {
-                        ok = NO; break;
-                    }
-                }
-                if (ok && FFVPish(m)) {
-                    _vpNat = nat0;
-                    _vpOff = 0xD8;
-                    _vpOK = YES;
-                    [self log:[NSString stringWithFormat:
-                        @"VP matrix @Fl0rk camMain+0xD8 (m0=%.2f m5=%.2f m11=%.2f m15=%.2f)",
-                        m[0], m[5], m[11], m[15]]];
-                    return;
-                }
+        if (camMain >= 0x100000000ULL && camMain <= 0x800000000ULL)
+            [mem read:camMain + 0x10 to:&natA size:8];
+    }
+    if (_camObj >= 0x100000000ULL && _camObj <= 0x800000000ULL)
+        [mem read:_camObj + 0x10 to:&natB size:8];
+
+    uint64_t nats[2] = {natA, natB};
+    const char *tags[2] = {"camMain", "cam"};
+    uint32_t pref[] = {0xD8, 0xC0, 0x100, 0x110, 0x118, 0x120,
+                       0x128, 0x130, 0x140, 0x150, 0x160, 0x180};
+
+    for (int ni = 0; ni < 2; ni++) {
+        if (nats[ni] < 0x100000000ULL || nats[ni] > 0x800000000ULL) continue;
+        // pass1: preferred offsets (Fl0rk exact +0xD8 first)
+        for (int pi = 0; pi < (int)(sizeof(pref) / sizeof(pref[0])); pi++) {
+            float m[16];
+            BOOL ok = YES;
+            for (int i = 0; i < 16; i++) {
+                if (![mem readFloat:nats[ni] + pref[pi] + (uint64_t)i * 4
+                                 to:&m[i]]) { ok = NO; break; }
+            }
+            if (ok && usable(m)) {
+                _vpNat = nats[ni];
+                _vpOff = pref[pi];
+                _vpOK = YES;
+                [self log:[NSString stringWithFormat:
+                    @"VP matrix @%s+0x%X (m0=%.2f m5=%.2f m11=%.2f m15=%.2f)",
+                    tags[ni], pref[pi], m[0], m[5], m[11], m[15]]];
+                return;
+            }
+        }
+        // pass2: full bounded scan
+        for (uint32_t off = 0x10; off <= 0x3F4; off += 4) {
+            float m[16];
+            BOOL ok = YES;
+            for (int i = 0; i < 16; i++) {
+                if (![mem readFloat:nats[ni] + off + (uint64_t)i * 4
+                                 to:&m[i]]) { ok = NO; break; }
+            }
+            if (ok && usable(m)) {
+                _vpNat = nats[ni];
+                _vpOff = off;
+                _vpOK = YES;
+                [self log:[NSString stringWithFormat:
+                    @"VP matrix @%s+0x%X (m0=%.2f m5=%.2f m11=%.2f m15=%.2f)",
+                    tags[ni], off, m[0], m[5], m[11], m[15]]];
+                return;
             }
         }
     }
-
-    // (2) Fallback: managed Camera* native scan (run90 found +0xC0)
-    if (_camObj < 0x100000000ULL || _camObj > 0x800000000ULL) {
-        [self log:@"VP probe: no camera object"];
-        return;
+    if (!_vpFailLogged) {
+        _vpFailLogged = YES;
+        [self log:@"VP probe: no usable matrix yet (lookAt fallback, will retry)"];
     }
-    uint64_t nat = 0;
-    [mem read:_camObj + 0x10 to:&nat size:8];   // m_CachedPtr
-    if (nat < 0x100000000ULL || nat > 0x800000000ULL) {
-        [self log:[NSString stringWithFormat:@"VP probe: camera native bad (0x%llX)", nat]];
-        return;
-    }
-    for (uint32_t off = 0x10; off <= 0x3F4; off += 4) {
-        float m[16];
-        BOOL ok = YES;
-        for (int i = 0; i < 16; i++) {
-            if (![mem readFloat:nat + off + (uint64_t)i * 4 to:&m[i]]) { ok = NO; break; }
-        }
-        if (!ok) continue;
-        if (FFVPish(m)) {
-            _vpNat = nat;
-            _vpOff = off;
-            _vpOK = YES;
-            [self log:[NSString stringWithFormat:
-                @"VP matrix @cam+0x%X (m0=%.2f m5=%.2f m11=%.2f m15=%.2f)",
-                off, m[0], m[5], m[11], m[15]]];
-            return;
-        }
-    }
-    [self log:[NSString stringWithFormat:
-        @"VP probe: no match on cam native 0x%llX (lookAt fallback)", nat]];
 }
 
 - (void)beginFrameVP {
-    if (!_vpOK || !_vpNat) return;
+    if (!_vpOK) {
+        // Lazy probe: needs a resolved local pos for the center-check;
+        // retry every 5 s until a real VP matrix appears.
+        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+        if (now >= _vpNextProbe) {
+            _vpNextProbe = now + 5.0;
+            if (fabsf(_localPos[0]) > 0.01f || fabsf(_localPos[2]) > 0.01f)
+                [self probeVP];
+        }
+        if (!_vpOK) return;
+    }
     FFMemory *mem = [FFMemory shared];
     float m[16];
     BOOL ok = YES;

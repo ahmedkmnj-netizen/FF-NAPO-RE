@@ -232,11 +232,13 @@ typedef struct {
             if (!isfinite(h.x) || !isfinite(h.y) || !isfinite(f.x) || !isfinite(f.y)) continue;
             if (h.x < -100 || h.x > VW + 100 || h.y < -100 || h.y > VH + 100) continue;
 
+            // Fl0rk has NO minimums: focal≈318px makes a1.6m player only
+            // ~4px tall at140m / ~10px at50m — the old bh<10 gate culled
+            // everyone beyond50m (#93). width = height/2 like Fl0rk.
             float bh = fabsf((float)(f.y - h.y));
-            if (bh < 10) continue;
+            if (bh < 2) continue;
             float bw = bh * 0.5f;
-            if (bw < 20) bw = 20;
-            if (bw > 200) bw = 200;
+            if (bw > 300) bw = 300;
 
             FFESPBox b;
             b.x = (float)(h.x - bw / 2);
