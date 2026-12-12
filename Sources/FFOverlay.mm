@@ -48,6 +48,7 @@ typedef struct {
     CADisplayLink               *_linkData;    // Fl0rk: displayLinkDATA → update_data
     NSArray<NSValue *>          *_boxesData;
     NSArray<FFPlayer *>         *_boxPlayers;  // parallel snapshot for HP/name
+    CALayer                     *_dot;         // diagnostic: proves window visible
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -60,6 +61,16 @@ typedef struct {
         self.backgroundColor = [UIColor clearColor];
         self.opaque = NO;
 
+        // Diagnostic center dot (always drawn when ESP on): if this is
+        // visible over Free Fire the window/hosting works and any missing
+        // boxes are a data problem, not a rendering one.
+        _dot = [CALayer layer];
+        _dot.backgroundColor = [UIColor redColor].CGColor;
+        _dot.cornerRadius = 3.0;
+        _dot.frame = CGRectMake(CGRectGetMidX(self.bounds) - 3,
+                                CGRectGetMidY(self.bounds) - 3, 6, 6);
+        [self.layer addSublayer:_dot];
+
         _linkBoxes = [CADisplayLink displayLinkWithTarget:self selector:@selector(updateBoxes)];
         [_linkBoxes addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
         _linkData = [CADisplayLink displayLinkWithTarget:self selector:@selector(update_data)];
@@ -71,6 +82,8 @@ typedef struct {
 - (void)layoutSubviews {
     [super layoutSubviews];
     if (self.superview) self.frame = self.superview.bounds;
+    _dot.frame = CGRectMake(CGRectGetMidX(self.bounds) - 3,
+                            CGRectGetMidY(self.bounds) - 3, 6, 6);
     [self updateBoxes];
 }
 
@@ -84,6 +97,7 @@ typedef struct {
     if (!self.window) return;
     NSUInteger count = _boxesData.count;
     FFConfig *cfg = [FFConfig shared];
+    _dot.hidden = !cfg.espEnabled;
 
     if (count == 0) {
         for (CALayer *l in _boxLayers)   [l removeFromSuperlayer];
@@ -237,6 +251,17 @@ typedef struct {
             [boxP addObject:p];
         }
     }
+    // Throttled diagnostic: proves whether update_data builds boxes
+    static CFAbsoluteTime sBoxLog = 0;
+    static NSInteger sLastN = -1;
+    CFAbsoluteTime nowT = CACurrentMediaTime();
+    if ((NSInteger)boxes.count != sLastN || nowT - sBoxLog > 3.0) {
+        sLastN = (NSInteger)boxes.count;
+        sBoxLog = nowT;
+        FFOLog([NSString stringWithFormat:@"ESP boxes=%lu players=%lu",
+                (unsigned long)boxes.count, (unsigned long)players.count]);
+    }
+
     _boxPlayers = boxP;
     [self setBoxes:boxes];
 }

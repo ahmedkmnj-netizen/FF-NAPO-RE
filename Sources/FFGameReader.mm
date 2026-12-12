@@ -734,6 +734,92 @@ static BOOL FFValidTripletW(float x, float y, float z);
 static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag,
                         char *out, size_t outSz);
 
+// ============================================================
+// Fl0rk getPositionExt (UnityMath.mm) — hierarchy walk: the flat
+// read at native+off returns (0,0,0) on root transforms because the
+// world position lives in the matrix_list/indices structure and must
+// be composed up the parent chain (TRS). Layout probed once.
+// ============================================================
+- (FFVector3)posExt:(uint64_t)transManaged {
+    FFVector3 bad = {0, 0, 0};
+    FFMemory *mem = [FFMemory shared];
+    static int sMOff = -1;                    // probed native layout (global)
+    uint64_t nat = 0;
+    [mem read:transManaged + OFF_MANAGED_CACHED_PTR to:&nat size:8];
+    if (nat < 0x100000000ULL || nat > 0x800000000ULL) return bad;
+
+    int cand[6] = {0x38, 0x40, 0x30, 0x48, 0x50, 0x28};   // Fl0rk first
+    int nCand = (sMOff > 0) ? 1 : 6;
+    for (int ci = -1; ci < nCand; ci++) {
+        int mo = (ci < 0) ? sMOff : cand[ci];
+        if (mo <= 0) continue;
+        int io = mo + 8;
+        uint64_t matrix = 0, list = 0, idxs = 0;
+        uint32_t index = 0;
+        [mem read:nat + (uint64_t)mo to:&matrix size:8];
+        [mem read:nat + (uint64_t)io to:&index size:4];
+        if (matrix < 0x100000000ULL || matrix > 0x800000000ULL) continue;
+        if (index > 100000) continue;
+        [mem read:matrix + 0x18 to:&list size:8];
+        [mem read:matrix + 0x20 to:&idxs size:8];
+        if (list  < 0x100000000ULL || list  > 0x800000000ULL) continue;
+        if (idxs  < 0x100000000ULL || idxs  > 0x800000000ULL) continue;
+
+        float p4[4] = {0, 0, 0, 0};
+        if (![mem read:list + (uint64_t)48 * index to:p4 size:16]) continue;
+        FFVector3 result = {p4[0], p4[1], p4[2]};
+        int32_t ti = 0;
+        if (![mem read:idxs + (uint64_t)4 * index to:&ti size:4]) continue;
+
+        BOOL ok = YES;
+        int hops = 0;
+        while (ti >= 0 && hops++ < 32) {
+            if (ti > 100000) { ok = NO; break; }
+            float m48[12];
+            if (![mem read:list + (uint64_t)48 * ti to:m48 size:48]) { ok = NO; break; }
+            float px = m48[0], py = m48[1], pz = m48[2];
+            float rx = m48[4], ry = m48[5], rz = m48[6], rw = m48[7];
+            float sx = m48[8], sy = m48[9], sz = m48[10];
+            float qn = rx * rx + ry * ry + rz * rz + rw * rw;
+            if (!(qn > 0.5f && qn < 1.5f)) { ok = NO; break; }  // wrong offset guard
+
+            float scaleX = result.x * sx;
+            float scaleY = result.y * sy;
+            float scaleZ = result.z * sz;
+
+            result.x = px + scaleX +
+                (scaleX * ((ry * ry * -2.0f) - (rz * rz * 2.0f))) +
+                (scaleY * ((rw * rz * -2.0f) - (ry * rx * -2.0f))) +
+                (scaleZ * ((rz * rx * 2.0f) - (rw * ry * -2.0f)));
+            result.y = py + scaleY +
+                (scaleX * ((rx * ry * 2.0f) - (rw * rz * -2.0f))) +
+                (scaleY * ((rz * rz * -2.0f) - (rx * rx * 2.0f))) +
+                (scaleZ * ((rw * rx * -2.0f) - (rz * ry * -2.0f)));
+            result.z = pz + scaleZ +
+                (scaleX * ((rw * ry * -2.0f) - (rx * rz * -2.0f))) +
+                (scaleY * ((ry * rz * 2.0f) - (rw * rx * -2.0f))) +
+                (scaleZ * ((rx * rx * -2.0f) - (ry * ry * 2.0f)));
+
+            int32_t nti = 0;
+            if (![mem read:idxs + (uint64_t)4 * ti to:&nti size:4]) { ok = NO; break; }
+            ti = nti;
+        }
+        if (!ok) continue;
+        if (!isfinite(result.x) || !isfinite(result.y) || !isfinite(result.z)) continue;
+        if (fabsf(result.x) > 2000.f || fabsf(result.z) > 2000.f) continue;
+        if (result.y < -100.f || result.y > 2000.f) continue;
+
+        if (sMOff != mo) {
+            sMOff = mo;
+            [self log:[NSString stringWithFormat:
+                @"posExt layout: nat+0x%X/+0x%X OK (%.1f,%.1f,%.1f)",
+                mo, io, result.x, result.y, result.z]];
+        }
+        return result;
+    }
+    return bad;
+}
+
 - (FFVector3)readWorldPos:(uint64_t)entity {
     FFVector3 v = {0, 0, 0};
     if (!entity) return v;
@@ -749,6 +835,20 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag,
         float dx = x - _camPos.x, dy = y - _camPos.y, dz = z - _camPos.z;
         return dx * dx + dy * dy + dz * dz <= 2000.f * 2000.f;
     };
+    // Path 0 (Fl0rk): hierarchy walk via the transform's matrix list —
+    // ground truth. Flat reads below return (0,0,0) on root transforms.
+    {
+        uint64_t trP0 = 0;
+        [mem read:entity + OFF_ENTITY_TRANSFORM to:&trP0 size:8];
+        if (trP0 >= 0x100000000ULL && trP0 <= 0x800000000ULL) {
+            FFVector3 w = [self posExt:trP0];
+            if (!(w.x == 0.f && w.y == 0.f && w.z == 0.f) &&
+                isfinite(w.x) && isfinite(w.y) && isfinite(w.z) &&
+                distOK(w.x, w.y, w.z)) {
+                return w;
+            }
+        }
+    }
     // Path 1 (world entities): chase Transform -> m_CachedPtr -> native.
     // run87: entity native position lives at 0xD0/D4/D8 (chase#2
     // (17.0,12.6,75.5), chase#3 (67.9,11.5,17.0) — W-valid ~120 m from
@@ -1281,20 +1381,56 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
 // ============================================================
 // Fl0rk VP-matrix W2S (esp/Core/GameLogic GetViewMatrix/WorldToScreen)
 // ============================================================
+// Perspective-VP signature (Fl0rk WorldToScreen w-row: m3,m7,m11,m15)
+static BOOL FFVPish(const float *m) {
+    return fabsf(m[11]) > 0.9f && fabsf(m[11]) < 1.1f &&
+           fabsf(m[15]) < 0.05f && fabsf(m[3])  < 0.05f && fabsf(m[7]) < 0.05f &&
+           m[0] > 0.1f && m[0] < 8.f && m[5] > 0.1f && m[5] < 8.f;
+}
+
 - (void)probeVP {
     _vpOK = NO; _vpNat = 0;
+    FFMemory *mem = [FFMemory shared];
+
+    // (1) Fl0rk EXACT path (GameLogic.mm GetViewMatrix):
+    //     cameraMain = CameraControllerManager +0x18 → +0x10 native → +0xD8
+    if (_camMgr >= 0x100000000ULL && _camMgr <= 0x800000000ULL) {
+        uint64_t camMain = 0, nat0 = 0;
+        [mem read:_camMgr + 0x18 to:&camMain size:8];
+        if (camMain >= 0x100000000ULL && camMain <= 0x800000000ULL) {
+            [mem read:camMain + 0x10 to:&nat0 size:8];
+            if (nat0 >= 0x100000000ULL && nat0 <= 0x800000000ULL) {
+                float m[16];
+                BOOL ok = YES;
+                for (int i = 0; i < 16; i++) {
+                    if (![mem readFloat:nat0 + 0xD8 + (uint64_t)i * 4 to:&m[i]]) {
+                        ok = NO; break;
+                    }
+                }
+                if (ok && FFVPish(m)) {
+                    _vpNat = nat0;
+                    _vpOff = 0xD8;
+                    _vpOK = YES;
+                    [self log:[NSString stringWithFormat:
+                        @"VP matrix @Fl0rk camMain+0xD8 (m0=%.2f m5=%.2f m11=%.2f m15=%.2f)",
+                        m[0], m[5], m[11], m[15]]];
+                    return;
+                }
+            }
+        }
+    }
+
+    // (2) Fallback: managed Camera* native scan (run90 found +0xC0)
     if (_camObj < 0x100000000ULL || _camObj > 0x800000000ULL) {
         [self log:@"VP probe: no camera object"];
         return;
     }
-    FFMemory *mem = [FFMemory shared];
     uint64_t nat = 0;
     [mem read:_camObj + 0x10 to:&nat size:8];   // m_CachedPtr
     if (nat < 0x100000000ULL || nat > 0x800000000ULL) {
         [self log:[NSString stringWithFormat:@"VP probe: camera native bad (0x%llX)", nat]];
         return;
     }
-    // Scan the camera native for a perspective-VP row: w = m3*x + m7*y + m11*z + m15
     for (uint32_t off = 0x10; off <= 0x3F4; off += 4) {
         float m[16];
         BOOL ok = YES;
@@ -1302,9 +1438,7 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
             if (![mem readFloat:nat + off + (uint64_t)i * 4 to:&m[i]]) { ok = NO; break; }
         }
         if (!ok) continue;
-        if (fabsf(m[11]) > 0.9f && fabsf(m[11]) < 1.1f &&
-            fabsf(m[15]) < 0.05f && fabsf(m[3])  < 0.05f && fabsf(m[7]) < 0.05f &&
-            m[0] > 0.1f && m[0] < 8.f && m[5] > 0.1f && m[5] < 8.f) {
+        if (FFVPish(m)) {
             _vpNat = nat;
             _vpOff = off;
             _vpOK = YES;
