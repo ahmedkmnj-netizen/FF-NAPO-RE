@@ -227,7 +227,13 @@
 
 - (void)toggleChanged:(UISwitch *)sender {
     FFConfig *cfg = [FFConfig shared];
-    if (sender == _espSw) cfg.espEnabled = sender.on;
+    if (sender == _espSw) {
+        cfg.espEnabled = sender.on;
+        // ESP ON must guarantee the overlay window exists (Start also
+        // shows it via FFCheat, but toggling ESP alone used to leave
+        // the window uncreated → nothing ever drew).
+        if (sender.on) [[FFOverlay shared] show];
+    }
     if (sender == _aimSw) {
         cfg.aimEnabled = sender.on;
         if (sender.on) [self ensureLocationKeepAlive];

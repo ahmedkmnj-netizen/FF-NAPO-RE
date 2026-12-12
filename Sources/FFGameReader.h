@@ -1,5 +1,6 @@
 #pragma once
 #import <Foundation/Foundation.h>
+#import <CoreGraphics/CoreGraphics.h>
 
 // ============================================================
 // EXPANDED GAME READER — chi tiết hơn từ NAPO-ESP-FF REA
@@ -35,6 +36,12 @@
 
 // Get local player position
 - (void)localPosition:(float *)outPos; // 3 floats
+
+// Fl0rk-style VP-matrix world-to-screen: beginFrameVP refreshes the
+// 16-float matrix (probed once on the camera native); w2sX: uses it
+// when active, otherwise falls back to our lookAt project:.
+- (void)beginFrameVP;
+- (CGPoint)w2sX:(float)x y:(float)y z:(float)z;
 
 @end
 

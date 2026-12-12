@@ -7,165 +7,249 @@
 #endif
 #import <objc/message.h>
 #import <dlfcn.h>
+#import <QuartzCore/QuartzCore.h>
 #import "FFGame.h"
 #import "FFGameReader.h"
 #import "FFConfig.h"
 
-// ============================================================
-// ESP OVERLAY — UIWindow riêng, draw boxes/lines/text
-// Hiển thị CÙNG LÚC với app chính (multi-window)
-// ============================================================
+// Route overlay diagnostics to the UI log (NSLog never reaches the panel)
+static void FFOLog(NSString *msg) {
+    void (^h)(NSString *) = [FFGameReader shared].logHandler;
+    if (h) h(msg);
+    else NSLog(@"%@", msg);
+}
 
-@interface FFOverlayView : UIView
-@property (nonatomic, strong) NSArray *players;
+// ============================================================
+// Fl0rk ESP structure (esp/drawing_view/esp.mm):
+//   ESPBox → NSValue array → CALayer pool, dual CADisplayLink
+//   (update_data builds boxes @60fps, updateBoxes applies).
+// Data pipeline stays ours (resolve/scan/projection fallback).
+// ============================================================
+typedef struct {
+    float x, y, width, height;
+    uint8_t mate;      // 1 = teammate (blue), 0 = enemy (red)
+    uint8_t hasHp;
+    float hpPct;
+} FFESPBox;
+
+@interface FFESPView : UIView
+- (void)setBoxes:(NSArray<NSValue *> *)boxes;
+- (void)updateBoxes;
+- (void)update_data;
 @end
 
-@implementation FFOverlayView
+@implementation FFESPView {
+    NSMutableArray<CALayer *>   *_boxLayers;   // Fl0rk pool: red border 2pt r3
+    NSMutableArray<CALayer *>   *_hpBgLayers;
+    NSMutableArray<CALayer *>   *_hpLayers;
+    NSMutableArray<CATextLayer *> *_nameLayers;
+    CAShapeLayer                *_snapLayer;   // single layer, path rebuilt
+    CADisplayLink               *_linkBoxes;   // Fl0rk: displayLink → updateBoxes
+    CADisplayLink               *_linkData;    // Fl0rk: displayLinkDATA → update_data
+    NSArray<NSValue *>          *_boxesData;
+    NSArray<FFPlayer *>         *_boxPlayers;  // parallel snapshot for HP/name
+}
 
-- (void)drawRect:(CGRect)rect {
-    NSArray *players = self.players;
-    if (!players || players.count == 0) return;
-    
-    CGContextRef ctx = UIGraphicsGetCurrentContext();
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        _boxLayers   = [NSMutableArray array];
+        _hpBgLayers  = [NSMutableArray array];
+        _hpLayers    = [NSMutableArray array];
+        _nameLayers  = [NSMutableArray array];
+        self.backgroundColor = [UIColor clearColor];
+        self.opaque = NO;
+
+        _linkBoxes = [CADisplayLink displayLinkWithTarget:self selector:@selector(updateBoxes)];
+        [_linkBoxes addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+        _linkData = [CADisplayLink displayLinkWithTarget:self selector:@selector(update_data)];
+        [_linkData addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+    }
+    return self;
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    if (self.superview) self.frame = self.superview.bounds;
+    [self updateBoxes];
+}
+
+- (void)setBoxes:(NSArray<NSValue *> *)boxes {
+    _boxesData = [boxes copy];
+    [self updateBoxes];
+}
+
+// ---- Fl0rk updateBoxes: apply CALayer pool (CATransaction no-animate) ----
+- (void)updateBoxes {
+    if (!self.window) return;
+    NSUInteger count = _boxesData.count;
     FFConfig *cfg = [FFConfig shared];
-    CGRect screen = self.bounds;   // window is landscape — cull against IT,
-                                  // not UIScreen (which may be portrait)
-    CGPoint center = CGPointMake(screen.size.width / 2, screen.size.height / 2);
-    
-    for (FFPlayer *p in players) {
-        if (!p.alive) continue;
-        
-        // Skip if off-screen
-        if (p.headScreenX < -100 || p.headScreenX > screen.size.width + 100) continue;
-        if (p.headScreenY < -100 || p.headScreenY > screen.size.height + 100) continue;
-        
-        // Color: red = enemy, blue = teammate
-        UIColor *boxColor = p.isTeammate ? [UIColor blueColor] : [UIColor redColor];
-        UIColor *textColor = [UIColor whiteColor];
-        
-        // --- BOX ---
-        if (cfg.espBoxes) {
-            float boxW = p.screenHeight * 0.5;
-            if (boxW < 20) boxW = 20;
-            if (boxW > 200) boxW = 200;
-            
-            float x1 = p.headScreenX - boxW / 2;
-            float y1 = p.headScreenY;
-            float x2 = p.headScreenX + boxW / 2;
-            float y2 = p.feetScreenY;
-            
-            if (y2 - y1 < 10) continue;
-            
-            // Box border
-            [boxColor setStroke];
-            CGContextSetLineWidth(ctx, 1.5);
-            CGContextStrokeRect(ctx, CGRectMake(x1, y1, x2 - x1, y2 - y1));
-            
-            // Corner accents
-            CGFloat cornerLen = MIN((x2-x1), (y2-y1)) * 0.2;
-            CGContextSetLineWidth(ctx, 2.5);
-            CGContextMoveToPoint(ctx, x1, y1 + cornerLen); CGContextAddLineToPoint(ctx, x1, y1); CGContextAddLineToPoint(ctx, x1 + cornerLen, y1);
-            CGContextMoveToPoint(ctx, x2 - cornerLen, y1); CGContextAddLineToPoint(ctx, x2, y1); CGContextAddLineToPoint(ctx, x2, y1 + cornerLen);
-            CGContextMoveToPoint(ctx, x1, y2 - cornerLen); CGContextAddLineToPoint(ctx, x1, y2); CGContextAddLineToPoint(ctx, x1 + cornerLen, y2);
-            CGContextMoveToPoint(ctx, x2 - cornerLen, y2); CGContextAddLineToPoint(ctx, x2, y2); CGContextAddLineToPoint(ctx, x2, y2 - cornerLen);
-            CGContextStrokePath(ctx);
+
+    if (count == 0) {
+        for (CALayer *l in _boxLayers)   [l removeFromSuperlayer];
+        for (CALayer *l in _hpBgLayers)  [l removeFromSuperlayer];
+        for (CALayer *l in _hpLayers)    [l removeFromSuperlayer];
+        for (CATextLayer *l in _nameLayers) [l removeFromSuperlayer];
+        [_boxLayers removeAllObjects];
+        [_hpBgLayers removeAllObjects];
+        [_hpLayers removeAllObjects];
+        [_nameLayers removeAllObjects];
+        _snapLayer.hidden = YES;
+        return;
+    }
+
+    // --- box borders (Fl0rk: border 2pt, radius 3) ---
+    while (_boxLayers.count < count) {
+        CALayer *l = [CALayer layer];
+        l.borderWidth = 2.0;
+        l.cornerRadius = 3.0;
+        [self.layer addSublayer:l];
+        [_boxLayers addObject:l];
+    }
+    // --- health bars ---
+    while (_hpBgLayers.count < count) {
+        CALayer *bg = [CALayer layer];
+        bg.backgroundColor = [UIColor colorWithWhite:0 alpha:0.5].CGColor;
+        [self.layer addSublayer:bg];
+        [_hpBgLayers addObject:bg];
+        CALayer *fill = [CALayer layer];
+        [self.layer addSublayer:fill];
+        [_hpLayers addObject:fill];
+    }
+    // --- names ---
+    while (_nameLayers.count < count) {
+        CATextLayer *t = [CATextLayer layer];
+        t.fontSize = 10;
+        t.font = (__bridge CFTypeRef)[UIFont boldSystemFontOfSize:10];
+        t.foregroundColor = [UIColor whiteColor].CGColor;
+        t.alignmentMode = kCAAlignmentCenter;
+        t.contentsScale = [UIScreen mainScreen].scale;
+        [self.layer addSublayer:t];
+        [_nameLayers addObject:t];
+    }
+    // --- snapline (single layer) ---
+    if (!_snapLayer) {
+        _snapLayer = [CAShapeLayer layer];
+        _snapLayer.strokeColor = [UIColor colorWithRed:1 green:0.2 blue:0.2 alpha:0.7].CGColor;
+        _snapLayer.lineWidth = 1.5;
+        _snapLayer.fillColor = [UIColor clearColor].CGColor;
+        [self.layer addSublayer:_snapLayer];
+    }
+
+    CGFloat VW = self.bounds.size.width, VH = self.bounds.size.height;
+    UIBezierPath *snapPath = cfg.espSnapline ? [UIBezierPath bezierPath] : nil;
+
+    for (NSUInteger i = 0; i < _boxLayers.count; i++) {
+        CALayer *bl = _boxLayers[i];
+        if (i >= count) { bl.hidden = YES; continue; }
+
+        FFESPBox b;
+        [_boxesData[i] getValue:&b];
+        FFPlayer *p = (i < _boxPlayers.count) ? _boxPlayers[i] : nil;
+
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        bl.hidden = NO;
+        bl.frame = CGRectMake(b.x, b.y, b.width, b.height);
+        bl.borderColor = b.mate
+            ? [UIColor colorWithRed:0 green:0.45 blue:1 alpha:0.85].CGColor
+            : [UIColor colorWithRed:1 green:0 blue:0 alpha:0.85].CGColor;
+
+        // health bar (left of box)
+        CALayer *hbg = _hpBgLayers[i], *hfl = _hpLayers[i];
+        BOOL hpOn = cfg.espHealth && p && b.hasHp;
+        hbg.hidden = !hpOn;
+        hfl.hidden = !hpOn;
+        if (hpOn) {
+            CGFloat bx = b.x - 8, bw = 4;
+            hbg.frame = CGRectMake(bx, b.y, bw, b.height);
+            CGFloat fh = b.height * b.hpPct;
+            hfl.frame = CGRectMake(bx, b.y + b.height - fh, bw, fh);
+            hfl.backgroundColor = (b.hpPct > 0.5f ? [UIColor greenColor] :
+                                   b.hpPct > 0.25f ? [UIColor yellowColor] :
+                                   [UIColor redColor]).CGColor;
         }
-        
-        // --- HEALTH BAR ---
-        if (cfg.espHealth && p.maxHp > 0) {
-            float pct = (float)p.hp / p.maxHp;
-            if (pct > 1) pct = 1;
-            float barH = (p.feetScreenY - p.headScreenY) * pct;
-            
-            UIColor *hpColor = pct > 0.5 ? [UIColor greenColor] :
-                              pct > 0.25 ? [UIColor yellowColor] : [UIColor redColor];
-            
-            // Background
-            [[UIColor colorWithWhite:0 alpha:0.5] setFill];
-            CGContextFillRect(ctx, CGRectMake(p.headScreenX - 25, p.headScreenY, 5, p.feetScreenY - p.headScreenY));
-            
-            // Fill
-            [hpColor setFill];
-            CGContextFillRect(ctx, CGRectMake(p.headScreenX - 25, p.feetScreenY - barH, 5, barH));
+
+        // name (above box)
+        CATextLayer *nl = _nameLayers[i];
+        BOOL nameOn = cfg.espName && p.name.length > 0;
+        nl.hidden = !nameOn;
+        if (nameOn) {
+            nl.string = p.name;
+            nl.frame = CGRectMake(b.x - 30, b.y - 14, b.width + 60, 13);
         }
-        
-        // --- NAME ---
-        if (cfg.espName && p.name.length > 0) {
-            NSDictionary *attrs = @{
-                NSFontAttributeName: [UIFont boldSystemFontOfSize:11],
-                NSForegroundColorAttributeName: textColor
-            };
-            CGSize textSize = [p.name sizeWithAttributes:attrs];
-            CGPoint textPos = CGPointMake(p.headScreenX - textSize.width / 2, p.headScreenY - textSize.height - 4);
-            
-            // Background
-            [[UIColor colorWithWhite:0 alpha:0.6] setFill];
-            CGContextFillRect(ctx, CGRectMake(textPos.x - 3, textPos.y - 1, textSize.width + 6, textSize.height + 2));
-            
-            [p.name drawAtPoint:textPos withAttributes:attrs];
+
+        // snapline: screen bottom-center → box bottom-center
+        if (snapPath) {
+            [snapPath moveToPoint:CGPointMake(VW / 2, VH)];
+            [snapPath addLineToPoint:CGPointMake(b.x + b.width / 2, b.y + b.height)];
         }
-        
-        // --- DISTANCE ---
-        if (cfg.espDistance) {
-            NSString *dist = [NSString stringWithFormat:@"%.0fm", p.distance];
-            NSDictionary *dAttrs = @{
-                NSFontAttributeName: [UIFont monospacedDigitSystemFontOfSize:10 weight:UIFontWeightMedium],
-                NSForegroundColorAttributeName: [UIColor cyanColor]
-            };
-            CGPoint dPos = CGPointMake(p.headScreenX - 15, p.feetScreenY + 4);
-            
-            [[UIColor colorWithWhite:0 alpha:0.5] setFill];
-            CGSize dSize = [dist sizeWithAttributes:dAttrs];
-            CGContextFillRect(ctx, CGRectMake(dPos.x - 2, dPos.y - 1, dSize.width + 4, dSize.height + 2));
-            
-            [dist drawAtPoint:dPos withAttributes:dAttrs];
-        }
-        
-        // --- SNAPLINE ---
-        if (cfg.espSnapline) {
-            [[UIColor colorWithWhite:1 alpha:0.25] setStroke];
-            CGContextSetLineWidth(ctx, 0.8);
-            CGContextMoveToPoint(ctx, center.x, screen.size.height);
-            CGContextAddLineToPoint(ctx, p.feetScreenX, p.feetScreenY);
-            CGContextStrokePath(ctx);
-        }
-        
-        // --- SKELETON (head-chest-body) ---
-        if (cfg.espSkeleton) {
-            [boxColor setStroke];
-            CGContextSetLineWidth(ctx, 1);
-            CGContextMoveToPoint(ctx, p.headScreenX, p.headScreenY);
-            CGContextAddLineToPoint(ctx, (p.headScreen.x+p.feetScreen.x)/2, (p.headScreen.y+p.feetScreen.y)/2);
-            CGContextAddLineToPoint(ctx, p.feetScreenX, p.feetScreenY);
-            CGContextStrokePath(ctx);
+        [CATransaction commit];
+    }
+
+    if (cfg.espSnapline && snapPath) {
+        _snapLayer.hidden = NO;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        _snapLayer.path = snapPath.CGPath;
+        [CATransaction commit];
+    } else {
+        _snapLayer.hidden = YES;
+    }
+}
+
+// ---- Fl0rk update_data: build box array every frame ----
+- (void)update_data {
+    FFConfig *cfg = [FFConfig shared];
+    NSArray<FFPlayer *> *players = [FFGame shared].players;
+    FFGameReader *reader = [FFGameReader shared];
+    [reader beginFrameVP];                       // refresh VP matrix (if probed)
+
+    NSMutableArray<NSValue *> *boxes = [NSMutableArray arrayWithCapacity:16];
+    NSMutableArray<FFPlayer *> *boxP  = [NSMutableArray arrayWithCapacity:16];
+
+    CGFloat VW = self.bounds.size.width, VH = self.bounds.size.height;
+    if (cfg.espEnabled && players.count) {
+        for (FFPlayer *p in players) {
+            if (!p.alive) continue;
+            // W2S: Fl0rk VP matrix when available, else our lookAt project:
+            CGPoint h = [reader w2sX:p.headPos.x y:p.headPos.y z:p.headPos.z];
+            CGPoint f = [reader w2sX:p.worldPos.x y:p.worldPos.y z:p.worldPos.z];
+            if (!isfinite(h.x) || !isfinite(h.y) || !isfinite(f.x) || !isfinite(f.y)) continue;
+            if (h.x < -100 || h.x > VW + 100 || h.y < -100 || h.y > VH + 100) continue;
+
+            float bh = fabsf((float)(f.y - h.y));
+            if (bh < 10) continue;
+            float bw = bh * 0.5f;
+            if (bw < 20) bw = 20;
+            if (bw > 200) bw = 200;
+
+            FFESPBox b;
+            b.x = (float)(h.x - bw / 2);
+            b.y = (float)h.y;
+            b.width = bw;
+            b.height = bh;
+            b.mate = p.isTeammate ? 1 : 0;
+            b.hasHp = (p.maxHp > 0) ? 1 : 0;
+            b.hpPct = p.maxHp > 0 ? MIN(1.f, (float)p.hp / (float)p.maxHp) : 0.f;
+
+            [boxes addObject:[NSValue valueWithBytes:&b objCType:@encode(FFESPBox)]];
+            [boxP addObject:p];
         }
     }
-    
-    // --- CROSSHAIR ---
-    [[UIColor whiteColor] setStroke];
-    CGContextSetLineWidth(ctx, 1);
-    CGContextMoveToPoint(ctx, center.x - 10, center.y);
-    CGContextAddLineToPoint(ctx, center.x - 3, center.y);
-    CGContextMoveToPoint(ctx, center.x + 3, center.y);
-    CGContextAddLineToPoint(ctx, center.x + 10, center.y);
-    CGContextMoveToPoint(ctx, center.x, center.y - 10);
-    CGContextAddLineToPoint(ctx, center.x, center.y - 3);
-    CGContextMoveToPoint(ctx, center.x, center.y + 3);
-    CGContextAddLineToPoint(ctx, center.x, center.y + 10);
-    CGContextStrokePath(ctx);
-    
-    // Center dot
-    [[UIColor redColor] setFill];
-    CGContextFillRect(ctx, CGRectMake(center.x - 1, center.y - 1, 2, 2));
+    _boxPlayers = boxP;
+    [self setBoxes:boxes];
+}
+
+- (void)dealloc {
+    [_linkBoxes invalidate];
+    [_linkData invalidate];
 }
 
 @end
 
 // ============================================================
-// FFSystemWindow — TrollSpeed/Fl0rk system-window trick:
-// UIWindow with _isSystemWindow=YES is composited by the
-// WindowServer ABOVE all apps → ESP visible while Free Fire is
-// foreground (our process stays alive via location background).
+// FFSystemWindow — TrollSpeed/Fl0rk system-window trick
 // ============================================================
 @interface FFSystemWindow : UIWindow
 @end
@@ -178,13 +262,13 @@
 @end
 
 // ============================================================
-// FFOverlay — singleton window manager
+// FFOverlay — singleton window manager (Fl0rk HUDMainApplication
+// delegate structure: landscape window + SBS registration)
 // ============================================================
 
 @implementation FFOverlay {
     UIWindow *_window;
-    FFOverlayView *_view;
-    NSTimer *_drawTimer;
+    FFESPView *_view;
 }
 
 + (instancetype)shared {
@@ -221,18 +305,14 @@
         if (ori == UIInterfaceOrientationUnknown)
             ori = UIApplication.sharedApplication.statusBarOrientation;
 #pragma clang diagnostic pop
-        // Free Fire is landscape-only → default LandscapeRight (Fl0rk fallback)
         if (ori != UIInterfaceOrientationLandscapeLeft)
             ori = UIInterfaceOrientationLandscapeRight;
 
-        // Landscape window dims regardless of how our own app is oriented
         CGRect sb = UIScreen.mainScreen.bounds;
         CGFloat W = MAX(sb.size.width, sb.size.height);
         CGFloat H = MIN(sb.size.width, sb.size.height);
         CGRect frame = CGRectMake(0, 0, W, H);
 
-        // SYSTEM window (TrollSpeed trick) → renders over Free Fire even
-        // when our app is backgrounded. Not made key: no touch stealing.
         self->_window = [[FFSystemWindow alloc] initWithFrame:frame];
         CGAffineTransform rot = (ori == UIInterfaceOrientationLandscapeLeft)
             ? CGAffineTransformMakeRotation(-M_PI_2)
@@ -240,7 +320,6 @@
         self->_window.transform = rot;
         self->_window.frame = frame;
 
-        // private _setInterfaceOrientation: (guarded — Fl0rk parity)
         SEL setOrientSel = NSSelectorFromString(@"_setInterfaceOrientation:");
         if ([self->_window respondsToSelector:setOrientSel]) {
             NSMethodSignature *sig = [self->_window methodSignatureForSelector:setOrientSel];
@@ -254,31 +333,23 @@
             }
         }
 
-        // Fl0rk uses a huge level — SBS registration hosts AT THIS LEVEL
         self->_window.windowLevel = 10000010.0;
         self->_window.backgroundColor = [UIColor clearColor];
-        self->_window.userInteractionEnabled = NO; // passthrough touches
+        self->_window.userInteractionEnabled = NO;
 
-        self->_view = [[FFOverlayView alloc] initWithFrame:self->_window.bounds];
-        self->_view.backgroundColor = [UIColor clearColor];
-        self->_view.opaque = NO;
+        self->_view = [[FFESPView alloc] initWithFrame:self->_window.bounds];
         self->_view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-
         [self->_window addSubview:self->_view];
-        self->_window.hidden = NO;   // visible WITHOUT becoming key
 
-        // *** THE MISSING PIECE (diff vs Fl0rk): register our window's CA
-        // context with SpringBoard so it composites ABOVE Free Fire.
-        // `_isSystemWindow` overrides alone never rendered over the game. ***
+        self->_window.hidden = NO;
         [self registerWithSBS:3];
 
-        NSLog(@"[Overlay] Shown (system window, level=10000010, ori=%ld)", (long)ori);
+        FFOLog([NSString stringWithFormat:@"Overlay shown (system window, level=10000010, ori=%ld)",
+                (long)ori]);
     });
 }
 
-// SBSAccessibilityWindowHostingController — Fl0rk
-// HUDMainApplicationDelegate.mm registerWindowWithContextID:atLevel:.
-// Retries: a fresh window's _contextId can be 0 until first CA commit.
+// SBSAccessibilityWindowHostingController — Fl0rk registerWindowWithContextID:
 - (void)registerWithSBS:(int)attemptsLeft {
     dispatch_async(dispatch_get_main_queue(), ^{
         Class cls = objc_getClass("SBSAccessibilityWindowHostingController");
@@ -288,7 +359,7 @@
             cls = objc_getClass("SBSAccessibilityWindowHostingController");
         }
         if (!cls) {
-            NSLog(@"[Overlay] SBS host class missing");
+            FFOLog(@"SBS host class missing (window only visible in-app)");
             return;
         }
 
@@ -303,7 +374,7 @@
 
         if (ctx != 0 && [host respondsToSelector:selReg]) {
             ((void (*)(id, SEL, unsigned int, double))objc_msgSend)(host, selReg, ctx, lvl);
-            NSLog(@"[Overlay] SBS registered ctx=%u lvl=%.0f", ctx, lvl);
+            FFOLog([NSString stringWithFormat:@"SBS registered ctx=%u lvl=%.0f", ctx, lvl]);
             return;
         }
         if (attemptsLeft > 0 && ctx == 0) {
@@ -313,25 +384,22 @@
             });
             return;
         }
-        NSLog(@"[Overlay] SBS register FAILED ctx=%u sel=%d",
-              ctx, (int)[host respondsToSelector:selReg]);
+        FFOLog([NSString stringWithFormat:@"SBS register FAILED ctx=%u", ctx]);
     });
 }
 
 - (void)hide {
     dispatch_async(dispatch_get_main_queue(), ^{
         self->_window.hidden = YES;
-        [self->_drawTimer invalidate];
-        self->_drawTimer = nil;
-        NSLog(@"[Overlay] Hidden");
+        FFOLog(@"Overlay hidden");
     });
 }
 
 - (void)drawPlayers:(NSArray *)players {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        self->_view.players = players;
-        [self->_view setNeedsDisplay];
-    });
+    // Fl0rk structure: update_data (@60fps) pulls [FFGame shared].players
+    // itself; this method stays for API compat only. Clearing when ESP is
+    // OFF is handled by the cfg.espEnabled gate inside update_data.
+    (void)players;
 }
 
 @end

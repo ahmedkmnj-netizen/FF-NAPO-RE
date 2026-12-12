@@ -62,6 +62,11 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
     uint64_t _playerKlass;        // il2CppClass* of local (== Player klass filter)
     uint64_t _matchObj;           // JMAGGLCNGIG (Match+0x90): holds List<Player>s
     BOOL     _srcLogged;          // per-match player-source stats emitted
+    uint64_t _camObj;             // managed Camera* (VP probe source)
+    uint64_t _vpNat;              // native object holding the VP matrix
+    uint32_t _vpOff;              // matrix offset on that native object
+    BOOL     _vpOK;               // probe passed → w2s uses Fl0rk formula
+    float    _vpCur[16];          // per-frame refresh (beginFrameVP)
 }
 
 + (instancetype)shared {
@@ -473,8 +478,10 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
         _camMgr = mgr;
         uint64_t camObj = 0;
         [mem read:mgr + OFF_CAMMGR_CAMERA to:&camObj size:8];
+        _camObj = camObj;
         [self log:[NSString stringWithFormat:@"CameraControllerManager: 0x%llX Camera*: 0x%llX",
                     mgr, camObj]];
+        [self probeVP];   // Fl0rk: locate view-proj matrix on camera native
     } else {
         _camMgr = 0;
         [self log:@"CameraControllerManager not at Match+0xD8"];
@@ -1269,6 +1276,72 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     out.x = (ndcX + 1.f) * 0.5f * _screenW;
     out.y = (1.f - ndcY) * 0.5f * _screenH;
     return out;
+}
+
+// ============================================================
+// Fl0rk VP-matrix W2S (esp/Core/GameLogic GetViewMatrix/WorldToScreen)
+// ============================================================
+- (void)probeVP {
+    _vpOK = NO; _vpNat = 0;
+    if (_camObj < 0x100000000ULL || _camObj > 0x800000000ULL) {
+        [self log:@"VP probe: no camera object"];
+        return;
+    }
+    FFMemory *mem = [FFMemory shared];
+    uint64_t nat = 0;
+    [mem read:_camObj + 0x10 to:&nat size:8];   // m_CachedPtr
+    if (nat < 0x100000000ULL || nat > 0x800000000ULL) {
+        [self log:[NSString stringWithFormat:@"VP probe: camera native bad (0x%llX)", nat]];
+        return;
+    }
+    // Scan the camera native for a perspective-VP row: w = m3*x + m7*y + m11*z + m15
+    for (uint32_t off = 0x10; off <= 0x3F4; off += 4) {
+        float m[16];
+        BOOL ok = YES;
+        for (int i = 0; i < 16; i++) {
+            if (![mem readFloat:nat + off + (uint64_t)i * 4 to:&m[i]]) { ok = NO; break; }
+        }
+        if (!ok) continue;
+        if (fabsf(m[11]) > 0.9f && fabsf(m[11]) < 1.1f &&
+            fabsf(m[15]) < 0.05f && fabsf(m[3])  < 0.05f && fabsf(m[7]) < 0.05f &&
+            m[0] > 0.1f && m[0] < 8.f && m[5] > 0.1f && m[5] < 8.f) {
+            _vpNat = nat;
+            _vpOff = off;
+            _vpOK = YES;
+            [self log:[NSString stringWithFormat:
+                @"VP matrix @cam+0x%X (m0=%.2f m5=%.2f m11=%.2f m15=%.2f)",
+                off, m[0], m[5], m[11], m[15]]];
+            return;
+        }
+    }
+    [self log:[NSString stringWithFormat:
+        @"VP probe: no match on cam native 0x%llX (lookAt fallback)", nat]];
+}
+
+- (void)beginFrameVP {
+    if (!_vpOK || !_vpNat) return;
+    FFMemory *mem = [FFMemory shared];
+    float m[16];
+    BOOL ok = YES;
+    for (int i = 0; i < 16; i++) {
+        if (![mem readFloat:_vpNat + _vpOff + (uint64_t)i * 4 to:&m[i]]) { ok = NO; break; }
+    }
+    if (ok) memcpy(_vpCur, m, sizeof(_vpCur));
+}
+
+- (CGPoint)w2sX:(float)x y:(float)y z:(float)z {
+    if (_vpOK) {
+        float *m = _vpCur;
+        float w = m[3] * x + m[7] * y + m[11] * z + m[15];
+        if (w < 0.5f) return CGPointMake(-9999, -9999);
+        float sx = _screenW * 0.5f +
+                   (m[0] * x + m[4] * y + m[8] * z + m[12]) / w * (_screenW * 0.5f);
+        float sy = _screenH * 0.5f -
+                   (m[1] * x + m[5] * y + m[9] * z + m[13]) / w * (_screenH * 0.5f);
+        return CGPointMake(sx, sy);
+    }
+    FFVector3 p = {x, y, z};
+    return [self project:p];
 }
 
 // ============================================================

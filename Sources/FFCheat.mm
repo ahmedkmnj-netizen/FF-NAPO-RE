@@ -5,6 +5,7 @@
 #import "FFMemory.h"
 #import "FFConfig.h"
 #import "FFOffsets.h"
+#import <AVFoundation/AVFoundation.h>
 #include <math.h>
 #include <unistd.h>
 
@@ -25,6 +26,55 @@
 @implementation FFCheat {
     NSTimer *_tickTimer;
     NSTimer *_aimTimer;
+    AVAudioPlayer *_keepAudio;   // silent loop = background keep-alive (no dialog)
+}
+
+// ============================================================
+// Silent-audio keep-alive: iOS suspends us the moment the app
+// backgrounds UNLESS a background mode is active — location is
+// aimbot-only by design (#61, no dialog for ESP-only users), so a
+// silent looping WAV with the `audio` background mode keeps the
+// process (and the SBS-hosted overlay) committing frames over Free
+// Fire. MixWithOthers → game audio untouched.
+// ============================================================
+static NSData *FFSilentWAVData(void) {
+    uint32_t sr = 44100, dataLen = 44100, v;
+    uint16_t u;
+    NSMutableData *d = [NSMutableData dataWithCapacity:44 + dataLen];
+    [d appendBytes:"RIFF" length:4];
+    v = 36 + dataLen; [d appendBytes:&v length:4];
+    [d appendBytes:"WAVEfmt " length:8];
+    v = 16;  [d appendBytes:&v length:4];
+    u = 1;   [d appendBytes:&u length:2];     // PCM
+    u = 1;   [d appendBytes:&u length:2];     // mono
+    v = sr;  [d appendBytes:&v length:4];     // 44100 Hz
+    v = sr * 2; [d appendBytes:&v length:4];  // byte rate
+    u = 2;   [d appendBytes:&u length:2];     // block align
+    u = 16;  [d appendBytes:&u length:2];     // bits/sample
+    [d appendBytes:"data" length:4];
+    v = dataLen; [d appendBytes:&v length:4];
+    [d increaseLengthBy:dataLen];             // 0.5 s of silence (zeros)
+    return d;
+}
+
+- (void)startKeepAlive {
+    NSError *err = nil;
+    AVAudioSession *sess = [AVAudioSession sharedInstance];
+    [sess setCategory:AVAudioSessionCategoryPlayback
+          withOptions:AVAudioSessionCategoryOptionMixWithOthers error:&err];
+    [sess setActive:YES error:&err];
+    if (!_keepAudio) {
+        _keepAudio = [[AVAudioPlayer alloc] initWithData:FFSilentWAVData() error:&err];
+        _keepAudio.numberOfLoops = -1;
+    }
+    [_keepAudio play];
+    void (^h)(NSString *) = [FFGameReader shared].logHandler;
+    if (h) h(@"Silent audio keep-alive ON — overlay stays alive over Free Fire");
+}
+
+- (void)stopKeepAlive {
+    [_keepAudio stop];
+    _keepAudio = nil;
 }
 
 + (instancetype)shared {
@@ -58,7 +108,11 @@
     }
 
     _running = YES;
-    
+
+    // Background keep-alive FIRST — without it iOS suspends the app the
+    // moment it backgrounds and the overlay freezes invisible over FF.
+    [self startKeepAlive];
+
     // Show overlay
     [[FFOverlay shared] show];
     
@@ -78,6 +132,7 @@
     _running = NO;
     [_tickTimer invalidate];
     [_aimTimer invalidate];
+    [self stopKeepAlive];
     [[FFOverlay shared] hide];
     NSLog(@"[FFCheat] Stopped");
 }
