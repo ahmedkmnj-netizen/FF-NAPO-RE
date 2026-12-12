@@ -722,12 +722,24 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
 // ============================================================
 // forward decls (defined below the reader helpers)
 static BOOL FFValidTripletW(float x, float y, float z);
+static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag,
+                        char *out, size_t outSz);
 
 - (FFVector3)readWorldPos:(uint64_t)entity {
     FFVector3 v = {0, 0, 0};
     if (!entity) return v;
     FFMemory *mem = [FFMemory shared];
     uint64_t tr0 = 0, nat0 = 0;
+    float raw0[3] = {0, 0, 0};
+    int rd0 = 0;
+    // Once calibrated, a candidate more than 2 km from the camera is
+    // junk (velocity/scale triplets etc.) — same bound the calibrate
+    // distance recount uses.
+    auto distOK = [&](float x, float y, float z) -> bool {
+        if (!_camCalibrated) return true;
+        float dx = x - _camPos.x, dy = y - _camPos.y, dz = z - _camPos.z;
+        return dx * dx + dy * dy + dz * dz <= 2000.f * 2000.f;
+    };
     // Path 1 (world entities): chase Transform -> m_CachedPtr -> native
     // and read the locked camera offset (same native-Transform class).
     if (_posOffset > 0) {
@@ -738,40 +750,54 @@ static BOOL FFValidTripletW(float x, float y, float z);
             tr0 = tr; nat0 = nat;
             if (nat >= 0x100000000ULL && nat <= 0x800000000ULL) {
                 float fx = 0, fy = 0, fz = 0;
-                if ([mem read:nat + _posOffset to:&fx size:4]) {
-                    if (_posOffZ > 0) [mem read:nat + _posOffZ to:&fz size:4];
-                    if (_posOffY > 0) [mem read:nat + _posOffY to:&fy size:4];
-                    if (isfinite(fx) && isfinite(fy) && isfinite(fz)) {
-                        if (fy < -200.f || fy > 2000.f) fy = 0.f;
-                        // W gate: reject (0,0,0)/config/pointer junk —
-                        // callers skip pos=0 instead of drawing origin
-                        // boxes (run78 origin-boxes).
-                        if (FFValidTripletW(fx, fy, fz)) {
-                            v.x = fx; v.y = fy; v.z = fz;
-                            return v;
-                        }
+                rd0 = [mem read:nat + _posOffset to:&fx size:4] ? 1 : 0;
+                if (_posOffZ > 0) [mem read:nat + _posOffZ to:&fz size:4];
+                if (_posOffY > 0) [mem read:nat + _posOffY to:&fy size:4];
+                raw0[0] = fx; raw0[1] = fy; raw0[2] = fz;
+                if (isfinite(fx) && isfinite(fy) && isfinite(fz)) {
+                    if (fy < -200.f || fy > 2000.f) fy = 0.f;
+                    // W gate: reject (0,0,0)/config/pointer junk —
+                    // callers skip pos=0 instead of drawing origin
+                    // boxes (run78 origin-boxes).
+                    if (FFValidTripletW(fx, fy, fz) && distOK(fx, fy, fz)) {
+                        v.x = fx; v.y = fy; v.z = fz;
+                        return v;
                     }
                 }
             }
+        }
+    }
+    // run86 diagnostics: dump BOTH windows the first times Path1 fails
+    // post-calibration — shows where the entity position actually lives
+    // (run85: tr/nat both valid pointers but nat+0x58 read (0,0,0)).
+    static int chaseDiag = 0;
+    if (chaseDiag < 3 && _posOffset > 0) {
+        chaseDiag++;
+        [self log:[NSString stringWithFormat:
+            @"chase#%d: e=0x%llX tr=0x%llX nat=0x%llX off=0x%X rd=%d raw=(%.1f,%.1f,%.1f)",
+            chaseDiag, entity, tr0, nat0, _posOffset, rd0,
+            raw0[0], raw0[1], raw0[2]]];
+        if (tr0) {
+            char fl1[384];
+            FFFloatLine(mem, tr0, "TR flt", fl1, sizeof(fl1));
+            [self log:[NSString stringWithUTF8String:fl1]];
+        }
+        if (nat0) {
+            char fl2[384];
+            FFFloatLine(mem, nat0, "NAT flt", fl2, sizeof(fl2));
+            [self log:[NSString stringWithUTF8String:fl2]];
         }
     }
     // Path 2 (Player/roster layout): inline position @0xD0 — the local
     // player shows D0:68.5 D4:11.4 D8:17.7 in run81 and lobby avatars
     // were the same in run73. World entities have no float there, so
     // this fails safely to zeros.
-    static int chaseDiag = 0;
-    if (chaseDiag < 3) {
-        chaseDiag++;
-        [self log:[NSString stringWithFormat:
-            @"chase#%d: e=0x%llX tr=0x%llX nat=0x%llX off=0x%X v=(%.1f,%.1f,%.1f)",
-            chaseDiag, entity, tr0, nat0, _posOffset, v.x, v.y, v.z]];
-    }
     float ix = 0, iy = 0, iz = 0;
     if ([mem read:entity + 0xD0 to:&ix size:4] &&
         [mem read:entity + 0xD4 to:&iy size:4] &&
         [mem read:entity + 0xD8 to:&iz size:4] &&
         isfinite(ix) && isfinite(iy) && isfinite(iz) &&
-        FFValidTripletW(ix, iy, iz)) {
+        FFValidTripletW(ix, iy, iz) && distOK(ix, iy, iz)) {
         v.x = ix; v.y = iy; v.z = iz;
     }
     return v;
