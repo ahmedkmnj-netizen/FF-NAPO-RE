@@ -727,6 +727,7 @@ static BOOL FFValidTripletW(float x, float y, float z);
     FFVector3 v = {0, 0, 0};
     if (!entity) return v;
     FFMemory *mem = [FFMemory shared];
+    uint64_t tr0 = 0, nat0 = 0;
     // Path 1 (world entities): chase Transform -> m_CachedPtr -> native
     // and read the locked camera offset (same native-Transform class).
     if (_posOffset > 0) {
@@ -734,6 +735,7 @@ static BOOL FFValidTripletW(float x, float y, float z);
         [mem read:entity + OFF_ENTITY_TRANSFORM to:&tr size:8];
         if (tr >= 0x100000000ULL && tr <= 0x800000000ULL) {
             [mem read:tr + OFF_MANAGED_CACHED_PTR to:&nat size:8];
+            tr0 = tr; nat0 = nat;
             if (nat >= 0x100000000ULL && nat <= 0x800000000ULL) {
                 float fx = 0, fy = 0, fz = 0;
                 if ([mem read:nat + _posOffset to:&fx size:4]) {
@@ -757,6 +759,13 @@ static BOOL FFValidTripletW(float x, float y, float z);
     // player shows D0:68.5 D4:11.4 D8:17.7 in run81 and lobby avatars
     // were the same in run73. World entities have no float there, so
     // this fails safely to zeros.
+    static int chaseDiag = 0;
+    if (chaseDiag < 3) {
+        chaseDiag++;
+        [self log:[NSString stringWithFormat:
+            @"chase#%d: e=0x%llX tr=0x%llX nat=0x%llX off=0x%X v=(%.1f,%.1f,%.1f)",
+            chaseDiag, entity, tr0, nat0, _posOffset, v.x, v.y, v.z]];
+    }
     float ix = 0, iy = 0, iz = 0;
     if ([mem read:entity + 0xD0 to:&ix size:4] &&
         [mem read:entity + 0xD4 to:&iy size:4] &&
@@ -847,6 +856,26 @@ static BOOL FFValidTripletW(float x, float y, float z) {
     int big = (fabsf(x) >= 1.f) + (fabsf(y) >= 1.f) + (fabsf(z) >= 1.f);
     if (big < 2) return NO;
     return YES;
+}
+
+// run84: Transform layout has m_LocalRotation (unit quaternion, 16 B)
+// immediately BEFORE m_LocalPosition — a candidate position offset is
+// real iff the 4 floats behind it look like a unit quaternion. run83
+// ctop tied 54/58/5C/60 (sliding windows over the same camera data)
+// and the coupled read picked 0x54: cam=(0.7,138.8,1102.8) — shifted
+// one float; true camera @0x58=(138.8,1102.8,16.4). Quat@0x48 for the
+// real offset = (0.7,<1e-4,<1e-4,0.7) -> |q|^2=0.98 PASS; quat behind
+// 0x54/0x5C/0x60 contain 138.8/1102.8 -> FAIL.
+static BOOL FFQuatBehind(FFMemory *mem, uint64_t base, int off) {
+    if (off < 0x10) return NO;
+    float q[4];
+    if (![mem read:base + (uint64_t)(off - 0x10) to:q size:16]) return NO;
+    float s = 0;
+    for (int i = 0; i < 4; i++) {
+        if (!isfinite(q[i]) || fabsf(q[i]) > 1.01f) return NO;
+        s += q[i] * q[i];
+    }
+    return s >= 0.8f && s <= 1.2f;
 }
 
 // Wide probe: EVERY 4 bytes from 0x10 to 0x1FC (the old 0x10-step list
@@ -980,6 +1009,7 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     // big>=2) on >=2 natives with distinct positions. Pointer-bits
     // (~42000 run77) die on the 5000 bound; config vectors on spread.
     int cBestOff = 0, cBestScore = 0, cBestN = 0;
+    int cCands[8]; int cCandN = 0;   // all best-score offsets (run84)
     int rawBestOff = 0, rawBestN = 0;
     char ctop[160]; int ctn = snprintf(ctop, sizeof(ctop), "ctop:");
     for (int off = FF_PROBE_START; off <= 0x3F4; off += FF_PROBE_STEP) {
@@ -1004,6 +1034,9 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
         int score = validN * 10 + distinctN * 10;
         if (score > cBestScore) {
             cBestScore = score; cBestOff = off; cBestN = validN;
+            cCandN = 0; cCands[cCandN++] = off;
+        } else if (score == cBestScore && score > 0 && cCandN < 8) {
+            cCands[cCandN++] = off;   // keep ties for quat disambiguation
         }
         if (ctn < 130)
             ctn += snprintf(ctop + ctn, sizeof(ctop) - ctn, " %X=%d", off, score);
@@ -1023,19 +1056,27 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
         // scan grabbed the neighbouring window).
         float cam[3] = {0, 0, 0};
         int camOff = 0;
-        if (cBestOff > 0 &&
-            [mem read:camNat + (uint64_t)cBestOff to:cam size:12] &&
+        // run84: ctop ties (54/58/5C/60 all=40) — prefer the offset that
+        // sits behind a unit quaternion (m_LocalRotation @ off-0x10);
+        // the shifted windows fail the quat check.
+        int cPick = cBestOff;
+        for (int i = 0; i < cCandN; i++) {
+            if (FFQuatBehind(mem, camNat, cCands[i])) { cPick = cCands[i]; break; }
+        }
+        if (cPick > 0 &&
+            [mem read:camNat + (uint64_t)cPick to:cam size:12] &&
             FFValidTripletW(cam[0], cam[1], cam[2]) && cam[1] >= 1.f) {
-            camOff = cBestOff;
+            camOff = cPick;
         } else {
-            // Fallback: legacy ascending window scan (states where the
-            // camera layout differs from the chosen entity offset).
-            for (int off = 0x10; off <= 0x3F4 && !camOff; off += 4) {
-                float c[3];
-                if (![mem read:camNat + (uint64_t)off to:c size:12]) continue;
-                // W (spread>=2) + y>=1: rejects config windows like
-                // (0.0, 1.0, -0.2) that passed the old inline check.
-                if (FFValidTripletW(c[0], c[1], c[2]) && c[1] >= 1.f) {
+            // Fallback: ascending window scan — pass 0 requires the quat
+            // (true Transform position), pass 1 accepts any W+y>=1
+            // window (layout variants where rotation isn't at off-0x10).
+            for (int pass = 0; pass < 2 && !camOff; pass++) {
+                for (int off = 0x10; off <= 0x3F4 && !camOff; off += 4) {
+                    float c[3];
+                    if (![mem read:camNat + (uint64_t)off to:c size:12]) continue;
+                    if (!FFValidTripletW(c[0], c[1], c[2]) || c[1] < 1.f) continue;
+                    if (pass == 0 && !FFQuatBehind(mem, camNat, off)) continue;
                     cam[0] = c[0]; cam[1] = c[1]; cam[2] = c[2];
                     camOff = off;
                 }
@@ -1056,7 +1097,7 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
         float sX[6], sZ[6]; int nSeen = 0;
         for (int n = 0; n < _probeNatN; n++) {
             float c3[3];
-            if (![mem read:_probeNats[n] + cBestOff to:c3 size:12]) continue;
+            if (![mem read:_probeNats[n] + camOff to:c3 size:12]) continue;
             if (!FFValidTripletW(c3[0], c3[1], c3[2])) continue;
             float dx = c3[0] - cam[0], dy = c3[1] - cam[1], dz = c3[2] - cam[2];
             if (dx * dx + dy * dy + dz * dz > 2000.f * 2000.f) continue;
