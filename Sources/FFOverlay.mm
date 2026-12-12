@@ -2,6 +2,11 @@
 #ifndef MIN
 #define MIN(a,b) ((a)<(b)?(a):(b))
 #endif
+#ifndef MAX
+#define MAX(a,b) ((a)>(b)?(a):(b))
+#endif
+#import <objc/message.h>
+#import <dlfcn.h>
 #import "FFGame.h"
 #import "FFGameReader.h"
 #import "FFConfig.h"
@@ -23,7 +28,8 @@
     
     CGContextRef ctx = UIGraphicsGetCurrentContext();
     FFConfig *cfg = [FFConfig shared];
-    CGRect screen = [UIScreen mainScreen].bounds;
+    CGRect screen = self.bounds;   // window is landscape — cull against IT,
+                                  // not UIScreen (which may be portrait)
     CGPoint center = CGPointMake(screen.size.width / 2, screen.size.height / 2);
     
     for (FFPlayer *p in players) {
@@ -192,19 +198,68 @@
     dispatch_async(dispatch_get_main_queue(), ^{
         if (self->_window) {
             self->_window.hidden = NO;
+            [self registerWithSBS:3];
             return;
         }
-        
-        CGRect screen = [UIScreen mainScreen].bounds;
-        
+
+        // ---- orientation: same logic as Fl0rk HUDMainApplicationDelegate ----
+        UIInterfaceOrientation ori = UIInterfaceOrientationUnknown;
+        if (@available(iOS 13.0, *)) {
+            for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
+                if ([s isKindOfClass:UIWindowScene.class]) {
+                    UIWindowScene *ws = (UIWindowScene *)s;
+                    if (ws.activationState == UISceneActivationStateForegroundActive ||
+                        ws.activationState == UISceneActivationStateForegroundInactive) {
+                        ori = ws.interfaceOrientation;
+                        break;
+                    }
+                }
+            }
+        }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        if (ori == UIInterfaceOrientationUnknown)
+            ori = UIApplication.sharedApplication.statusBarOrientation;
+#pragma clang diagnostic pop
+        // Free Fire is landscape-only → default LandscapeRight (Fl0rk fallback)
+        if (ori != UIInterfaceOrientationLandscapeLeft)
+            ori = UIInterfaceOrientationLandscapeRight;
+
+        // Landscape window dims regardless of how our own app is oriented
+        CGRect sb = UIScreen.mainScreen.bounds;
+        CGFloat W = MAX(sb.size.width, sb.size.height);
+        CGFloat H = MIN(sb.size.width, sb.size.height);
+        CGRect frame = CGRectMake(0, 0, W, H);
+
         // SYSTEM window (TrollSpeed trick) → renders over Free Fire even
         // when our app is backgrounded. Not made key: no touch stealing.
-        self->_window = [[FFSystemWindow alloc] initWithFrame:screen];
-        self->_window.windowLevel = UIWindowLevelStatusBar + 100;
+        self->_window = [[FFSystemWindow alloc] initWithFrame:frame];
+        CGAffineTransform rot = (ori == UIInterfaceOrientationLandscapeLeft)
+            ? CGAffineTransformMakeRotation(-M_PI_2)
+            : CGAffineTransformMakeRotation(M_PI_2);
+        self->_window.transform = rot;
+        self->_window.frame = frame;
+
+        // private _setInterfaceOrientation: (guarded — Fl0rk parity)
+        SEL setOrientSel = NSSelectorFromString(@"_setInterfaceOrientation:");
+        if ([self->_window respondsToSelector:setOrientSel]) {
+            NSMethodSignature *sig = [self->_window methodSignatureForSelector:setOrientSel];
+            if (sig) {
+                NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+                [inv setSelector:setOrientSel];
+                [inv setTarget:self->_window];
+                NSInteger v = (NSInteger)ori;
+                [inv setArgument:&v atIndex:2];
+                [inv invoke];
+            }
+        }
+
+        // Fl0rk uses a huge level — SBS registration hosts AT THIS LEVEL
+        self->_window.windowLevel = 10000010.0;
         self->_window.backgroundColor = [UIColor clearColor];
         self->_window.userInteractionEnabled = NO; // passthrough touches
 
-        self->_view = [[FFOverlayView alloc] initWithFrame:screen];
+        self->_view = [[FFOverlayView alloc] initWithFrame:self->_window.bounds];
         self->_view.backgroundColor = [UIColor clearColor];
         self->_view.opaque = NO;
         self->_view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -212,7 +267,54 @@
         [self->_window addSubview:self->_view];
         self->_window.hidden = NO;   // visible WITHOUT becoming key
 
-        NSLog(@"[Overlay] Shown (system window)");
+        // *** THE MISSING PIECE (diff vs Fl0rk): register our window's CA
+        // context with SpringBoard so it composites ABOVE Free Fire.
+        // `_isSystemWindow` overrides alone never rendered over the game. ***
+        [self registerWithSBS:3];
+
+        NSLog(@"[Overlay] Shown (system window, level=10000010, ori=%ld)", (long)ori);
+    });
+}
+
+// SBSAccessibilityWindowHostingController — Fl0rk
+// HUDMainApplicationDelegate.mm registerWindowWithContextID:atLevel:.
+// Retries: a fresh window's _contextId can be 0 until first CA commit.
+- (void)registerWithSBS:(int)attemptsLeft {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        Class cls = objc_getClass("SBSAccessibilityWindowHostingController");
+        if (!cls) {
+            dlopen("/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices",
+                   RTLD_LAZY);
+            cls = objc_getClass("SBSAccessibilityWindowHostingController");
+        }
+        if (!cls) {
+            NSLog(@"[Overlay] SBS host class missing");
+            return;
+        }
+
+        id host = [[cls alloc] init];
+        unsigned int ctx = 0;
+        SEL selCtx = NSSelectorFromString(@"_contextId");
+        if (self->_window && [self->_window respondsToSelector:selCtx]) {
+            ctx = ((unsigned int (*)(id, SEL))objc_msgSend)(self->_window, selCtx);
+        }
+        double lvl = self->_window ? self->_window.windowLevel : 10000010.0;
+        SEL selReg = NSSelectorFromString(@"registerWindowWithContextID:atLevel:");
+
+        if (ctx != 0 && [host respondsToSelector:selReg]) {
+            ((void (*)(id, SEL, unsigned int, double))objc_msgSend)(host, selReg, ctx, lvl);
+            NSLog(@"[Overlay] SBS registered ctx=%u lvl=%.0f", ctx, lvl);
+            return;
+        }
+        if (attemptsLeft > 0 && ctx == 0) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                [self registerWithSBS:attemptsLeft - 1];
+            });
+            return;
+        }
+        NSLog(@"[Overlay] SBS register FAILED ctx=%u sel=%d",
+              ctx, (int)[host respondsToSelector:selReg]);
     });
 }
 

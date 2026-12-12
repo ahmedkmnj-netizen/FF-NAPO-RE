@@ -71,8 +71,10 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
         inst = [self new];
         inst->_cachedTdIdx = -1;
         CGRect sc = [UIScreen mainScreen].bounds;
-        inst->_screenW = sc.size.width;
-        inst->_screenH = sc.size.height;
+        // Free Fire is landscape-only → projection ALWAYS uses landscape dims
+        // (portrait launch gave 390x844 → boxes projected/culled off-screen)
+        inst->_screenW = sc.size.width > sc.size.height ? sc.size.width : sc.size.height;
+        inst->_screenH = sc.size.width > sc.size.height ? sc.size.height : sc.size.width;
         inst->_posOffset = 0;   // stale persisted offsets were lobby garbage
         inst->_posOffZ = 0;
         inst->_posOffY = 0;
