@@ -2211,6 +2211,7 @@ static uint64_t sRosterScene = 0;
     static int sRAtt = 0;
     static int sRScanPass = 0;   // #120: hoisted — latch needs it below
     static BOOL sRFromList = NO; // #121: roster came from UIModelMatch list
+    static BOOL sRUDiagDone = NO; // #122: per-element UIMM diag once/scene
     sRAtt++;
     BOOL rlog = (sRAtt <= 3) || (sRAtt % 60 == 0);
     uint64_t kb = sKb;
@@ -2253,7 +2254,7 @@ static uint64_t sRosterScene = 0;
     // incremental PD scan's finds survive to the next rosterEnsure call.
     int got;
     if (scene == sRosterScene) got = sRosterN;
-    else { got = 0; sRFromList = NO; }
+    else { got = 0; sRFromList = NO; sRUDiagDone = NO; }
     // #121: GameFacade.m_UIModelMatch@0x318 → UIModelMatch.
     // m_PlayerDataList@0x1F0 = AUTHORITATIVE match roster (every real
     // player + nickname) — primary source; nameplate dict and heap scan
@@ -2282,16 +2283,47 @@ static uint64_t sRosterScene = 0;
                 uint64_t pd = 0;
                 if (![mem read:items + 0x20 + (uint64_t)i * 8 to:&pd
                            size:8] ||
-                    pd < 0x100000000ULL || pd > 0x800000000ULL) continue;
+                    pd < 0x100000000ULL || pd > 0x800000000ULL) {
+                    if (!sRUDiagDone)
+                        [self log:[NSString stringWithFormat:
+                            @"uimmEl: i=%d pd=0x%llX (badpd)", i, pd]];
+                    continue;
+                }
+                // #122: nickname@0x38 may be empty — also try
+                // originalNickName@0x40 / teamname@0x48; log EVERY
+                // element's raw 0x38 state on the first pass (why did
+                // 14 of 15 reject?).
+                const int nickOffs[3] = {0x38, 0x40, 0x48};
                 uint64_t q = 0;
-                if (![mem read:pd + 0x38 to:&q size:8] ||
-                    q < 0x10000ULL || q >= 0x800000000ULL) continue;
-                NSString *nick = [mem readIL2CPPString:q];
-                if (nick.length < 2 || nick.length > 24 ||
-                    [nick isEqualToString:@"Player"] ||
-                    [nick isEqualToString:@"PlayerNetwork"] ||
-                    [nick hasPrefix:@"TXT"] || [nick hasPrefix:@"UI"] ||
-                    [nick hasPrefix:@"txt"]) continue;
+                NSString *nick = nil;
+                for (int n = 0; n < 3; n++) {
+                    uint64_t t = 0;
+                    if (![mem read:pd + nickOffs[n] to:&t size:8] ||
+                        t < 0x10000ULL || t >= 0x800000000ULL) continue;
+                    NSString *s = [mem readIL2CPPString:t];
+                    if (s.length >= 2 && s.length <= 24 &&
+                        ![s isEqualToString:@"Player"] &&
+                        ![s isEqualToString:@"PlayerNetwork"] &&
+                        ![s hasPrefix:@"TXT"] && ![s hasPrefix:@"UI"] &&
+                        ![s hasPrefix:@"txt"]) {
+                        q = t; nick = s; break;
+                    }
+                }
+                if (!sRUDiagDone) {
+                    uint64_t q38 = 0;
+                    [mem read:pd + 0x38 to:&q38 size:8];
+                    int32_t rl = -1;
+                    char rb[25] = {0};
+                    if (q38 >= 0x10000ULL && q38 < 0x800000000ULL) {
+                        [mem read:q38 + 0x10 to:&rl size:4];
+                        if (rl > 0 && rl < 24)
+                            [mem read:q38 + 0x14 to:rb size:(size_t)rl];
+                    }
+                    [self log:[NSString stringWithFormat:
+                        @"uimmEl: i=%d pd=0x%llX q38=0x%llX rawlen=%d raw=%s nick=%@",
+                        i, pd, q38, rl, rb, nick ?: @"(none)"]];
+                }
+                if (!nick) continue;
                 uint8_t keyb[24];
                 if (![mem read:pd + 0x10 to:keyb size:24]) continue;
                 int dup = 0;
@@ -2304,6 +2336,7 @@ static uint64_t sRosterScene = 0;
                 sRoster[got].str = q;
                 got++;
             }
+            if (!sRUDiagDone) sRUDiagDone = YES;
             if (got >= 3) sRFromList = YES;
         }
         if (rlog)
