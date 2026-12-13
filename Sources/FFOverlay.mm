@@ -248,8 +248,7 @@ typedef struct {
         if (sAllBlanked == 0) sAllBlanked = tNow;
         else if (tNow - sAllBlanked > 2.0) {
             sAllBlanked = 0;
-            [reader dropVP];
-            FFOLog(@"VP dropped (all boxes invalid 2s) → lookAt fallback");
+            [reader dropVP];   // logs itself only when a VP was active
         }
     } else {
         sAllBlanked = 0;

@@ -1120,6 +1120,27 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     }
 
     if (!camNat) {
+        // #101: the CameraControllerManager (and its controllers) may be
+        // created AFTER resolve while the match loads — retry the read on
+        // every calib attempt instead of staying stuck forever (log saw
+        // "not at Match+0xD8" then try1..try9 with camMgr=0 all session).
+        if (!_camMgr && _matchInstance) {
+            uint64_t mgr2 = 0;
+            [mem read:_matchInstance + OFF_MATCH_CAMERA_MANAGER
+                     to:&mgr2 size:8];
+            if (mgr2 > 0x100000000ULL && mgr2 < 0x800000000ULL) {
+                _camMgr = mgr2;
+                uint64_t co2 = 0;
+                [mem read:mgr2 + OFF_CAMMGR_CAMERA to:&co2 size:8];
+                _camObj = co2;
+                [self log:[NSString stringWithFormat:
+                    @"CameraControllerManager late-resolved: 0x%llX", mgr2]];
+            }
+        } else if (_camMgr) {
+            uint64_t co2 = 0;
+            [mem read:_camMgr + OFF_CAMMGR_CAMERA to:&co2 size:8];
+            if (co2 > 0x100000000ULL && co2 < 0x800000000ULL) _camObj = co2;
+        }
         [self log:[NSString stringWithFormat:
             @"CALIB: waiting camera native (try %d)", _calibAttempts]];
         return;
@@ -1415,10 +1436,13 @@ static BOOL FFVPish(const float *m) {
 }
 
 - (void)dropVP {
-    // #100: called by the overlay when a probed matrix blanks every box
-    // for >2 s — fall back to lookAt and let beginFrameVP re-probe.
+    // #100/#101: called by the overlay when every box is invalid >2 s.
+    // No-op (silent) when lookAt is already in use — the old code
+    // re-logged "VP dropped" every 2 s for the rest of the session.
+    if (!_vpOK) return;
     _vpOK = NO;
     _vpNat = 0;
+    [self log:@"VP dropped (all boxes invalid 2s) → lookAt fallback"];
 }
 
 - (void)probeVP {
@@ -2268,6 +2292,16 @@ static BOOL FFVPish(const float *m) {
                     @" | v0=%d v1=%d v23=%d v24=%d v112=%d v113=%d",
                     wv[0], wv[1], wv[2], wv[3], wv[4], wv[5]];
             }
+        }
+        // #101: FFA/training modes have NO team structure — every
+        // player shares the same TeamColorStr/TeamModeID → ALL flagged
+        // mate → ESP drew nothing (mate=13/13, boxes=0 all session) and
+        // aim skipped everyone (inFov=0). If EVERYONE matches local,
+        // nobody does — reset before the draw/aim loops read the flags.
+        if (final.count > 1) {
+            BOOL allMate = YES;
+            for (FFPlayer *mp in final) if (!mp.isTeammate) { allMate = NO; break; }
+            if (allMate) for (FFPlayer *mp in final) mp.isTeammate = NO;
         }
         int mateN = 0;
         for (FFPlayer *mp in final) if (mp.isTeammate) mateN++;
