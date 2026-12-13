@@ -44,13 +44,10 @@ typedef struct {
     NSMutableArray<CALayer *>   *_hpLayers;
     NSMutableArray<CATextLayer *> *_nameLayers;
     CAShapeLayer                *_snapLayer;   // single layer, path rebuilt
-    CADisplayLink               *_linkBoxes;   // Fl0rk: displayLink → updateBoxes
-    CADisplayLink               *_linkData;    // Fl0rk: displayLinkDATA → update_data
+    CAShapeLayer                *_fovLayer;    // #97 aim-FOV circle (center)
+    dispatch_source_t            _pump;        // #97 single 60 Hz GCD timer
     NSArray<NSValue *>          *_boxesData;
     NSArray<FFPlayer *>         *_boxPlayers;  // parallel snapshot for HP/name
-    CALayer                     *_dot;         // diagnostic: proves window visible
-    CALayer                     *_testRect;    // #94 magenta center rect
-    CALayer                     *_testCorner;  // #94 green corner square
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -63,31 +60,28 @@ typedef struct {
         self.backgroundColor = [UIColor clearColor];
         self.opaque = NO;
 
-        // Diagnostic center dot (always drawn when ESP on): if this is
-        // visible over Free Fire the window/hosting works and any missing
-        // boxes are a data problem, not a rendering one.
-        _dot = [CALayer layer];
-        _dot.backgroundColor = [UIColor redColor].CGColor;
-        _dot.cornerRadius = 3.0;
-        _dot.frame = CGRectMake(CGRectGetMidX(self.bounds) - 3,
-                                CGRectGetMidY(self.bounds) - 3, 6, 6);
-        [self.layer addSublayer:_dot];
+        // #97 FOV circle (replaces the magenta test rect): radius follows
+        // the aimFov slider (5–60° → fraction of the short screen side).
+        _fovLayer = [CAShapeLayer layer];
+        _fovLayer.strokeColor = [UIColor colorWithRed:0 green:0.85 blue:1 alpha:0.75].CGColor;
+        _fovLayer.fillColor = [UIColor clearColor].CGColor;
+        _fovLayer.lineWidth = 1.5;
+        [self.layer addSublayer:_fovLayer];
 
-        // #94 UNMISTAKABLE test pattern (visible = window compositing works):
-        // magenta hollow rect at center + green square top-left.
-        _testRect = [CALayer layer];
-        _testRect.borderColor = [UIColor magentaColor].CGColor;
-        _testRect.borderWidth = 4.0;
-        _testRect.cornerRadius = 6.0;
-        [self.layer addSublayer:_testRect];
-        _testCorner = [CALayer layer];
-        _testCorner.backgroundColor = [UIColor greenColor].CGColor;
-        [self.layer addSublayer:_testCorner];
-
-        _linkBoxes = [CADisplayLink displayLinkWithTarget:self selector:@selector(updateBoxes)];
-        [_linkBoxes addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
-        _linkData = [CADisplayLink displayLinkWithTarget:self selector:@selector(update_data)];
-        [_linkData addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+        // #97 single 60 Hz pump (CADisplayLink throttles when the app is
+        // backgrounded → choppy ESP; GCD timers keep firing with audio bg).
+        _pump = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                        dispatch_get_main_queue());
+        dispatch_source_set_timer(_pump, dispatch_time(DISPATCH_TIME_NOW, 0),
+                                  NSEC_PER_SEC / 60, NSEC_PER_SEC / 240);
+        __weak FFESPView *wself = self;
+        dispatch_source_set_event_handler(_pump, ^{
+            FFESPView *s = wself;
+            if (!s) return;
+            if (!s.window) return;
+            [s update_data];   // chains setBoxes → updateBoxes
+        });
+        dispatch_resume(_pump);
     }
     return self;
 }
@@ -95,11 +89,6 @@ typedef struct {
 - (void)layoutSubviews {
     [super layoutSubviews];
     if (self.superview) self.frame = self.superview.bounds;
-    _dot.frame = CGRectMake(CGRectGetMidX(self.bounds) - 3,
-                            CGRectGetMidY(self.bounds) - 3, 6, 6);
-    _testRect.frame = CGRectMake(CGRectGetMidX(self.bounds) - 150,
-                                 CGRectGetMidY(self.bounds) - 100, 300, 200);
-    _testCorner.frame = CGRectMake(20, 20, 70, 70);
     [self updateBoxes];
 }
 
@@ -113,9 +102,24 @@ typedef struct {
     if (!self.window) return;
     NSUInteger count = _boxesData.count;
     FFConfig *cfg = [FFConfig shared];
-    _dot.hidden = !cfg.espEnabled;
-    _testRect.hidden = !cfg.espEnabled;
-    _testCorner.hidden = !cfg.espEnabled;
+
+    // #97 FOV circle — center, radius = aimFov° as a fraction of the
+    // short side (15° → ~70px, 60° → ~276px on a 414pt screen).
+    CGFloat VW0 = self.bounds.size.width, VH0 = self.bounds.size.height;
+    _fovLayer.hidden = !cfg.espEnabled;
+    if (!_fovLayer.hidden && VW0 > 1 && VH0 > 1) {
+        CGFloat r = (cfg.aimFov / 90.f) * MIN(VW0, VH0);
+        if (r > MIN(VW0, VH0) * 0.48f) r = MIN(VW0, VH0) * 0.48f;
+        CGRect fc = CGRectMake(VW0 * 0.5 - r, VH0 * 0.5 - r, r * 2, r * 2);
+        if (!CGRectEqualToRect(_fovLayer.frame, fc)) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            _fovLayer.frame = fc;
+            _fovLayer.path = [UIBezierPath bezierPathWithOvalInRect:
+                              CGRectMake(0, 0, fc.size.width, fc.size.height)].CGPath;
+            [CATransaction commit];
+        }
+    }
 
     // #94 box coordinate diagnostic (1 per 15 s while boxes exist)
     if (count > 0) {
@@ -198,7 +202,8 @@ typedef struct {
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
         bl.hidden = NO;
-        bl.frame = CGRectMake(b.x, b.y, b.width, b.height);
+        CGRect nf = CGRectMake(b.x, b.y, b.width, b.height);
+        if (!CGRectEqualToRect(bl.frame, nf)) bl.frame = nf;   // #97 change-only
         bl.borderColor = b.mate
             ? [UIColor colorWithRed:0 green:0.45 blue:1 alpha:0.85].CGColor
             : [UIColor colorWithRed:1 green:0 blue:0 alpha:0.85].CGColor;
@@ -210,9 +215,11 @@ typedef struct {
         hfl.hidden = !hpOn;
         if (hpOn) {
             CGFloat bx = b.x - 8, bw = 4;
-            hbg.frame = CGRectMake(bx, b.y, bw, b.height);
+            CGRect nh = CGRectMake(bx, b.y, bw, b.height);
+            if (!CGRectEqualToRect(hbg.frame, nh)) hbg.frame = nh;
             CGFloat fh = b.height * b.hpPct;
-            hfl.frame = CGRectMake(bx, b.y + b.height - fh, bw, fh);
+            CGRect nf2 = CGRectMake(bx, b.y + b.height - fh, bw, fh);
+            if (!CGRectEqualToRect(hfl.frame, nf2)) hfl.frame = nf2;
             hfl.backgroundColor = (b.hpPct > 0.5f ? [UIColor greenColor] :
                                    b.hpPct > 0.25f ? [UIColor yellowColor] :
                                    [UIColor redColor]).CGColor;
@@ -223,10 +230,13 @@ typedef struct {
         BOOL nameOn = cfg.espName && p.name.length > 0;
         nl.hidden = !nameOn;
         if (nameOn) {
-            nl.string = p.name;
+            // #97 change-only: re-assigning string every frame forces a
+            // CATextLayer text re-render (the main ESP lag source).
+            if (![nl.string isEqual:p.name]) nl.string = p.name;
             // #96 wider label: bw+60 clipped long names to ~1 char on
             // small boxes; give text room on both sides.
-            nl.frame = CGRectMake(b.x - 45, b.y - 16, b.width + 90, 14);
+            CGRect nn = CGRectMake(b.x - 45, b.y - 16, b.width + 90, 14);
+            if (!CGRectEqualToRect(nl.frame, nn)) nl.frame = nn;
         }
 
         // snapline: screen bottom-center → box bottom-center
@@ -306,8 +316,7 @@ typedef struct {
 }
 
 - (void)dealloc {
-    [_linkBoxes invalidate];
-    [_linkData invalidate];
+    if (_pump) dispatch_source_cancel(_pump);
 }
 
 @end
@@ -322,6 +331,9 @@ typedef struct {
 - (BOOL)_isWindowServerHostingManaged { return NO; }
 - (BOOL)_isSecure { return YES; }
 - (BOOL)_shouldCreateContextAsSecure { return YES; }
+// #97: SpringBoard-side pass-through — a hosted window that participates
+// in hit-testing eats the whole screen (TheBall/TrollSpeed lesson).
+- (BOOL)_ignoresHitTest { return YES; }
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event { return nil; }
 @end
 

@@ -1790,9 +1790,23 @@ static BOOL FFVPish(const float *m) {
                             if (FFIsSubclass(mem, k, _playerKlass)) {
                                 if (nks < 4) ksub[nks++] = k;
                                 accepted = YES;
-                            } else if (nkf < 4 &&
-                                       k >= 0x100000000ULL && k <= 0x800000000ULL) {
-                                kfail[nkf++] = k;
+                            } else {
+                                // #97 dump.cs: Player_TrainingHumanTarget : Player
+                                // (td34599) — parent-walk misses it, so training
+                                // bots fell to world-accept (no HP, klass-name).
+                                // Accept Player* klasses BY NAME → real Player
+                                // path: nickname@0x498 + PRI hp var0/1 + attr.
+                                NSString *kn = FFKlassName(mem, k);
+                                if (kn.length &&
+                                    [kn rangeOfString:@"Player"
+                                              options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                                    if (nks < 4) ksub[nks++] = k;
+                                    accepted = YES;
+                                    worldTag = kn;   // only if nickname weak
+                                } else if (nkf < 4 &&
+                                           k >= 0x100000000ULL && k <= 0x800000000ULL) {
+                                    kfail[nkf++] = k;
+                                }
                             }
                         }
                     }
@@ -1890,9 +1904,9 @@ static BOOL FFVPish(const float *m) {
         for (FFPlayer *p in players) {
             if (shown >= 4) break;
             if (p.address == _localPlayer) continue;
-            [ns appendFormat:@" '%@'%lu hp=%d/%d",
-             p.name.length > 12 ? [p.name substringToIndex:12] : p.name,
-             (unsigned long)p.name.length, p.hp, p.maxHp];
+            NSString *nm = p.name.length > 24 ? [p.name substringToIndex:24] : p.name;
+            [ns appendFormat:@" '%@'(%lu) hp=%d/%d",
+             nm, (unsigned long)p.name.length, p.hp, p.maxHp];
             shown++;
         }
         [self log:ns];
