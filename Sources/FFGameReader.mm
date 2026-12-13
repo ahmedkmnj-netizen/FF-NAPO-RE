@@ -2379,6 +2379,7 @@ static uint64_t sRosterScene = 0;
         static int sRScanR = 0;
         static uint64_t sRScanA = 0;
         static int sRScanHits = 0, sRScanOk = 0;
+        static uint64_t sRLastProg = 0;
         if (sRScanScene != scene) {
             sRScanScene = scene;
             sRScanPass = 0; sRScanDone = NO;
@@ -2397,9 +2398,17 @@ static uint64_t sRosterScene = 0;
             size_t chunkSize = 256 * 1024;
             uint8_t *buf = (uint8_t *)malloc(chunkSize);
             if (buf) {
-                int budget = 256;
-                while (budget-- > 0 && got < 40) {
+                // #119: time-boxed — ≤120ms of scanning per call (vm_read
+                // cost varies by range; fixed chunk counts either starved
+                // the scan or blocked too long).
+                uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                uint64_t nCh = 0;
+                while (got < 40) {
                     if (sRScanR >= 4) { sRScanDone = YES; break; }
+                    nCh++;
+                    if ((nCh & 0x1F) == 0 &&
+                        clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0 >
+                            120000000ULL) break;
                     uint64_t base = ranges[sRScanR][0];
                     uint64_t end = ranges[sRScanR][1];
                     uint64_t addr = sRScanA ? sRScanA : base;
@@ -2459,6 +2468,14 @@ static uint64_t sRosterScene = 0;
                 if (got < 3 && sRScanPass < 3) {
                     sRScanDone = NO;
                     sRScanR = 0; sRScanA = 0;
+                }
+            } else {
+                uint64_t nowp = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                if (nowp - sRLastProg > 1000000000ULL) {
+                    sRLastProg = nowp;
+                    [self log:[NSString stringWithFormat:
+                        @"rosterPD prog: r=%d a=0x%llX hits=%d ok=%d n=%d",
+                        sRScanR, sRScanA, sRScanHits, sRScanOk, got]];
                 }
             }
         }
