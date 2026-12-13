@@ -1527,6 +1527,79 @@ static BOOL FFVPish(const float *m) {
 }
 
 // ============================================================
+// #98 PER-FRAME REFRESH — runs at60Hz from the ESP pump.
+// The scan timer only rebuilds the players array every0.5s, so boxes
+// jumped at2Hz ("ESP ko keo duoc toc do dich") and dead/removed enemies
+// stayed on screen until the next scan. This re-reads, per player:
+//   recycle byte (entity gone → clear), PRI var0/1 (HP drops/death →
+//   clear), posExt world position (motion → smooth tracking).
+// Failure policy: keep last-known state (no flicker); the0.5s scan
+// remains the authority for adding/removing entries.
+// ============================================================
+- (void)refreshFrame:(NSArray<FFPlayer *> *)players {
+    FFMemory *mem = [FFMemory shared];
+
+    // local position (lookAt fallback + distance) at frame rate too
+    FFVector3 lp = [self readWorldPos:_localPlayer];
+    if (lp.x != 0 || lp.y != 0 || lp.z != 0) {
+        _localPos[0] = lp.x; _localPos[1] = lp.y; _localPos[2] = lp.z;
+    }
+
+    for (FFPlayer *p in players) {
+        if (!p.address || p.address == _localPlayer) continue;
+
+        uint8_t recycle = 0;
+        [mem readU8:p.address + OFF_ENTITY_RECYCLE to:&recycle];
+        if (recycle) { p.alive = NO; continue; }   // entity removed → clear now
+
+        // HP liveness from PRI var0/1 — same source the scan proved
+        // (v0 drops200→111→0 on damage;0 → dead → box must vanish).
+        uint64_t pool = 0, items = 0;
+        [mem read:p.address + OFF_PRI_POOL to:&pool size:8];
+        if (pool > 0x100000000ULL && pool < 0x800000000ULL)
+            [mem read:pool + OFF_PRI_ITEMS to:&items size:8];
+        if (items > 0x100000000ULL && items < 0x800000000ULL) {
+            int32_t alen = 0;
+            [mem read:items + 0x18 to:&alen size:4];
+            if (alen >= 140 && alen <= 300) {
+                uint64_t e0 = 0, e1 = 0, v0 = 0, v1 = 0;
+                int32_t hp = -1, mx = -1;
+                [mem read:items + 0x20 to:&e0 size:8];              // var0 CurHP
+                if (e0 > 0x100000000ULL && e0 < 0x800000000ULL &&
+                    [mem read:e0 + OFF_REPL_DATA_VALUE to:&v0 size:8])
+                    hp = (int32_t)(v0 & 0xFFFF);
+                [mem read:items + 0x20 + 8 to:&e1 size:8];          // var1 MaxHP
+                if (e1 > 0x100000000ULL && e1 < 0x800000000ULL &&
+                    [mem read:e1 + OFF_REPL_DATA_VALUE to:&v1 size:8])
+                    mx = (int32_t)(v1 & 0xFFFF);
+                if (hp >= 0 && hp <= 20000) {
+                    p.hp = hp;
+                    if (mx >= hp && mx <= 20000) p.maxHp = mx;
+                    else if (p.maxHp < hp) p.maxHp = hp;
+                    p.alive = (hp > 0);            // HP0 → dead → box clears
+                }
+                // hp read failed → keep previous liveness (no flicker)
+            }
+        }
+        if (!p.alive) continue;
+
+        FFVector3 wp = [self readWorldPos:p.address];
+        BOOL ok = isfinite(wp.x) && isfinite(wp.y) && isfinite(wp.z) &&
+                  !(wp.x == 0 && wp.y == 0 && wp.z == 0) &&
+                  fabsf(wp.x) <= 2000.f && fabsf(wp.z) <= 2000.f;
+        if (ok) {
+            p.worldPos = wp;
+            FFVector3 h = wp; h.y = wp.y + 1.6f;
+            FFVector3 c = wp; c.y = wp.y + 1.15f;
+            p.headPos = h;
+            p.chestPos = c;
+        }
+        // transient read failure → keep last position (scan will drop
+        // entries that stay invalid)
+    }
+}
+
+// ============================================================
 // UPDATE PLAYERS — read entity list, filter, project.
 // Cleanup rules (6r): dead → drop, recycled → drop, no attrs →
 // drop (loot/vehicles), empty name → drop, bad pos → drop.

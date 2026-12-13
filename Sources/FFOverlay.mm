@@ -273,6 +273,7 @@ typedef struct {
     // landscape over FF) — init-time max/min was always-landscape.
     if (VW > 1 && VH > 1) [reader setScreenW:(float)VW h:(float)VH];
     if (cfg.espEnabled && players.count) {
+        [reader refreshFrame:players];   // #98 positions/HP/death @60Hz
         for (FFPlayer *p in players) {
             if (!p.alive) continue;
             // W2S: Fl0rk VP matrix when available, else our lookAt project:

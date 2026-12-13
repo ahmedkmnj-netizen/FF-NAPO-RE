@@ -21,6 +21,10 @@
 
 // Update all player data (call each tick)
 - (NSArray<FFPlayer *> *)updatePlayers;
+// #98: per-frame position/HP/liveness refresh — the0.5s scan only moves
+// boxes at2Hz (couldn't track enemies) and never cleared dead/removed
+// ones between scans. Cheap: PRI var0/1 + recycle + posExt per player.
+- (void)refreshFrame:(NSArray<FFPlayer *> *)players;
 
 // Get local player
 - (FFPlayer *)localPlayer;
