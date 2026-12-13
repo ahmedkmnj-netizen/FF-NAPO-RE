@@ -186,10 +186,15 @@ static NSData *FFSilentWAVData(void) {
         CGFloat H = MIN(sb.size.width, sb.size.height);
         CGPoint screenCenter = CGPointMake(W / 2, H / 2);
         [reader setScreenW:(float)W h:(float)H];
+        [reader beginFrameVP];   // #100 matrix refresh even if ESP draw off
 
         FFPlayer *best = nil;
         float bestDist = 1e9f;
-        float fovPx = MAX(cfg.aimFov, 1.f) * (float)(H / 2.0) / 90.0f;
+        // #100 SAME formula as the on-screen FOV circle ((aimFov/90)*short
+        // side): the old H/2-based radius was HALF the drawn circle → the
+        // user aimed inside the circle and still got no lock ("aimbot
+        // không hoạt động").
+        float fovPx = MAX(cfg.aimFov, 1.f) * (float)MIN(W, H) / 90.0f;
 
         for (FFPlayer *p in players) {
             if (!p.alive) continue;
@@ -205,7 +210,20 @@ static NSData *FFSilentWAVData(void) {
             if (dist > fovPx) continue;
             if (dist < bestDist) { bestDist = dist; best = p; }
         }
-        if (!best) return;
+        if (!best) {
+            // #100 visible diagnosis: why nothing locked (rate-limited)
+            static CFAbsoluteTime sAimScanAt = 0;
+            CFAbsoluteTime tS = CFAbsoluteTimeGetCurrent();
+            if (tS - sAimScanAt > 5.0) {
+                sAimScanAt = tS;
+                void (^h0)(NSString *) = [FFGameReader shared].logHandler;
+                if (h0) h0([NSString stringWithFormat:
+                    @"Aim scan: n=%lu inFov=0 fov=%.0fpx center=(%.0f,%.0f)",
+                    (unsigned long)players.count, fovPx,
+                    screenCenter.x, screenCenter.y]);
+            }
+            return;
+        }
 
         // Aim point: head / chest / body per config
         FFVector3 tgt = best.headPos;

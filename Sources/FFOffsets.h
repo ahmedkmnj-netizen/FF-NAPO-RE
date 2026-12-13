@@ -26,6 +26,7 @@
 // --- Player class fields (dump.cs v1.132.1) ---
 #define OFF_PLAYER_NAME                 0x498   // Player.OriginalNickName (String*)
 #define OFF_PLAYER_TEAM                 0x434   // Player.TeamModeID (uint)
+#define OFF_PLAYER_TEAM_COLOR           0x818   // #100 Player.TeamColorStr (string)
 #define OFF_PLAYER_SPEED                0x560   // Player.Speed (float)
 #define OFF_PLAYER_IS_BOT               0x4A0   // Player.IsClientBot (bool)
 #define OFF_PLAYER_IS_KNOCKED           0x1258  // AttackableEntity.IsKnockedDownBleed (bool)

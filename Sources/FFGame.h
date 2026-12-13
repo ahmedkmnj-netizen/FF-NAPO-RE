@@ -19,6 +19,8 @@ typedef struct { float m[4][4]; } FFMatrix4x4;
 @property (nonatomic, assign) float feetScreenX, feetScreenY;
 @property (nonatomic, assign) float chestScreenX, chestScreenY;
 @property (nonatomic, assign) float distance, screenHeight;
+@property (nonatomic, assign) int hpVarIdx;              // #100 PRI var idx of HP
+@property (nonatomic, assign) uint64_t priPool, priItems; // #100 cached for refresh
 - (void)updateFromAddress:(uint64_t)addr;
 @end
 

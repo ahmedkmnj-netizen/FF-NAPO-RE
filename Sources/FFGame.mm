@@ -30,6 +30,8 @@ static int32_t FFRepI(FFMemory *mem, uint64_t elem) {
 @implementation FFPlayer
 - (void)updateFromAddress:(uint64_t)addr {
     self.address = addr;
+    self.hpVarIdx = -1;          // #100: which PRI var held HP (found below)
+    self.priPool = 0; self.priItems = 0;
     if (addr == 0) { self.alive = NO; return; }
     FFMemory *mem = [FFMemory shared];
 
@@ -96,6 +98,7 @@ static int32_t FFRepI(FFMemory *mem, uint64_t elem) {
             // 0:g3=200 1:g3=200 = FF full HP200/200, drops on damage).
             // The old 23-first order picked constant-100 stats → always-full
             // bars. var0/1 first, old candidates as fallback.
+            self.priPool = pool; self.priItems = items;   // #100 frame-refresh cache
             static const int hpIdx[6]  = {0, PRI_VAR_HP, 113, 136, 112, 50};
             static const int maxIdx[7] = {1, PRI_VAR_MAXHP, 137, 138, 52, 112, 113};
             for (int i = 0; i < 6 && hp == 0; i++) {
@@ -103,7 +106,7 @@ static int32_t FFRepI(FFMemory *mem, uint64_t elem) {
                 uint64_t e = 0;
                 [mem read:items + 0x20 + (uint64_t)hpIdx[i] * 8 to:&e size:8];
                 int32_t v = FFRepI(mem, e);
-                if (v >= 1 && v <= 20000) hp = v;
+                if (v >= 1 && v <= 20000) { hp = v; self.hpVarIdx = hpIdx[i]; }
             }
             for (int i = 0; i < 7 && maxHp == 0; i++) {
                 if (maxIdx[i] >= alen) continue;

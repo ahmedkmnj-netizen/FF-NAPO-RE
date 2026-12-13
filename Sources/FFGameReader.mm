@@ -53,6 +53,7 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
     BOOL     _posProbeLogged;     // probe dump once per match
     float    _screenW, _screenH;  // app screen (projection target)
     int      _localTeam;          // local player team id
+    NSString *_localTeamColor;    // #100 local TeamColorStr (real team test)
     CFAbsoluteTime _lastCalibAt;  // calibrate retry throttle (5 s)
     int      _calibAttempts;      // per-match attempt counter (verbose ≤2, give up at 3)
     uint64_t _probeNats[6];       // native transforms (collected each tick)
@@ -1413,6 +1414,13 @@ static BOOL FFVPish(const float *m) {
     return YES;
 }
 
+- (void)dropVP {
+    // #100: called by the overlay when a probed matrix blanks every box
+    // for >2 s — fall back to lookAt and let beginFrameVP re-probe.
+    _vpOK = NO;
+    _vpNat = 0;
+}
+
 - (void)probeVP {
     _vpOK = NO; _vpNat = 0;
     FFMemory *mem = [FFMemory shared];
@@ -1558,33 +1566,51 @@ static BOOL FFVPish(const float *m) {
         [mem readU8:p.address + OFF_ENTITY_RECYCLE to:&recycle];
         if (recycle) { p.alive = NO; continue; }   // entity removed → clear now
 
-        // HP liveness from PRI var0/1 — same source the scan proved
-        // (v0 drops200→111→0 on damage;0 → dead → box must vanish).
-        uint64_t pool = 0, items = 0;
-        [mem read:p.address + OFF_PRI_POOL to:&pool size:8];
-        if (pool > 0x100000000ULL && pool < 0x800000000ULL)
-            [mem read:pool + OFF_PRI_ITEMS to:&items size:8];
+        // #100 HP liveness — var0-only used to ZERO hp for players whose
+        // HP lives at another PRI var (var0 read0) → alive=NO → their
+        // boxes never appeared ("địch spam ra mà esp không định vị").
+        // Use the idx the scan found (hpVarIdx) + cached pool/items, and
+        // only declare death when the read is unambiguous.
+        uint64_t items = p.priItems;
+        if (items < 0x100000000ULL || items > 0x800000000ULL) {
+            uint64_t pool = 0;
+            [mem read:p.address + OFF_PRI_POOL to:&pool size:8];
+            if (pool > 0x100000000ULL && pool < 0x800000000ULL)
+                [mem read:pool + OFF_PRI_ITEMS to:&items size:8];
+        }
         if (items > 0x100000000ULL && items < 0x800000000ULL) {
             int32_t alen = 0;
             [mem read:items + 0x18 to:&alen size:4];
             if (alen >= 140 && alen <= 300) {
-                uint64_t e0 = 0, e1 = 0, v0 = 0, v1 = 0;
-                int32_t hp = -1, mx = -1;
-                [mem read:items + 0x20 to:&e0 size:8];              // var0 CurHP
-                if (e0 > 0x100000000ULL && e0 < 0x800000000ULL &&
-                    [mem read:e0 + OFF_REPL_DATA_VALUE to:&v0 size:8])
-                    hp = (int32_t)(v0 & 0xFFFF);
-                [mem read:items + 0x20 + 8 to:&e1 size:8];          // var1 MaxHP
-                if (e1 > 0x100000000ULL && e1 < 0x800000000ULL &&
-                    [mem read:e1 + OFF_REPL_DATA_VALUE to:&v1 size:8])
-                    mx = (int32_t)(v1 & 0xFFFF);
-                if (hp >= 0 && hp <= 20000) {
-                    p.hp = hp;
-                    if (mx >= hp && mx <= 20000) p.maxHp = mx;
-                    else if (p.maxHp < hp) p.maxHp = hp;
-                    p.alive = (hp > 0);            // HP0 → dead → box clears
+                auto readVar = [&](int idx) -> int32_t {
+                    if (idx < 0 || idx >= alen) return -1;
+                    uint64_t e = 0, v = 0;
+                    [mem read:items + 0x20 + (uint64_t)idx * 8 to:&e size:8];
+                    if (e < 0x100000000ULL || e > 0x800000000ULL) return -1;
+                    if (![mem read:e + OFF_REPL_DATA_VALUE to:&v size:8]) return -1;
+                    int32_t r = (int32_t)(v & 0xFFFF);
+                    return (r >= 0 && r <= 20000) ? r : -1;
+                };
+                int32_t vIdx = (p.hpVarIdx > 0) ? readVar(p.hpVarIdx) : -1;
+                int32_t v0 = readVar(0);
+                int32_t hpNow = (vIdx >= 1) ? vIdx : ((v0 >= 1) ? v0 : -1);
+                if (hpNow >= 1) {
+                    p.hp = hpNow;
+                    int32_t v1 = readVar(1);
+                    if (v1 >= hpNow) p.maxHp = v1;
+                    else if (p.maxHp < hpNow) p.maxHp = hpNow;
+                    p.alive = YES;
+                } else {
+                    // cur HP reads 0/unavailable — only trust death when
+                    // maxHP says the pool is live (cur=0, max>0).
+                    int32_t v1 = readVar(1);
+                    if (v1 >= 1) { p.hp = 0; p.alive = NO; }
+                    else {
+                        int32_t v23 = readVar(23);
+                        if (v23 >= 1) { p.hp = v23; p.alive = YES; }
+                        // else ambiguous → keep previous state (no flicker)
+                    }
                 }
-                // hp read failed → keep previous liveness (no flicker)
             }
         }
         if (!p.alive) continue;
@@ -1693,6 +1719,17 @@ static BOOL FFVPish(const float *m) {
         int32_t lt = 0;
         [[FFMemory shared] read:_localPlayer + OFF_PLAYER_TEAM to:&lt size:4];
         _localTeam = lt;
+        // #100: TeamModeID may be a MODE id shared by the whole match —
+        // the reliable teammate signal is TeamColorStr equality.
+        {
+            uint64_t lcp = 0;
+            if ([[FFMemory shared] read:_localPlayer + OFF_PLAYER_TEAM_COLOR
+                                     to:&lcp size:8] &&
+                lcp > 0x100000000ULL && lcp < 0x800000000ULL) {
+                NSString *c = [[FFMemory shared] readIL2CPPString:lcp];
+                if (c.length) _localTeamColor = c;
+            }
+        }
     }
 
     // Dictionary: _entries@0x18, _count@0x20 (header 0x10)
@@ -1776,9 +1813,14 @@ static BOOL FFVPish(const float *m) {
     // ("other modes no ESP"), and in BR half the roster was missed.
     // Correct stride first so real pushes land before the cap fills.
     if (isDictionary) {
-        const int eStr[3] = {16, 24, 20};
-        for (int esi = 0; esi < 3; esi++)
-            for (int es = eStr[esi], i = 0; i < count; i++) {
+        static int sEntStride = 0;   // #100: stride that actually yields values
+        int eStr[3]; int ne = 0;
+        if (sEntStride > 0) eStr[ne++] = sEntStride;
+        else { eStr[ne++] = 16; eStr[ne++] = 24; eStr[ne++] = 20; }
+        int eBest = 0, eBestN = -1;
+        for (int esi = 0; esi < ne; esi++) {
+            int es = eStr[esi], before = nEnt;
+            for (int i = 0; i < count; i++) {
                 uint64_t pl = 0;
                 [mem read:entries + (uint64_t)i * es + (es - 8) to:&pl size:8];
                 FFPUSH(cEnt, nEnt, 160, pl);
@@ -1802,6 +1844,10 @@ static BOOL FFVPish(const float *m) {
                     }
                 }
             }
+            int got = nEnt - before;
+            if (got > eBestN) { eBestN = got; eBest = es; }
+        }
+        if (sEntStride == 0 && eBestN > 0) sEntStride = eBest;
     }
 
     // Player dicts on the Match object — dump.cs JMAGGLCNGIG has FIVE
@@ -1828,19 +1874,28 @@ static BOOL FFVPish(const float *m) {
                 // with empty roster lists had NO ESP at all.
                 // 0x148 is Dictionary<byte,Player> → stride 16.
                 // Correct stride FIRST so real pushes precede garbage.
+                static int sPdStride[5] = {0, 0, 0, 0, 0};   // #100 cache
                 int strides[6]; int ns = 0;
-                if (d == 3) {
+                if (sPdStride[d] > 0) {
+                    strides[ns++] = sPdStride[d];
+                } else if (d == 3) {
                     strides[ns++] = 16; strides[ns++] = 24; strides[ns++] = 20;
                 } else {
                     strides[ns++] = 40; strides[ns++] = 36; strides[ns++] = 24;
                     strides[ns++] = 20; strides[ns++] = 16;
                 }
-                for (int si = 0; si < ns; si++)
-                    for (int es = strides[si], i = 0; i < pc; i++) {
+                int pBest = 0, pBestN = -1;
+                for (int si = 0; si < ns; si++) {
+                    int es = strides[si], before = nP148;
+                    for (int i = 0; i < pc; i++) {
                         uint64_t pl = 0;
                         [mem read:pe + (uint64_t)i * es + (es - 8) to:&pl size:8];
                         FFPUSH(cP148, nP148, 200, pl);
                     }
+                    int got = nP148 - before;
+                    if (got > pBestN) { pBestN = got; pBest = es; }
+                }
+                if (sPdStride[d] == 0 && pBestN > 0) sPdStride[d] = pBest;
             }
         }
     }
@@ -2155,7 +2210,19 @@ static BOOL FFVPish(const float *m) {
         }
 
         // Teammate flag
-        p.isTeammate = (_localTeam >= 0 && p.team == _localTeam);
+        // #100: TeamColorStr equality first (TeamModeID may be shared
+        // match-wide); legacy id compare only when strings unavailable.
+        {
+            uint64_t pcp = 0;
+            NSString *pc = nil;
+            if ([mem read:p.address + OFF_PLAYER_TEAM_COLOR to:&pcp size:8] &&
+                pcp > 0x100000000ULL && pcp < 0x800000000ULL)
+                pc = [mem readIL2CPPString:pcp];
+            if (_localTeamColor.length && pc.length)
+                p.isTeammate = [_localTeamColor isEqualToString:pc];
+            else
+                p.isTeammate = (_localTeam >= 0 && p.team == _localTeam);
+        }
 
         // Project → screen: sets EVERY property the overlay reads
         CGPoint h = [self project:p.headPos];
@@ -2202,10 +2269,12 @@ static BOOL FFVPish(const float *m) {
                     wv[0], wv[1], wv[2], wv[3], wv[4], wv[5]];
             }
         }
+        int mateN = 0;
+        for (FFPlayer *mp in final) if (mp.isTeammate) mateN++;
         NSString *sl = [NSString stringWithFormat:
-            @"→ %lu alive+named / %lu entities (dead=%d name=%d pos=%d dist=%d w=%d) | off=0x%X calib=%d%@ | d128=%d d130=%d d140=%d d148=%d d150=%d C8=%d",
+            @"→ %lu alive+named / %lu entities (dead=%d name=%d pos=%d dist=%d w=%d mate=%d) | off=0x%X calib=%d%@ | d128=%d d130=%d d140=%d d148=%d d150=%d C8=%d",
             (unsigned long)final.count, (unsigned long)players.count,
-            skipDead, skipName, skipPos, skipDist, worldAcc,
+            skipDead, skipName, skipPos, skipDist, worldAcc, mateN,
             _posOffset, _camCalibrated, hpWatch,
             dcnt[0], dcnt[1], dcnt[2], dcnt[3], dcnt[4], c8cnt];
         if (!sLastStatsLine || ![sLastStatsLine isEqualToString:sl]) {

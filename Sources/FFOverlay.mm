@@ -193,6 +193,7 @@ typedef struct {
         [reader refreshFrame:players];   // #98 positions/HP/death @60Hz
         for (FFPlayer *p in players) {
             if (!p.alive) continue;
+            if (p.isTeammate) continue;   // #100 ESP = enemies only
             // W2S: Fl0rk VP matrix when available, else our lookAt project:
             CGPoint h = [reader w2sX:p.headPos.x y:p.headPos.y z:p.headPos.z];
             CGPoint f = [reader w2sX:p.worldPos.x y:p.worldPos.y z:p.worldPos.z];
@@ -237,6 +238,21 @@ typedef struct {
         sLastP = (NSInteger)players.count;
         FFOLog([NSString stringWithFormat:@"ESP boxes=%lu players=%lu",
                 (unsigned long)boxes.count, (unsigned long)players.count]);
+    }
+
+    // #100 VP self-heal: a bad probed matrix blanks EVERY box while
+    // players exist (log saw: VP accepted → boxes=0 players=7). If that
+    // persists >2 s, drop the matrix → lookAt fallback + reprobe.
+    static CFAbsoluteTime sAllBlanked = 0;
+    if (cfg.espEnabled && players.count > 2 && boxes.count == 0) {
+        if (sAllBlanked == 0) sAllBlanked = tNow;
+        else if (tNow - sAllBlanked > 2.0) {
+            sAllBlanked = 0;
+            [reader dropVP];
+            FFOLog(@"VP dropped (all boxes invalid 2s) → lookAt fallback");
+        }
+    } else {
+        sAllBlanked = 0;
     }
 
     // #94 box coordinate diagnostic (1 per 15 s while boxes exist)
