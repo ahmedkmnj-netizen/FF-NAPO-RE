@@ -60,5 +60,6 @@
 // #112: roster nickname for an entity (BEADLMGGGGL key @Player+0x408) —
 // nil when the map is empty or the key has no nameplate entry.
 NSString *FFRosterNameForEntity(uint64_t addr);
+NSString *FFRosterKeyDiag(uint64_t addr);   // #120 one-shot key compare
 
 // ============================================================

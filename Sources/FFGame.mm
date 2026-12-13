@@ -57,6 +57,16 @@ static BOOL FFNameFake(NSString *s) {
     // Player+0x408. profile@0x24D0 is unpopulated on remotes (nameDiag
     // `prof=.`) and every direct string field probes 1-char junk.
     name = FFRosterNameForEntity(addr);
+    static BOOL sEKDone = NO;   // #120: one-shot entity-vs-roster key diag
+    if (!sEKDone) {
+        NSString *kd = FFRosterKeyDiag(addr);
+        if (kd) {
+            sEKDone = YES;
+            NSString *line = [NSString stringWithFormat:@"rosterKey: %@", kd];
+            void (^h)(NSString *) = [FFGameReader shared].logHandler;
+            if (h) h(line); else NSLog(@"[FF] %@", line);
+        }
+    }
     if (FFNameFake(name) || name.length < 2 || name.length > 24) name = nil;
     uint64_t prof = 0, pn = 0;
     if (!name && [mem read:addr + OFF_PLAYER_PROFILE to:&prof size:8] &&

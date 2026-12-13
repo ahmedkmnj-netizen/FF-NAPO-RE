@@ -2209,6 +2209,7 @@ static uint64_t sRosterScene = 0;
             sKbTry, api, sc]];
     }
     static int sRAtt = 0;
+    static int sRScanPass = 0;   // #120: hoisted — latch needs it below
     sRAtt++;
     BOOL rlog = (sRAtt <= 3) || (sRAtt % 60 == 0);
     uint64_t kb = sKb;
@@ -2233,7 +2234,9 @@ static uint64_t sRosterScene = 0;
     if (!kb || sf < 0x100000000ULL || scene < 0x100000000ULL) return;
     // Refill per scene change; keep retrying while the nameplate dict is
     // still empty (nameplates bind a beat after the scene loads).
-    if (scene == sRosterScene && sRosterN >= 3) return;
+    // #120: don't freeze on early junk — keep scanning until at least one
+    // full heap pass completed (liveness check keeps junk out anyway).
+    if (scene == sRosterScene && sRosterN >= 3 && sRScanPass >= 1) return;
     // #115: the dump says UIOB...+0xC8=m_PlayerData, but the LIVE value
     // reads FLOATS there (0x3F58D8D9/0x3F800000=1.0f) → the runtime
     // controller class has a different layout. Probe: log the klass name,
@@ -2374,17 +2377,16 @@ static uint64_t sRosterScene = 0;
             sPdK = [self classScan:"PlayerData" ns:"COW"];
         }
         static uint64_t sRScanScene = 0;
-        static int sRScanPass = 0;
         static BOOL sRScanDone = NO;
         static int sRScanR = 0;
         static uint64_t sRScanA = 0;
-        static int sRScanHits = 0, sRScanOk = 0;
+        static int sRScanHits = 0, sRScanOk = 0, sRScanNick = 0;
         static uint64_t sRLastProg = 0;
         if (sRScanScene != scene) {
             sRScanScene = scene;
             sRScanPass = 0; sRScanDone = NO;
             sRScanR = 0; sRScanA = 0;
-            sRScanHits = 0; sRScanOk = 0;
+            sRScanHits = 0; sRScanOk = 0; sRScanNick = 0;
         }
         if (sPdK && !sRScanDone && sRScanPass < 3) {
             uint8_t needle[8];
@@ -2439,8 +2441,19 @@ static uint64_t sRosterScene = 0;
                                 ![nick hasPrefix:@"TXT"] &&
                                 ![nick hasPrefix:@"UI"] &&
                                 ![nick hasPrefix:@"txt"]) {
-                                uint8_t keyb[24];
-                                if ([mem read:O + 0x10 to:keyb size:24]) {
+                                sRScanNick++;
+                                // #120: liveness — a LIVE PlayerData's
+                                // player@0x100 → Player.id@0x408 must equal
+                                // its own id@0x10 (freed objects keep stale
+                                // player ptrs → mismatch → rejected).
+                                uint8_t keyb[24], pkey[24];
+                                uint64_t pl = 0;
+                                if ([mem read:O + 0x100 to:&pl size:8] &&
+                                    pl >= 0x100000000ULL &&
+                                    pl <= 0x800000000ULL &&
+                                    [mem read:pl + 0x408 to:pkey size:24] &&
+                                    [mem read:O + 0x10 to:keyb size:24] &&
+                                    memcmp(pkey, keyb, 24) == 0) {
                                     int dup = 0;
                                     for (int d = 0; d < got; d++)
                                         if (memcmp(sRoster[d].key, keyb,
@@ -2463,8 +2476,9 @@ static uint64_t sRosterScene = 0;
             if (sRScanDone) {
                 sRScanPass++;
                 [self log:[NSString stringWithFormat:
-                    @"rosterPD pass%d: k=0x%llX hits=%d ok=%d n=%d",
-                    sRScanPass, sPdK, sRScanHits, sRScanOk, got]];
+                    @"rosterPD pass%d: k=0x%llX hits=%d nick=%d ok=%d n=%d",
+                    sRScanPass, sPdK, sRScanHits, sRScanNick, sRScanOk,
+                    got]];
                 if (got < 3 && sRScanPass < 3) {
                     sRScanDone = NO;
                     sRScanR = 0; sRScanA = 0;
@@ -2474,8 +2488,9 @@ static uint64_t sRosterScene = 0;
                 if (nowp - sRLastProg > 1000000000ULL) {
                     sRLastProg = nowp;
                     [self log:[NSString stringWithFormat:
-                        @"rosterPD prog: r=%d a=0x%llX hits=%d ok=%d n=%d",
-                        sRScanR, sRScanA, sRScanHits, sRScanOk, got]];
+                        @"rosterPD prog: r=%d a=0x%llX hits=%d nick=%d ok=%d n=%d",
+                        sRScanR, sRScanA, sRScanHits, sRScanNick, sRScanOk,
+                        got]];
                 }
             }
         }
@@ -2484,8 +2499,13 @@ static uint64_t sRosterScene = 0;
         sRosterN = got;
         sRosterScene = scene;
         NSString *s0 = [mem readIL2CPPString:sRoster[0].str] ?: @"-";
+        char kh[49];
+        for (int i = 0; i < 24; i++)
+            snprintf(kh + i * 2, 3, "%02X", sRoster[0].key[i]);
+        kh[48] = 0;
         [self log:[NSString stringWithFormat:
-            @"roster: n=%d scene=0x%llX sample=%@", got, scene, s0]];
+            @"roster: n=%d scene=0x%llX sample=%@ key0=%s",
+            got, scene, s0, kh]];
     }
 }
 
@@ -2498,6 +2518,24 @@ NSString *FFRosterNameForEntity(uint64_t addr) {
         if (memcmp(k, sRoster[i].key, 24) == 0)
             return [mem readIL2CPPString:sRoster[i].str];
     return nil;
+}
+
+NSString *FFRosterKeyDiag(uint64_t addr) {   // #120 one-shot key compare
+    if (!addr || sRosterN == 0) return nil;
+    FFMemory *mem = [FFMemory shared];
+    uint8_t k[24];
+    if (![mem read:addr + 0x408 to:k size:24]) return nil;
+    int m = -1;
+    for (int i = 0; i < sRosterN; i++)
+        if (memcmp(k, sRoster[i].key, 24) == 0) { m = i; break; }
+    char eh[49], rh[49];
+    for (int i = 0; i < 24; i++) {
+        snprintf(eh + i * 2, 3, "%02X", k[i]);
+        snprintf(rh + i * 2, 3, "%02X", sRoster[0].key[i]);
+    }
+    eh[48] = rh[48] = 0;
+    return [NSString stringWithFormat:
+        @"e=0x%llX match=%d ent=%s ros0=%s", addr, m, eh, rh];
 }
 
 - (NSArray<FFPlayer *> *)updatePlayers {
