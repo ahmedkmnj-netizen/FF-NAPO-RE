@@ -214,11 +214,17 @@ typedef struct {
     // #95: W2S target = LIVE view bounds (portrait over our app,
     // landscape over FF) — init-time max/min was always-landscape.
     if (VW > 1 && VH > 1) [reader setScreenW:(float)VW h:(float)VH];
+    // #104 draw-time all-mate guard: if EVERYONE is flagged mate the
+    // flags are wrong (FFA/training share TeamColorStr) — draw them all.
+    BOOL allMateFrame = (players.count > 1);
+    if (allMateFrame) {
+        for (FFPlayer *ap in players) if (!ap.isTeammate) { allMateFrame = NO; break; }
+    }
     if (cfg.espEnabled && players.count) {
         [reader refreshFrame:players];   // #98 positions/HP/death @60Hz
         for (FFPlayer *p in players) {
             if (!p.alive) continue;
-            if (p.isTeammate) continue;   // #100 ESP = enemies only
+            if (p.isTeammate && !allMateFrame) continue;   // #100 ESP = enemies only
             // W2S: Fl0rk VP matrix when available, else our lookAt project:
             CGPoint h = [reader w2sX:p.headPos.x y:p.headPos.y z:p.headPos.z];
             CGPoint f = [reader w2sX:p.worldPos.x y:p.worldPos.y z:p.worldPos.z];
@@ -243,7 +249,7 @@ typedef struct {
             b.y = (float)h.y;
             b.width = bw;
             b.height = bh;
-            b.mate = p.isTeammate ? 1 : 0;
+            b.mate = (p.isTeammate && !allMateFrame) ? 1 : 0;
             b.hasHp = (p.maxHp > 0) ? 1 : 0;
             b.hpPct = p.maxHp > 0 ? MIN(1.f, (float)p.hp / (float)p.maxHp) : 0.f;
 
@@ -267,14 +273,14 @@ typedef struct {
 
     // #103: WHY blank? one line per ≥5 s with per-gate counts — nails
     // any remaining lookAt-phase blanks in the next user log.
-    BOOL computedBlank = (boxes.count == 0 && players.count > 2);
+    BOOL computedBlank = (cfg.espEnabled && boxes.count == 0 && players.count > 2);
     static CFAbsoluteTime sBlankLogAt = 0;
     if (computedBlank && tNow - sBlankLogAt > 5.0) {
         sBlankLogAt = tNow;
         int dN = 0, mN = 0, wN = 0, oN = 0, bN = 0;
         for (FFPlayer *p in players) {
             if (!p.alive) { dN++; continue; }
-            if (p.isTeammate) { mN++; continue; }
+            if (p.isTeammate && !allMateFrame) { mN++; continue; }
             CGPoint hh = [reader w2sX:p.headPos.x y:p.headPos.y z:p.headPos.z];
             CGPoint ff = [reader w2sX:p.worldPos.x y:p.worldPos.y z:p.worldPos.z];
             if (!isfinite(hh.x) || !isfinite(hh.y) || hh.x < -9990) { wN++; continue; }

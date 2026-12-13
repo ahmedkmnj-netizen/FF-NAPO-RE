@@ -196,9 +196,15 @@ static NSData *FFSilentWAVData(void) {
         // không hoạt động").
         float fovPx = MAX(cfg.aimFov, 1.f) * (float)MIN(W, H) / 90.0f;
 
+        // #104: same all-mate guard as ESP — wrong YES flags must not
+        // blind the aimbot (FFA/training: everyone shares TeamColorStr).
+        BOOL allMateAim = (players.count > 1);
+        if (allMateAim) {
+            for (FFPlayer *ap in players) if (!ap.isTeammate) { allMateAim = NO; break; }
+        }
         for (FFPlayer *p in players) {
             if (!p.alive) continue;
-            if (cfg.aimTeamCheck && p.isTeammate) continue;
+            if (cfg.aimTeamCheck && p.isTeammate && !allMateAim) continue;
             if (cfg.espMaxDistance > 0 && p.distance > cfg.espMaxDistance) continue;
             // Project the head directly at aim rate — stored headScreen
             // coords were scan-rate (0.5 s) and absent with ESP off.

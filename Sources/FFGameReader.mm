@@ -2358,6 +2358,18 @@ static BOOL FFVPish(const float *m) {
         [final addObject:p];
     }
 
+    // #104: ALL-MATE RESET EVERY TICK. This used to live inside the 6 s
+    // stats gate below — so the per-scan color-equality pass re-flagged
+    // EVERYONE as teammate (FFA/training share TeamColorStr) and the
+    // flags stayed YES for ~6 s → ESP blank "mate=N" windows + aim
+    // inFov=0 (the 12:18 log's root cause; stats always showed mate=0
+    // because the reset ran right before the print).
+    if (final.count > 1) {
+        BOOL allMate = YES;
+        for (FFPlayer *mp in final) if (!mp.isTeammate) { allMate = NO; break; }
+        if (allMate) for (FFPlayer *mp in final) mp.isTeammate = NO;
+    }
+
     // Surface cleanup stats to the UI log — #99:6s + change-only (the
     // 3s repeat with live hp values spammed ~20 lines/min and lagged play)
     static CFAbsoluteTime sLastStats = 0;
@@ -2388,16 +2400,8 @@ static BOOL FFVPish(const float *m) {
                     wv[0], wv[1], wv[2], wv[3], wv[4], wv[5]];
             }
         }
-        // #101: FFA/training modes have NO team structure — every
-        // player shares the same TeamColorStr/TeamModeID → ALL flagged
-        // mate → ESP drew nothing (mate=13/13, boxes=0 all session) and
-        // aim skipped everyone (inFov=0). If EVERYONE matches local,
-        // nobody does — reset before the draw/aim loops read the flags.
-        if (final.count > 1) {
-            BOOL allMate = YES;
-            for (FFPlayer *mp in final) if (!mp.isTeammate) { allMate = NO; break; }
-            if (allMate) for (FFPlayer *mp in final) mp.isTeammate = NO;
-        }
+        // #104: the all-mate reset now runs EVERY scan tick right after
+        // the player loop (moved out of this 6 s gate — see above).
         int mateN = 0;
         for (FFPlayer *mp in final) if (mp.isTeammate) mateN++;
         NSString *sl = [NSString stringWithFormat:
