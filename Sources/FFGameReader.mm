@@ -2198,8 +2198,10 @@ static uint64_t sRosterScene = 0;
         [self log:[NSString stringWithFormat:
             @"rosterDiag a=%d k=0x%llX sf=0x%llX sc=0x%llX nd=0x%llX nc=%d",
             sRAtt, kb, sf, scene, nd, nc]];
-    if (!kb || sf < 0x100000000ULL || scene < 0x100000000ULL ||
-        !ne2 || nc <= 0 || nc > 128) return;
+    // #116: nameplate links (nd/nc) are OPTIONAL — nc=0 the whole match
+    // when no nameplates are on screen (visibility-dependent); the
+    // PlayerData heap scan below runs regardless.
+    if (!kb || sf < 0x100000000ULL || scene < 0x100000000ULL) return;
     // Refill per scene change; keep retrying while the nameplate dict is
     // still empty (nameplates bind a beat after the scene loads).
     if (scene == sRosterScene && sRosterN > 0) return;
@@ -2315,7 +2317,7 @@ static uint64_t sRosterScene = 0;
         sRoster[got].str = nsp;
         got++;
     }
-    if (got == 0 && rlog) {
+    if (got == 0 && rlog && ne2 && nc > 0 && nc <= 128) {
         // first entry raw — pins WHICH link rejects (ctrl / pd / nsp)
         uint64_t e0 = ne2 + 0x20, c0 = 0, p0 = 0, n0 = 0;
         [mem read:e0 + 0x20 to:&c0 size:8];
@@ -2325,6 +2327,84 @@ static uint64_t sRosterScene = 0;
             [mem read:p0 + 0x38 to:&n0 size:8];
         [self log:[NSString stringWithFormat:
             @"rosterDiag0: e0ctrl=0x%llX pd=0x%llX nsp=0x%llX", c0, p0, n0]];
+    }
+    if (got == 0) {
+        // #116: nameplate dict is visibility-dependent (nc=0 this whole
+        // match) — scan the heap for PlayerData instances directly:
+        // klass@0 is authoritative, nickname@0x38, id BEADLMGGGGL@0x10
+        // is the SAME key the player dicts use (and Player+0x408).
+        static uint64_t sPdK = 0;
+        static int sPdKT = 0;
+        if (!sPdK && sPdKT < 3) {
+            sPdKT++;
+            sPdK = [self classScan:"PlayerData" ns:"COW"];
+        }
+        static int sPdScanN = 0;
+        if (sPdK && sPdScanN < 3 && (sPdScanN == 0 || sRAtt % 60 == 0)) {
+            sPdScanN++;
+            uint8_t needle[8];
+            memcpy(needle, &sPdK, 8);
+            uint64_t ranges[4][2] = {
+                {0x100000000ULL, 0x140000000ULL},
+                {0x140000000ULL, 0x1C0000000ULL},
+                {0x1C0000000ULL, 0x400000000ULL},
+                {0x400000000ULL, 0x800000000ULL},
+            };
+            size_t chunkSize = 256 * 1024;
+            uint8_t *buf = (uint8_t *)malloc(chunkSize);
+            if (buf) {
+                for (int r = 0; r < 4 && got < 40; r++) {
+                    uint64_t chunkNo = 0;
+                    for (uint64_t addr = ranges[r][0];
+                         addr < ranges[r][1] && got < 40;
+                         addr += (chunkSize - 8)) {
+                        vm_size_t outSize = 0;
+                        if (vm_read_overwrite(mem.targetTask, addr, chunkSize,
+                                              (vm_address_t)buf,
+                                              &outSize) != KERN_SUCCESS)
+                            continue;
+                        if (outSize < 8) continue;
+                        uint8_t *p = buf;
+                        size_t remain = (size_t)outSize;
+                        while (remain >= 8 && got < 40) {
+                            uint8_t *hit = (uint8_t *)memmem(p, remain, needle, 8);
+                            if (!hit) break;
+                            uint64_t O = addr + (uint64_t)(hit - buf);
+                            uint64_t q = 0;
+                            if ([mem read:O + 0x38 to:&q size:8] &&
+                                q > 0x100000000ULL && q < 0x800000000ULL) {
+                                NSString *nick = [mem readIL2CPPString:q];
+                                if (nick.length >= 2 && nick.length <= 24 &&
+                                    ![nick isEqualToString:@"Player"] &&
+                                    ![nick isEqualToString:@"PlayerNetwork"] &&
+                                    ![nick hasPrefix:@"TXT"] &&
+                                    ![nick hasPrefix:@"UI"] &&
+                                    ![nick hasPrefix:@"txt"]) {
+                                    uint8_t keyb[24];
+                                    if ([mem read:O + 0x10 to:keyb size:24]) {
+                                        int dup = 0;
+                                        for (int d = 0; d < got; d++)
+                                            if (memcmp(sRoster[d].key, keyb,
+                                                       24) == 0) { dup = 1; break; }
+                                        if (!dup) {
+                                            memcpy(sRoster[got].key, keyb, 24);
+                                            sRoster[got].str = q;
+                                            got++;
+                                        }
+                                    }
+                                }
+                            }
+                            p = hit + 1;
+                            remain = (size_t)outSize - (size_t)(p - buf);
+                        }
+                        if ((++chunkNo & 0xF) == 0) usleep(200);
+                    }
+                }
+                free(buf);
+            }
+            [self log:[NSString stringWithFormat:
+                @"rosterPD: k=0x%llX scan=%d n=%d", sPdK, sPdScanN, got]];
+        }
     }
     if (got > 0) {
         sRosterN = got;
