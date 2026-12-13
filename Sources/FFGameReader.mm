@@ -1186,8 +1186,10 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
         uint64_t arr = 0;
         [mem read:_camMgr + OFF_CAMMGR_CONTROLLERS to:&arr size:8];
         if (arr > 0x100000000ULL && arr < 0x800000000ULL) {
-            const int dataOffs[2] = {0x18, 0x20};
-            for (int d = 0; d < 2 && !camNat; d++) {
+            // #112: broaden — match4 waited camera native ×20 with mgr
+            // already resolved (off=0x0 calib=0 for 100 s).
+            const int dataOffs[5] = {0x10, 0x18, 0x20, 0x28, 0x30};
+            for (int d = 0; d < 5 && !camNat; d++) {
                 uint64_t base0 = 0;
                 [mem read:arr + dataOffs[d] to:&base0 size:8];
                 if (base0 < 0x100000000ULL || base0 > 0x800000000ULL) continue;
@@ -1205,6 +1207,25 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     }
 
     if (!camNat) {
+        // #112: log WHERE the chain dies (mgr → arr → base0 → cTr → nat)
+        // — match4: "waiting camera native" ×20 while mgr resolved.
+        static int sCNDiag = 0;
+        if (sCNDiag < 3) {
+            sCNDiag++;
+            uint64_t mgr2d = _camMgr, arr2 = 0, b2 = 0, t2 = 0, n2 = 0;
+            if (mgr2d > 0x100000000ULL && mgr2d < 0x800000000ULL)
+                [mem read:mgr2d + OFF_CAMMGR_CONTROLLERS to:&arr2 size:8];
+            if (arr2 > 0x100000000ULL && arr2 < 0x800000000ULL) {
+                [mem read:arr2 + 0x10 to:&b2 size:8];
+                if (b2 > 0x100000000ULL && b2 < 0x800000000ULL)
+                    [mem read:b2 + OFF_CCB_CAMERA_TRANSFORM to:&t2 size:8];
+                if (t2 > 0x100000000ULL && t2 < 0x800000000ULL)
+                    [mem read:t2 + OFF_MANAGED_CACHED_PTR to:&n2 size:8];
+            }
+            [self log:[NSString stringWithFormat:
+                @"camNatDiag: mgr=0x%llX arr=0x%llX b10=0x%llX cTr=0x%llX nat=0x%llX",
+                mgr2d, arr2, b2, t2, n2]];
+        }
         // #101: the CameraControllerManager (and its controllers) may be
         // created AFTER resolve while the match loads — retry the read on
         // every calib attempt instead of staying stuck forever (log saw
@@ -2043,6 +2064,73 @@ static BOOL FFVPish(const float *m) {
 // Cleanup rules (6r): dead → drop, recycled → drop, no attrs →
 // drop (loot/vehicles), empty name → drop, bad pos → drop.
 // ============================================================
+// ============================================================ #112 ROSTER NAMES
+// UIBaseScene.Instance (static +0x10) → UIInGameScene.m_PlayerNames
+// (Dictionary<BEADLMGGGGL,UIBaseController> @+0x2A0) → ctrl.m_PlayerData
+// (@+0xC8) → PlayerData.nickname (@+0x38). Entities carry the SAME
+// BEADLMGGGGL key at Player+0x408 (dump: MHGFKKALMDK) → byte-exact key
+// lookup gives the server nickname for every rostered player.
+typedef struct { uint8_t key[24]; uint64_t str; } FFRosterSlot;
+static FFRosterSlot sRoster[64];
+static int sRosterN = 0;
+static uint64_t sRosterScene = 0;
+
+- (void)rosterEnsure {
+    FFMemory *mem = [FFMemory shared];
+    uint64_t kb = (uint64_t)FFClassByName("UIBaseScene");
+    if (!kb) return;
+    uint64_t sf = 0, scene = 0;
+    if (![mem read:kb + OFF_KLASS_STATIC_FIELDS to:&sf size:8] ||
+        sf < 0x100000000ULL || sf > 0x800000000ULL) return;
+    if (![mem read:sf + 0x10 to:&scene size:8] ||
+        scene < 0x100000000ULL || scene > 0x800000000ULL) return;
+    // Refill per scene change; keep retrying while the nameplate dict is
+    // still empty (nameplates bind a beat after the scene loads).
+    if (scene == sRosterScene && sRosterN > 0) return;
+    uint64_t nd = 0;
+    if (![mem read:scene + 0x2A0 to:&nd size:8] ||
+        nd < 0x100000000ULL || nd > 0x800000000ULL) return;
+    uint64_t ne2 = 0; int32_t nc = 0;
+    if (![self readDict:nd entries:&ne2 count:&nc] || !ne2 ||
+        nc <= 0 || nc > 128) return;
+    int got = 0;
+    for (int i = 0; i < nc && got < 64; i++) {
+        uint64_t ent = ne2 + 0x20 + (uint64_t)i * 40;   // struct-key stride 40
+        uint64_t ctrl = 0, pd = 0, nsp = 0;
+        if (![mem read:ent + 0x20 to:&ctrl size:8] ||
+            ctrl < 0x100000000ULL || ctrl > 0x800000000ULL) continue;
+        if (![mem read:ctrl + 0xC8 to:&pd size:8] ||
+            pd < 0x100000000ULL || pd > 0x800000000ULL) continue;
+        if (![mem read:pd + 0x38 to:&nsp size:8] ||
+            nsp < 0x100000000ULL || nsp > 0x800000000ULL) continue;
+        NSString *nick = [mem readIL2CPPString:nsp];
+        if (nick.length < 2 || nick.length > 24) continue;
+        uint8_t kb2[24];
+        if (![mem read:ent + 8 to:kb2 size:24]) continue;
+        memcpy(sRoster[got].key, kb2, 24);
+        sRoster[got].str = nsp;
+        got++;
+    }
+    if (got > 0) {
+        sRosterN = got;
+        sRosterScene = scene;
+        NSString *s0 = [mem readIL2CPPString:sRoster[0].str] ?: @"-";
+        [self log:[NSString stringWithFormat:
+            @"roster: n=%d scene=0x%llX sample=%@", got, scene, s0]];
+    }
+}
+
+NSString *FFRosterNameForEntity(uint64_t addr) {
+    if (!addr || sRosterN == 0) return nil;
+    FFMemory *mem = [FFMemory shared];
+    uint8_t k[24];
+    if (![mem read:addr + 0x408 to:k size:24]) return nil;
+    for (int i = 0; i < sRosterN; i++)
+        if (memcmp(k, sRoster[i].key, 24) == 0)
+            return [mem readIL2CPPString:sRoster[i].str];
+    return nil;
+}
+
 - (NSArray<FFPlayer *> *)updatePlayers {
     NSMutableArray<FFPlayer *> *players = [NSMutableArray array];
 
@@ -2149,6 +2237,7 @@ static BOOL FFVPish(const float *m) {
         }
     }
     _probeNatN = 0;   // refill each tick for calibrate
+    [self rosterEnsure];   // #112: nameplate → PlayerData nicknames (per scene)
     uint64_t backupNats[6]; int nBackup = 0;  // dict natives — merged AFTER players
     uint64_t backupEnts[6] = {0, 0, 0, 0, 0, 0};
 
@@ -2206,19 +2295,34 @@ static BOOL FFVPish(const float *m) {
     // Correct stride first so real pushes land before the cap fills.
     if (isDictionary) {
         static int sEntStride = 0;   // #100: stride that actually yields values
-        int eStr[3]; int ne = 0;
-        if (sEntStride > 0) eStr[ne++] = sEntStride;
+        // #112: pick-then-push — trial-pushing EVERY stride polluted cEnt
+        // with the losing strides' garbage (validation burned klassFail/
+        // kZero on it), and net-new dedup let a garbage stride win the
+        // `got` tie-break (pdDiag 148 es=20 got=2 → cached dead stride →
+        // P148 pushed 0 for whole matches). Count RAW in-range values
+        // first (no push), then push ONCE with the winner. First-max tie
+        // keeps the il2cpp-correct stride (listed first) on equal counts.
         // #111: uint-key Entry = hash4+next4+key4+pad4+value8 = 24 (value@16)
-        // FIRST; +0x20 = array DATA offset (obj+bounds+len — same +0x20 the
-        // device-verified PRI/HP reads use; pdDiag got=3/15 + kZeroDiag
-        // e=0x3FFFFFFFF = hash/next read as value proved the missing offset).
-        else { eStr[ne++] = 24; eStr[ne++] = 16; eStr[ne++] = 20; }
-        int eBest = 0, eBestN = -1;
-        for (int esi = 0; esi < ne; esi++) {
-            int es = eStr[esi], before = nEnt;
+        // FIRST; +0x20 = array DATA offset (obj+bounds+len — device-pin).
+        int esCommit = sEntStride;
+        if (esCommit <= 0) {
+            const int eStr[3] = {24, 16, 20};
+            int eBest = 0, eBestN = -1;
+            for (int esi = 0; esi < 3; esi++) {
+                int es = eStr[esi], rawN = 0;
+                for (int i = 0; i < count; i++) {
+                    uint64_t pl = 0;
+                    [mem read:entries + 0x20 + (uint64_t)i * es + (es - 8) to:&pl size:8];
+                    if (pl >= 0x100000000ULL && pl <= 0x800000000ULL) rawN++;
+                }
+                if (rawN > eBestN) { eBestN = rawN; eBest = es; }
+            }
+            if (eBestN > 0) { esCommit = eBest; sEntStride = eBest; }
+        }
+        if (esCommit > 0) {
             for (int i = 0; i < count; i++) {
                 uint64_t pl = 0;
-                [mem read:entries + 0x20 + (uint64_t)i * es + (es - 8) to:&pl size:8];
+                [mem read:entries + 0x20 + (uint64_t)i * esCommit + (esCommit - 8) to:&pl size:8];
                 FFPUSH(cEnt, nEnt, 160, pl);
                 // Stash dict-entity natives as BACKUP probes (loot etc.) —
                 // player natives get probe slots first (validation loop),
@@ -2240,10 +2344,7 @@ static BOOL FFVPish(const float *m) {
                     }
                 }
             }
-            int got = nEnt - before;
-            if (got > eBestN) { eBestN = got; eBest = es; }
         }
-        if (sEntStride == 0 && eBestN > 0) sEntStride = eBest;
     }
 
     // Player dicts on the Match object — dump.cs JMAGGLCNGIG has FIVE
@@ -2272,33 +2373,47 @@ static BOOL FFVPish(const float *m) {
                 // 0x148 is Dictionary<byte,Player> → stride 16.
                 // Correct stride FIRST so real pushes precede garbage.
                 static int sPdStride[5] = {0, 0, 0, 0, 0};   // #100 cache
-                int strides[6]; int ns = 0;
-                if (sPdStride[d] > 0) {
-                    strides[ns++] = sPdStride[d];
-                } else if (d == 3) {
-                    // #110: byte-key Entry = hash4+next4+key1+pad7+value8
-                    // = stride 24 (value@16) — il2CPP-correct FIRST; the old
-                    // 16-first order could cache a garbage stride on a tie.
-                    strides[ns++] = 24; strides[ns++] = 16; strides[ns++] = 20;
-                } else {
-                    strides[ns++] = 40; strides[ns++] = 36; strides[ns++] = 24;
-                    strides[ns++] = 20; strides[ns++] = 16;
+                // #112: pick-then-push + RAW in-range metric (entity note):
+                // trial pushes polluted cP148 and net-new dedup let garbage
+                // strides win — 148 cached es=20 got=2 → P148 dead all
+                // match2/3 (acc=0). First-max: on tie the correct stride
+                // (listed first) wins, so uid-garbage at wrong byte offsets
+                // can't outrank the real value slot.
+                int esC = sPdStride[d];
+                if (esC <= 0) {
+                    int strides[6]; int ns = 0;
+                    if (d == 3) {
+                        // #110: byte-key Entry = hash4+next4+key1+pad7+value8
+                        // = stride 24 (value@16) — il2cpp-correct FIRST.
+                        strides[ns++] = 24; strides[ns++] = 16; strides[ns++] = 20;
+                    } else {
+                        strides[ns++] = 40; strides[ns++] = 36; strides[ns++] = 24;
+                        strides[ns++] = 20; strides[ns++] = 16;
+                    }
+                    int pBest = 0, pBestN = -1;
+                    for (int si = 0; si < ns; si++) {
+                        int es = strides[si], rawN = 0;
+                        for (int i = 0; i < pc; i++) {
+                            uint64_t pl = 0;
+                            // #111: +0x20 array data (see entity-dict note)
+                            [mem read:pe + 0x20 + (uint64_t)i * es + (es - 8) to:&pl size:8];
+                            if (pl >= 0x100000000ULL && pl <= 0x800000000ULL) rawN++;
+                        }
+                        if (rawN > pBestN) { pBestN = rawN; pBest = es; }
+                    }
+                    if (pBestN > 0) { esC = pBest; sPdStride[d] = pBest; }
                 }
-                int pBest = 0, pBestN = -1;
-                for (int si = 0; si < ns; si++) {
-                    int es = strides[si], before = nP148;
+                int pRaw = 0;
+                if (esC > 0) {
                     for (int i = 0; i < pc; i++) {
                         uint64_t pl = 0;
-                        // #111: +0x20 array data (see entity-dict note)
-                        [mem read:pe + 0x20 + (uint64_t)i * es + (es - 8) to:&pl size:8];
+                        [mem read:pe + 0x20 + (uint64_t)i * esC + (esC - 8) to:&pl size:8];
+                        if (pl >= 0x100000000ULL && pl <= 0x800000000ULL) pRaw++;
                         FFPUSH(cP148, nP148, 200, pl);
                     }
-                    int got = nP148 - before;
-                    if (got > pBestN) { pBestN = got; pBest = es; }
                 }
-                if (sPdStride[d] == 0 && pBestN > 0) sPdStride[d] = pBest;
-                pdEs[d] = pBest;
-                pdGot[d] = pBestN > 0 ? pBestN : 0;
+                pdEs[d] = esC;
+                pdGot[d] = pRaw;
             }
         }
         // #110: per-dict stride/got — pins why kZero=14 (garbage values)

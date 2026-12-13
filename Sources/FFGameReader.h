@@ -52,6 +52,13 @@
 // (portrait NAPO view = 414x736, FF landscape view = 736x414).
 - (void)setScreenW:(float)w h:(float)h;
 
+// #112: fill/refresh the roster nickname map (nameplate → PlayerData)
+- (void)rosterEnsure;
+
 @end
+
+// #112: roster nickname for an entity (BEADLMGGGGL key @Player+0x408) —
+// nil when the map is empty or the key has no nameplate entry.
+NSString *FFRosterNameForEntity(uint64_t addr);
 
 // ============================================================

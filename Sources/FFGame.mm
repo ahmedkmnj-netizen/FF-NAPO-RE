@@ -52,20 +52,29 @@ static BOOL FFNameFake(NSString *s) {
     // OriginalNickName@0x498 reads 1-char junk ("_", ":", "Q" — nameDiag
     // pinned it). 0x498 stays as fallback (it works for LOCAL).
     NSString *name = nil;
+    // #112: roster nickname FIRST — UIBaseScene.Instance nameplate dict
+    // → PlayerData.nickname@0x38, linked by the BEADLMGGGGL key at
+    // Player+0x408. profile@0x24D0 is unpopulated on remotes (nameDiag
+    // `prof=.`) and every direct string field probes 1-char junk.
+    name = FFRosterNameForEntity(addr);
+    if (FFNameFake(name) || name.length < 2 || name.length > 24) name = nil;
     uint64_t prof = 0, pn = 0;
-    if ([mem read:addr + OFF_PLAYER_PROFILE to:&prof size:8] &&
+    if (!name && [mem read:addr + OFF_PLAYER_PROFILE to:&prof size:8] &&
         prof > 0x100000000ULL && prof < 0x800000000ULL &&
         [mem read:prof + OFF_PROFILE_NICK to:&pn size:8] &&
         pn > 0x100000000ULL && pn < 0x800000000ULL)
         name = [mem readIL2CPPString:pn];
     if (FFNameFake(name) || name.length < 2 || name.length > 24) name = nil;
-    // #111: GameObject.name — Component.m_GameObject sits at 0x10 (Object
-    // header) and FF names the player GO with the account nick. Prefab
-    // style names (contain "_") are rejected; guards keep junk out.
+    // #112: addr+0x10 is Object.m_CachedPtr (NATIVE — nameDiag go=(nonm)
+    // proved its bytes never hold m_GameObject). Player's OWN GameObject
+    // fields are dump-verified: OLJBOBIBIOA@0x308, BKMONKNGPLC@0x390,
+    // JDFIFODGOPB@0x3A0. Prefab-style names (contain "_") rejected.
     if (!name) {
-        uint64_t go = 0;
-        if ([mem read:addr + 0x10 to:&go size:8] &&
-            go > 0x100000000ULL && go < 0x800000000ULL) {
+        static const int goOffs[3] = {0x308, 0x390, 0x3A0};
+        for (int g = 0; g < 3 && !name; g++) {
+            uint64_t go = 0;
+            if (![mem read:addr + (uint64_t)goOffs[g] to:&go size:8] ||
+                go < 0x100000000ULL || go > 0x800000000ULL) continue;
             static const int nmOffs[9] = {0x40, 0x48, 0x50, 0x58, 0x60,
                                          0x68, 0x70, 0x78, 0x80};
             for (int i = 0; i < 9 && !name; i++) {
