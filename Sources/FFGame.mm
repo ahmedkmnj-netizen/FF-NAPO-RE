@@ -28,6 +28,18 @@ static int32_t FFRepI(FFMemory *mem, uint64_t elem) {
 }
 
 @implementation FFPlayer
+// #109: placeholder / class-style strings are NOT real nicknames — reject
+// them from the primary read and the alt scan (mirrors FFGameReader).
+static BOOL FFNameFake(NSString *s) {
+    if (!s.length) return NO;
+    if ([s caseInsensitiveCompare:@"PlayerNetwork"] == NSOrderedSame) return YES;
+    if ([s caseInsensitiveCompare:@"Player"] == NSOrderedSame) return YES;
+    if ([s rangeOfString:@"Training"
+                 options:NSCaseInsensitiveSearch].location != NSNotFound) return YES;
+    if ([s rangeOfString:@"Player_"].location != NSNotFound) return YES;
+    return NO;
+}
+
 - (void)updateFromAddress:(uint64_t)addr {
     self.address = addr;
     self.hpVarIdx = -1;          // #100: which PRI var held HP (found below)
@@ -42,6 +54,9 @@ static int32_t FFRepI(FFMemory *mem, uint64_t elem) {
     NSString *name = nil;
     if ([mem readPtr:addr + OFF_PLAYER_NAME to:&namePtr] && namePtr)
         name = [mem readIL2CPPString:namePtr];
+    // #109: "PlayerNetwork"/"Player"/class-style at 0x498 are placeholders
+    // — fall through to the alt offsets (user: real matches showed them too).
+    if (FFNameFake(name)) name = nil;
     if (name.length < 2) {
         static const int altOffs[4] = {0x490, 0x520, 0x460, 0x468};
         NSString *best = nil;
@@ -52,6 +67,7 @@ static int32_t FFRepI(FFMemory *mem, uint64_t elem) {
             if (p < 0x100000000ULL || p > 0x800000000ULL) continue;
             NSString *s = [mem readIL2CPPString:p];
             if (s.length < 2 || s.length > 20) continue;
+            if (FFNameFake(s)) continue;   // #109 junk ≠ nick
             if ([s rangeOfString:@"_"].location != NSNotFound) continue;
             if ([s hasPrefix:@"TXT"] || [s hasPrefix:@"UI"] || [s hasPrefix:@"txt"]) continue;
             if (!best || s.length > best.length) { best = s; bestOff = altOffs[i]; }

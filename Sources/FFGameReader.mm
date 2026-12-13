@@ -638,6 +638,7 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
         uint64_t k = 0;
         [mem read:_localPlayer to:&k size:8];
         if (k > 0x100000000ULL && k < 0x800000000ULL) {
+            k &= ~7ULL;   // #109: tag bits (log Lklass=0x102F8DA21 vs …20)
             _playerKlass = k;
             [self log:[NSString stringWithFormat:@"Lklass=0x%llX (Player filter)", k]];
         }
@@ -1009,7 +1010,21 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag,
 // (char* into metadata), NOT an il2cpp String — run77 kfn=?/? came from
 // reading it as readIL2CPPString. Probe pointer slots +0x10..+0x30, then
 // validate as an identifier-ish C string.
+// #109: placeholder / class-style strings are NOT real nicknames — the
+// user's matches showed "PlayerNetwork" everywhere (klass-tag or junk
+// fields, never a real name).
+static BOOL FFNameFake(NSString *s) {
+    if (!s.length) return NO;
+    if ([s caseInsensitiveCompare:@"PlayerNetwork"] == NSOrderedSame) return YES;
+    if ([s caseInsensitiveCompare:@"Player"] == NSOrderedSame) return YES;
+    if ([s rangeOfString:@"Training"
+                 options:NSCaseInsensitiveSearch].location != NSNotFound) return YES;
+    if ([s rangeOfString:@"Player_"].location != NSNotFound) return YES;
+    return NO;
+}
+
 static NSString *FFKlassName(FFMemory *mem, uint64_t k) {
+    k &= ~7ULL;   // #109: klass ptrs carry tag bits (Lklass=…21)
     if (!k || k < 0x100000000ULL || k > 0x800000000ULL) return nil;
     for (int off = 0x10; off <= 0x30; off += 8) {
         uint64_t p = 0;
@@ -1039,12 +1054,14 @@ static NSString *FFKlassName(FFMemory *mem, uint64_t k) {
 // Walk runtime klass parent chain (parent ptr among +0x40..+0x58, v31
 // layout varies by build) — accept if any hop == the local Player klass.
 static BOOL FFIsSubclass(FFMemory *mem, uint64_t k, uint64_t base) {
+    k &= ~7ULL; base &= ~7ULL;   // #109 tag bits on klass pointers
     if (!k || k < 0x100000000ULL || k > 0x800000000ULL) return NO;
     for (int hop = 0; hop < 5; hop++) {
         uint64_t nxt = 0;
         for (int po = 0; po < 4; po++) {
             uint64_t q = 0;
             [mem read:k + 0x40 + (uint64_t)po * 8 to:&q size:8];
+            q &= ~7ULL;
             if (q == base) return YES;
             if (!nxt && q >= 0x100000000ULL && q <= 0x800000000ULL && q != k)
                 nxt = q;
@@ -1784,7 +1801,10 @@ static BOOL FFVPish(const float *m) {
 }
 
 - (CGPoint)w2sX:(float)x y:(float)y z:(float)z {
-    if (_vpOK && !_vpStale) {
+    // #109: the camera POSE owns projection when valid — the accepted VP
+    // matrices kept mirroring/staling (m0<0 windows = "name reversed"
+    // complaint); VP only runs while the pose is unavailable.
+    if (!_camPoseOK && _vpOK && !_vpStale) {
         float *m = _vpCur;
         float w = m[3] * x + m[7] * y + m[11] * z + m[15];
         if (w < 0.5f) return CGPointMake(-9999, -9999);
@@ -2277,6 +2297,7 @@ static BOOL FFVPish(const float *m) {
             BOOL fromWorld = NO;   // accepted via world-name gate (skip attr)
             NSString *worldTag = nil; // klass-name display when no nickname
             NSString *wn = nil;    // world-accept validated name (hoisted #96)
+            BOOL wnField = NO;     // #109: wn came from a REAL string field
             if (entity == _localPlayer) { localSeen = YES; continue; }
             BOOL dup = NO;
             for (FFPlayer *q in players) if (q.address == entity) { dup = YES; break; }
@@ -2284,6 +2305,7 @@ static BOOL FFVPish(const float *m) {
             if (_playerKlass) {
                 uint64_t k = 0;
                 [mem read:entity to:&k size:8];
+                k &= ~7ULL;   // #109: tag bits (kfail=0x1438FE6C1 ODD → klass read broke)
                 if (k == 0 || k < 0x100000000ULL || k > 0x800000000ULL) kZero++;
                 if (k != _playerKlass) {
                     BOOL accepted = NO;
@@ -2292,28 +2314,34 @@ static BOOL FFVPish(const float *m) {
                         BOOL knownBad = NO;
                         for (int t = 0; t < nkf; t++) if (kfail[t] == k) { knownBad = YES; break; }
                         if (!knownBad) {
+                            // #109: name the klass FIRST — it feeds the
+                            // training-bot reject, the Player* accept and the
+                            // kfail cache (once per distinct klass; cheap).
+                            NSString *kn = FFKlassName(mem, k);
+                            if (kn.length &&
+                                [kn rangeOfString:@"Training"
+                                          options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                                // #109 (user decision): HIDE training bots —
+                                // reverses #97's show-bots request.
+                                klassFail++;
+                                continue;
+                            }
                             // new klass: maybe a Player SUBCLASS (run71 kfail
                             // showed 2 unknown klasses among 16 rejects)
                             if (FFIsSubclass(mem, k, _playerKlass)) {
                                 if (nks < 4) ksub[nks++] = k;
                                 accepted = YES;
-                            } else {
-                                // #97 dump.cs: Player_TrainingHumanTarget : Player
-                                // (td34599) — parent-walk misses it, so training
-                                // bots fell to world-accept (no HP, klass-name).
-                                // Accept Player* klasses BY NAME → real Player
-                                // path: nickname@0x498 + PRI hp var0/1 + attr.
-                                NSString *kn = FFKlassName(mem, k);
-                                if (kn.length &&
-                                    [kn rangeOfString:@"Player"
-                                              options:NSCaseInsensitiveSearch].location != NSNotFound) {
-                                    if (nks < 4) ksub[nks++] = k;
-                                    accepted = YES;
-                                    worldTag = kn;   // only if nickname weak
-                                } else if (nkf < 4 &&
-                                           k >= 0x100000000ULL && k <= 0x800000000ULL) {
-                                    kfail[nkf++] = k;
-                                }
+                            } else if (kn.length &&
+                                       [kn rangeOfString:@"Player"
+                                                 options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                                // #97 dump.cs: Player* klasses accepted BY NAME
+                                // (parent-walk misses direct subclasses).
+                                if (nks < 4) ksub[nks++] = k;
+                                accepted = YES;
+                                worldTag = kn;   // klass tag — NOT displayed (#109)
+                            } else if (nkf < 4 &&
+                                       k >= 0x100000000ULL && k <= 0x800000000ULL) {
+                                kfail[nkf++] = k;
                             }
                         }
                     }
@@ -2328,7 +2356,11 @@ static BOOL FFVPish(const float *m) {
                             if ([mem read:entity + (uint64_t)nOffs[ni] to:&np size:8] &&
                                 np > 0x100000000ULL && np < 0x800000000ULL) {
                                 NSString *s = [mem readIL2CPPString:np];
-                                if (s.length >= 2 && s.length <= 64) wn = s;
+                                if (s.length >= 2 && s.length <= 64 &&
+                                    !FFNameFake(s)) {   // #109 junk ≠ nick
+                                    wn = s;
+                                    wnField = YES;      // real string field
+                                }
                             }
                         }
                         if (!wn) {
@@ -2386,16 +2418,37 @@ static BOOL FFVPish(const float *m) {
             [p updateFromAddress:entity];
             if (fromWorld) {
                 // #96: entity is NOT a Player object — updateFromAddress's
-                // Player-field reads (OriginalNickName@0x498, PRI pool) are
-                // garbage here → 1-char names + always-full fake HP bars.
-                // Use the world-accept validated name / klass tag instead,
-                // and zero HP so no fake bar renders (alive rule unchanged).
-                if (wn.length >= 2) p.name = wn;
-                else if (worldTag.length) p.name = worldTag;
+                // Player-field reads are garbage here → zero HP (alive rule
+                // unchanged). #109: only REAL string-field names display —
+                // klass tags ("PlayerNetwork"/"Player_Training…") were the
+                // placeholders the user rejected; blank beats wrong while
+                // nameDiag pins the true source.
+                p.name = (wnField && wn.length >= 2) ? wn : @"";
                 p.hp = 0;
                 p.maxHp = 0;
-            } else if (p.name.length < 2 && worldTag.length) {
-                p.name = worldTag;   // klass-name display (exact-Player path)
+            }
+            // #109: NO klass-tag fallback for weak nicks (same reason).
+            // nameDiag one-shot: raw name fields + klass tag for the first
+            // 3 accepted players — the log that pins the real nickname.
+            static int sNameDiagN = 0;
+            if (sNameDiagN < 3) {
+                sNameDiagN++;
+                uint64_t kd = 0;   // klass of THIS entity (k is block-scoped)
+                [mem read:entity to:&kd size:8];
+                kd &= ~7ULL;
+                NSMutableString *dg = [NSMutableString stringWithFormat:
+                    @"nameDiag s%d e=0x%llX k=0x%llX wn=%@(%d) tag=%@ → name=%@ |",
+                    src, entity, kd, wn ?: @"-", wnField, worldTag ?: @"-",
+                    p.name.length ? p.name : @"(blank)"];
+                for (int i = 0; i < 5; i++) {
+                    static const int co[5] = {0x498, 0x490, 0x520, 0x460, 0x468};
+                    uint64_t np2 = 0; NSString *sv = @"(nil)";
+                    if ([mem read:entity + (uint64_t)co[i] to:&np2 size:8] &&
+                        np2 > 0x100000000ULL && np2 < 0x800000000ULL)
+                        sv = [mem readIL2CPPString:np2] ?: @"(badptr)";
+                    [dg appendFormat:@" %X=%@", co[i], sv];
+                }
+                [self log:dg];
             }
             if (p.address) { [players addObject:p]; added++; accSrc[src]++; }
         }
@@ -2592,6 +2645,24 @@ static BOOL FFVPish(const float *m) {
     // flags stayed YES for ~6 s → ESP blank "mate=N" windows + aim
     // inFov=0 (the 12:18 log's root cause; stats always showed mate=0
     // because the reset ran right before the print).
+    // #109 team diag (one-shot): why does the mate cull miss?
+    static BOOL sTeamDiag = NO;
+    if (!sTeamDiag && final.count >= 2) {
+        sTeamDiag = YES;
+        NSString *cd[2] = {@"(nil)", @"(nil)"}; int td[2] = {0, 0};
+        for (int i = 0; i < 2 && i < (int)final.count; i++) {
+            FFPlayer *tp = final[i];
+            uint64_t cp = 0;
+            if ([mem read:tp.address + OFF_PLAYER_TEAM_COLOR to:&cp size:8] &&
+                cp > 0x100000000ULL && cp < 0x800000000ULL)
+                cd[i] = [mem readIL2CPPString:cp] ?: @"(badptr)";
+            td[i] = tp.team;
+        }
+        [self log:[NSString stringWithFormat:
+            @"teamDiag: local color=%@ team=%d | p0 color=%@ team=%d | p1 color=%@ team=%d",
+            _localTeamColor ?: @"(nil)", _localTeam,
+            cd[0], td[0], cd[1], td[1]]];
+    }
     if (final.count > 1) {
         BOOL allMate = YES;
         for (FFPlayer *mp in final) if (!mp.isTeammate) { allMate = NO; break; }
