@@ -2233,7 +2233,7 @@ static uint64_t sRosterScene = 0;
     if (!kb || sf < 0x100000000ULL || scene < 0x100000000ULL) return;
     // Refill per scene change; keep retrying while the nameplate dict is
     // still empty (nameplates bind a beat after the scene loads).
-    if (scene == sRosterScene && sRosterN > 0) return;
+    if (scene == sRosterScene && sRosterN >= 3) return;
     // #115: the dump says UIOB...+0xC8=m_PlayerData, but the LIVE value
     // reads FLOATS there (0x3F58D8D9/0x3F800000=1.0f) → the runtime
     // controller class has a different layout. Probe: log the klass name,
@@ -2244,7 +2244,9 @@ static uint64_t sRosterScene = 0;
     static uint32_t sROff = 0;
     static BOOL sRIdent = NO;
     static int sRProbeN = 0;
-    int got = 0;
+    // #118: continue accumulating across ticks for the same scene so the
+    // incremental PD scan's finds survive to the next rosterEnsure call.
+    int got = (scene == sRosterScene) ? sRosterN : 0;
     for (int i = 0; i < nc && got < 64; i++) {
         uint64_t ent = ne2 + 0x20 + (uint64_t)i * 40;   // struct-key stride 40
         uint64_t ctrl = 0;
@@ -2357,23 +2359,36 @@ static uint64_t sRosterScene = 0;
         [self log:[NSString stringWithFormat:
             @"rosterDiag0: e0ctrl=0x%llX pd=0x%llX nsp=0x%llX", c0, p0, n0]];
     }
-    if (got == 0) {
-        // #116: nameplate dict is visibility-dependent (nc=0 this whole
-        // match) — scan the heap for PlayerData instances directly:
-        // klass@0 is authoritative, nickname@0x38, id BEADLMGGGGL@0x10
-        // is the SAME key the player dicts use (and Player+0x408).
+    if (got < 40) {
+        // #116/#118: nameplate dict is visibility-dependent — scan the
+        // heap for PlayerData instances (klass@0 needle, nickname@0x38,
+        // id BEADLMGGGGL@0x10). #118: INCREMENTAL ≤256 chunks (64MB) per
+        // tick with a resume cursor (v1 blocked the tick ~20s); hit/ok
+        // counters; nickname ptr range relaxed (low string addrs like
+        // 0x2A500840 were observed); state resets on scene change; up to
+        // 3 passes while the roster stays < 3.
         static uint64_t sPdK = 0;
         static int sPdKT = 0;
         if (!sPdK && sPdKT < 3) {
             sPdKT++;
             sPdK = [self classScan:"PlayerData" ns:"COW"];
         }
-        static int sPdScanN = 0;
-        if (sPdK && sPdScanN < 3 && (sPdScanN == 0 || sRAtt % 60 == 0)) {
-            sPdScanN++;
+        static uint64_t sRScanScene = 0;
+        static int sRScanPass = 0;
+        static BOOL sRScanDone = NO;
+        static int sRScanR = 0;
+        static uint64_t sRScanA = 0;
+        static int sRScanHits = 0, sRScanOk = 0;
+        if (sRScanScene != scene) {
+            sRScanScene = scene;
+            sRScanPass = 0; sRScanDone = NO;
+            sRScanR = 0; sRScanA = 0;
+            sRScanHits = 0; sRScanOk = 0;
+        }
+        if (sPdK && !sRScanDone && sRScanPass < 3) {
             uint8_t needle[8];
             memcpy(needle, &sPdK, 8);
-            uint64_t ranges[4][2] = {
+            static const uint64_t ranges[4][2] = {
                 {0x100000000ULL, 0x140000000ULL},
                 {0x140000000ULL, 0x1C0000000ULL},
                 {0x1C0000000ULL, 0x400000000ULL},
@@ -2382,60 +2397,73 @@ static uint64_t sRosterScene = 0;
             size_t chunkSize = 256 * 1024;
             uint8_t *buf = (uint8_t *)malloc(chunkSize);
             if (buf) {
-                for (int r = 0; r < 4 && got < 40; r++) {
-                    uint64_t chunkNo = 0;
-                    for (uint64_t addr = ranges[r][0];
-                         addr < ranges[r][1] && got < 40;
-                         addr += (chunkSize - 8)) {
-                        vm_size_t outSize = 0;
-                        if (vm_read_overwrite(mem.targetTask, addr, chunkSize,
-                                              (vm_address_t)buf,
-                                              &outSize) != KERN_SUCCESS)
-                            continue;
-                        if (outSize < 8) continue;
-                        uint8_t *p = buf;
-                        size_t remain = (size_t)outSize;
-                        while (remain >= 8 && got < 40) {
-                            uint8_t *hit = (uint8_t *)memmem(p, remain, needle, 8);
-                            if (!hit) break;
-                            uint64_t O = addr + (uint64_t)(hit - buf);
-                            uint64_t q = 0;
-                            if ([mem read:O + 0x38 to:&q size:8] &&
-                                q > 0x100000000ULL && q < 0x800000000ULL) {
-                                NSString *nick = [mem readIL2CPPString:q];
-                                if (nick.length >= 2 && nick.length <= 24 &&
-                                    ![nick isEqualToString:@"Player"] &&
-                                    ![nick isEqualToString:@"PlayerNetwork"] &&
-                                    ![nick hasPrefix:@"TXT"] &&
-                                    ![nick hasPrefix:@"UI"] &&
-                                    ![nick hasPrefix:@"txt"]) {
-                                    uint8_t keyb[24];
-                                    if ([mem read:O + 0x10 to:keyb size:24]) {
-                                        int dup = 0;
-                                        for (int d = 0; d < got; d++)
-                                            if (memcmp(sRoster[d].key, keyb,
-                                                       24) == 0) { dup = 1; break; }
-                                        if (!dup) {
-                                            memcpy(sRoster[got].key, keyb, 24);
-                                            sRoster[got].str = q;
-                                            got++;
-                                        }
+                int budget = 256;
+                while (budget-- > 0 && got < 40) {
+                    if (sRScanR >= 4) { sRScanDone = YES; break; }
+                    uint64_t base = ranges[sRScanR][0];
+                    uint64_t end = ranges[sRScanR][1];
+                    uint64_t addr = sRScanA ? sRScanA : base;
+                    if (addr >= end) { sRScanR++; sRScanA = 0; continue; }
+                    vm_size_t outSize = 0;
+                    BOOL rd = (vm_read_overwrite(mem.targetTask, addr,
+                                                  chunkSize,
+                                                  (vm_address_t)buf,
+                                                  &outSize) == KERN_SUCCESS);
+                    uint64_t next = addr + (chunkSize - 8);
+                    if (next >= end) { sRScanR++; sRScanA = 0; }
+                    else sRScanA = next;
+                    if (!rd || outSize < 8) continue;
+                    uint8_t *p = buf;
+                    size_t remain = (size_t)outSize;
+                    while (remain >= 8 && got < 40) {
+                        uint8_t *hit = (uint8_t *)memmem(p, remain, needle, 8);
+                        if (!hit) break;
+                        uint64_t O = addr + (uint64_t)(hit - buf);
+                        sRScanHits++;
+                        uint64_t q = 0;
+                        if ([mem read:O + 0x38 to:&q size:8] &&
+                            q >= 0x10000ULL && q < 0x800000000ULL) {
+                            NSString *nick = [mem readIL2CPPString:q];
+                            if (nick.length >= 2 && nick.length <= 24 &&
+                                ![nick isEqualToString:@"Player"] &&
+                                ![nick isEqualToString:@"PlayerNetwork"] &&
+                                ![nick hasPrefix:@"TXT"] &&
+                                ![nick hasPrefix:@"UI"] &&
+                                ![nick hasPrefix:@"txt"]) {
+                                uint8_t keyb[24];
+                                if ([mem read:O + 0x10 to:keyb size:24]) {
+                                    int dup = 0;
+                                    for (int d = 0; d < got; d++)
+                                        if (memcmp(sRoster[d].key, keyb,
+                                                   24) == 0) { dup = 1; break; }
+                                    if (!dup) {
+                                        memcpy(sRoster[got].key, keyb, 24);
+                                        sRoster[got].str = q;
+                                        got++;
+                                        sRScanOk++;
                                     }
                                 }
                             }
-                            p = hit + 1;
-                            remain = (size_t)outSize - (size_t)(p - buf);
                         }
-                        if ((++chunkNo & 0xF) == 0) usleep(200);
+                        p = hit + 1;
+                        remain = (size_t)outSize - (size_t)(p - buf);
                     }
                 }
                 free(buf);
             }
-            [self log:[NSString stringWithFormat:
-                @"rosterPD: k=0x%llX scan=%d n=%d", sPdK, sPdScanN, got]];
+            if (sRScanDone) {
+                sRScanPass++;
+                [self log:[NSString stringWithFormat:
+                    @"rosterPD pass%d: k=0x%llX hits=%d ok=%d n=%d",
+                    sRScanPass, sPdK, sRScanHits, sRScanOk, got]];
+                if (got < 3 && sRScanPass < 3) {
+                    sRScanDone = NO;
+                    sRScanR = 0; sRScanA = 0;
+                }
+            }
         }
     }
-    if (got > 0) {
+    if (got > 0 && (got != sRosterN || scene != sRosterScene)) {
         sRosterN = got;
         sRosterScene = scene;
         NSString *s0 = [mem readIL2CPPString:sRoster[0].str] ?: @"-";
