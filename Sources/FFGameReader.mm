@@ -1389,15 +1389,25 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     CGPoint out = CGPointMake(-9999, -9999);
     if (!_camCalibrated || _posOffset <= 0) return out;
     FFVector3 eye = _camPos;
-    // #105: frozen eye (native m_LocalPosition is constant across
-    // matches — parent-driven transform) → rebuild the eye ON the
-    // camera axis behind the local head using live aim forward.
-    // Direction head→eye becomes exactly the aim forward, so angular
-    // projection stays correct even though the eye is synthetic.
-    if (_camEyeStale && _eyeFwdOK) {
+    // #106: posExt camera eye sits ON the player (the camera pivot
+    // transform is player-anchored — log: eye=(66.7,13.1,16.4) vs
+    // local=(67.0,11.4,16.2)). lookAt dir = target - eye then equals a
+    // sub-meter measurement residual → RANDOM direction → boxes
+    // scattered/flipped: "ESP bị lệch và bị ngược".
+    // PRIMARY eye: on the aim axis BEHIND the local head —
+    // dir(target - eye) becomes EXACTLY the live aim forward (the
+    // game's real camera yaw/pitch from m_CurrentAimRotation).
+    if (_eyeFwdOK) {
         eye.x = _localPos[0] - _eyeFwd[0] * 8.f;
         eye.y = _localPos[1] + 1.6f - _eyeFwd[1] * 8.f;
         eye.z = _localPos[2] - _eyeFwd[2] * 8.f;
+        static BOOL sFwdLog = NO;
+        if (!sFwdLog) {
+            sFwdLog = YES;
+            [self log:[NSString stringWithFormat:
+                @"eye=fwd axis (f=(%.2f,%.2f,%.2f) from aim quat)",
+                _eyeFwd[0], _eyeFwd[1], _eyeFwd[2]]];
+        }
     }
     // target = local player head (camera always roughly looks at player in TPS)
     FFVector3 tgt = {_localPos[0], _localPos[1], _localPos[2]};
@@ -1673,7 +1683,7 @@ static BOOL FFVPish(const float *m) {
     if (good) {
         // #105: multi-point — a matrix that frames the local head but
         // scatters the enemies (log: accepted → w2s=8) must not pass.
-        int tot = 0, on = 0;
+        int tot = 0, okPts = 0;
         for (FFPlayer *pp in [FFGame shared].players) {
             if (!pp.alive) continue;
             FFVector3 wp = pp.worldPos;
@@ -1684,11 +1694,19 @@ static BOOL FFVPish(const float *m) {
             if (pw < 0.5f) continue;
             float px = _screenW*0.5f + (m[0]*wp.x + m[4]*wp.y + m[8]*wp.z + m[12])/pw*(_screenW*0.5f);
             float py = _screenH*0.5f - (m[1]*wp.x + m[5]*wp.y + m[9]*wp.z + m[13])/pw*(_screenH*0.5f);
-            if (isfinite(px) && isfinite(py) &&
-                px > -_screenW*0.3f && px < _screenW*1.3f &&
-                py > -_screenH*0.3f && py < _screenH*1.3f) on++;
+            if (!isfinite(px) || !isfinite(py) ||
+                px < -_screenW*0.3f || px > _screenW*1.3f ||
+                py < -_screenH*0.3f || py > _screenH*1.3f) continue;
+            // #106: must also AGREE with the trusted lookAt projection —
+            // a mirrored matrix (m0<0 accepted via fabs) puts enemies on
+            // the opposite side, still on-screen → only cross-check
+            // catches the "bị ngược" case.
+            CGPoint la = [self project:wp];
+            if (la.x < -9990.f) continue;
+            float ddx = px - (float)la.x, ddy = py - (float)la.y;
+            if (sqrtf(ddx * ddx + ddy * ddy) <= 150.f) okPts++;
         }
-        if (tot >= 1 && on * 2 < tot) good = NO;
+        if (tot >= 1 && okPts * 2 < tot) good = NO;
     }
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     if (good) {

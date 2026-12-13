@@ -204,6 +204,7 @@ static NSData *FFSilentWAVData(void) {
         }
         for (FFPlayer *p in players) {
             if (!p.alive) continue;
+            if (p.address == lp.address) continue;   // #106 never lock SELF
             if (cfg.aimTeamCheck && p.isTeammate && !allMateAim) continue;
             if (cfg.espMaxDistance > 0 && p.distance > cfg.espMaxDistance) continue;
             // Project the head directly at aim rate — stored headScreen
