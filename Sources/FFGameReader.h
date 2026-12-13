@@ -45,7 +45,8 @@
 // 16-float matrix (probed once on the camera native); w2sX: uses it
 // when active, otherwise falls back to our lookAt project:.
 - (void)beginFrameVP;
-- (void)dropVP;   // #100 invalidate a bad probed matrix → lookAt fallback
+- (void)dropVP;
+- (BOOL)vpIsStale;   // #103: current VP matrix failed per-frame validation   // #100 invalidate a bad probed matrix → lookAt fallback
 - (CGPoint)w2sX:(float)x y:(float)y z:(float)z;
 // #95: keep projection target in sync with the OVERLAY view bounds
 // (portrait NAPO view = 414x736, FF landscape view = 736x414).

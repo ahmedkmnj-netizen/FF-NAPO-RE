@@ -67,6 +67,8 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
     uint64_t _vpNat;              // native object holding the VP matrix
     uint32_t _vpOff;              // matrix offset on that native object
     BOOL     _vpOK;               // probe passed → w2s uses Fl0rk formula
+    BOOL     _vpStale;            // #103 per-frame matrix went garbage → lookAt this frame
+    CFAbsoluteTime _vpStaleAt;    // when the current streak of bad frames began
     CFAbsoluteTime _vpNextProbe;  // lazy probe retry clock (5 s)
     BOOL     _vpFailLogged;       // first-failure log only (no spam)
     // #102: probe slots that blanked every box — refuse re-accept 60 s
@@ -1456,11 +1458,15 @@ static BOOL FFVPish(const float *m) {
     }
     _vpOK = NO;
     _vpNat = 0;
+    _vpStale = NO; _vpStaleAt = 0;
     [self log:@"VP dropped (all boxes invalid 2s) → lookAt fallback"];
 }
 
+- (BOOL)vpIsStale { return _vpStale; }
+
 - (void)probeVP {
     _vpOK = NO; _vpNat = 0;
+    _vpStale = NO; _vpStaleAt = 0;
     _vpProbeN++;
     FFMemory *mem = [FFMemory shared];
 
@@ -1496,11 +1502,25 @@ static BOOL FFVPish(const float *m) {
                 (m[0]*wp.x + m[4]*wp.y + m[8]*wp.z + m[12]) / pw * (_screenW * 0.5f);
             float py = _screenH * 0.5f -
                 (m[1]*wp.x + m[5]*wp.y + m[9]*wp.z + m[13]) / pw * (_screenH * 0.5f);
-            if (isfinite(px) && isfinite(py) &&
+            // #103: also require real box HEIGHT (feet→head ≥2px) — a
+            // wrong-SCALE matrix keeps everyone on-screen but compresses
+            // boxes to bh<2 → update_data culls ALL of them (the 2 s
+            // accept→blank→drop cycle in the 11:46 log).
+            float hy = wp.y + 1.6f;
+            float hw = m[3]*wp.x + m[7]*hy + m[11]*wp.z + m[15];
+            BOOL hOK = NO;
+            if (hw >= 0.5f) {
+                float hyS = _screenH*0.5f -
+                    (m[1]*wp.x + m[5]*hy + m[9]*wp.z + m[13])/hw*(_screenH*0.5f);
+                hOK = isfinite(hyS) && fabsf(hyS - py) >= 2.f &&
+                      fabsf(hyS - py) <= 500.f;
+            }
+            if (isfinite(px) && isfinite(py) && hOK &&
                 px > -_screenW * 0.3f && px < _screenW * 1.3f &&
                 py > -_screenH * 0.3f && py < _screenH * 1.3f) good++;
         }
         if (tot >= 2 && good * 2 < tot) return NO;
+        if (tot == 1 && good == 0) return NO;
         return YES;
     };
     auto bl = [&](uint64_t nat, uint32_t off) -> BOOL {
@@ -1594,11 +1614,40 @@ static BOOL FFVPish(const float *m) {
     for (int i = 0; i < 16; i++) {
         if (![mem readFloat:_vpNat + _vpOff + (uint64_t)i * 4 to:&m[i]]) { ok = NO; break; }
     }
-    if (ok) memcpy(_vpCur, m, sizeof(_vpCur));
+    if (!ok) return;   // transient read fail → keep last matrix (old behavior)
+    // #103: VALIDATE EVERY FRAME, not just at accept — the game slot can
+    // turn into scratch data mid-match (log: accepted m15=27.9 → all
+    // boxes blanked 1 s later). Garbage → lookAt this frame; if it never
+    // recovers within 2 s, dropVP blacklists the slot for good.
+    BOOL good = NO;
+    if (FFVPish(m)) {
+        float lx = _localPos[0], ly = _localPos[1] + 1.6f, lz = _localPos[2];
+        float w = m[3]*lx + m[7]*ly + m[11]*lz + m[15];
+        if (w >= 0.5f) {
+            float sx = _screenW*0.5f + (m[0]*lx + m[4]*ly + m[8]*lz + m[12])/w*(_screenW*0.5f);
+            float sy = _screenH*0.5f - (m[1]*lx + m[5]*ly + m[9]*lz + m[13])/w*(_screenH*0.5f);
+            good = isfinite(sx) && isfinite(sy) &&
+                   fabsf(sx - _screenW*0.5f) < _screenW*0.35f &&
+                   fabsf(sy - _screenH*0.5f) < _screenH*0.35f;
+        }
+    }
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (good) {
+        memcpy(_vpCur, m, sizeof(_vpCur));
+        _vpStale = NO;
+        _vpStaleAt = 0;
+        return;
+    }
+    _vpStale = YES;
+    if (_vpStaleAt == 0) _vpStaleAt = now;
+    else if (now - _vpStaleAt > 2.0) {
+        _vpStaleAt = 0;
+        [self dropVP];
+    }
 }
 
 - (CGPoint)w2sX:(float)x y:(float)y z:(float)z {
-    if (_vpOK) {
+    if (_vpOK && !_vpStale) {
         float *m = _vpCur;
         float w = m[3] * x + m[7] * y + m[11] * z + m[15];
         if (w < 0.5f) return CGPointMake(-9999, -9999);
@@ -1625,11 +1674,9 @@ static BOOL FFVPish(const float *m) {
 - (void)refreshFrame:(NSArray<FFPlayer *> *)players {
     FFMemory *mem = [FFMemory shared];
 
-    // local position (lookAt fallback + distance) at frame rate too
-    FFVector3 lp = [self readWorldPos:_localPlayer];
-    if (lp.x != 0 || lp.y != 0 || lp.z != 0) {
-        _localPos[0] = lp.x; _localPos[1] = lp.y; _localPos[2] = lp.z;
-    }
+    // #103: _localPos is OWNED by the scan thread (updatePlayers @2 Hz).
+    // Writing it here from the 60 Hz main-thread refresh raced the scan
+    // and could point lookAt at garbage → every box off-screen (mass blank).
 
     for (FFPlayer *p in players) {
         if (!p.address || p.address == _localPlayer) continue;

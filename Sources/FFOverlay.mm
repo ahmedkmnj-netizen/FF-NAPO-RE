@@ -265,11 +265,54 @@ typedef struct {
                 (unsigned long)boxes.count, (unsigned long)players.count]);
     }
 
+    // #103: WHY blank? one line per ≥5 s with per-gate counts — nails
+    // any remaining lookAt-phase blanks in the next user log.
+    BOOL computedBlank = (boxes.count == 0 && players.count > 2);
+    static CFAbsoluteTime sBlankLogAt = 0;
+    if (computedBlank && tNow - sBlankLogAt > 5.0) {
+        sBlankLogAt = tNow;
+        int dN = 0, mN = 0, wN = 0, oN = 0, bN = 0;
+        for (FFPlayer *p in players) {
+            if (!p.alive) { dN++; continue; }
+            if (p.isTeammate) { mN++; continue; }
+            CGPoint hh = [reader w2sX:p.headPos.x y:p.headPos.y z:p.headPos.z];
+            CGPoint ff = [reader w2sX:p.worldPos.x y:p.worldPos.y z:p.worldPos.z];
+            if (!isfinite(hh.x) || !isfinite(hh.y) || hh.x < -9990) { wN++; continue; }
+            if (hh.x < -100 || hh.x > VW + 100 || hh.y < -100 || hh.y > VH + 100) { oN++; continue; }
+            if (fabsf((float)(ff.y - hh.y)) < 2) bN++;
+        }
+        FFOLog([NSString stringWithFormat:
+            @"ESP blank: dead=%d mate=%d w2s=%d off=%d bh=%d vpStale=%d",
+            dN, mN, wN, oN, bN, [reader vpIsStale]]);
+    }
+
+    // #103 keep-last: a transient blank frame reuses the previous boxes
+    // (≤1.2 s) so the ESP NEVER visibly disappears (user: "hiện mọi lúc").
+    static NSArray<NSValue *>  *sHoldBoxes = nil;
+    static NSArray<FFPlayer *> *sHoldPlayers = nil;
+    static CFAbsoluteTime sHoldAt = 0;
+    NSArray<NSValue *>  *renderBoxes  = boxes;
+    NSArray<FFPlayer *> *renderPlayers = boxP;
+    if (computedBlank && sHoldBoxes.count > 0 && tNow - sHoldAt < 1.2) {
+        renderBoxes = sHoldBoxes;
+        renderPlayers = sHoldPlayers;
+        static CFAbsoluteTime sHoldLogAt = 0;
+        if (tNow - sHoldLogAt > 5.0) {
+            sHoldLogAt = tNow;
+            FFOLog([NSString stringWithFormat:@"ESP held last %lu boxes (blank frame)",
+                    (unsigned long)sHoldBoxes.count]);
+        }
+    } else if (boxes.count > 0) {
+        sHoldBoxes = boxes;
+        sHoldPlayers = boxP;
+        sHoldAt = tNow;
+    }
+
     // #100 VP self-heal: a bad probed matrix blanks EVERY box while
     // players exist (log saw: VP accepted → boxes=0 players=7). If that
     // persists >2 s, drop the matrix → lookAt fallback + reprobe.
     static CFAbsoluteTime sAllBlanked = 0;
-    if (cfg.espEnabled && players.count > 2 && boxes.count == 0) {
+    if (cfg.espEnabled && computedBlank) {
         if (sAllBlanked == 0) sAllBlanked = tNow;
         else if (tNow - sAllBlanked > 2.0) {
             sAllBlanked = 0;
@@ -294,8 +337,8 @@ typedef struct {
         }
     }
 
-    _boxPlayers = boxP;
-    [self setBoxes:boxes];
+    _boxPlayers = renderPlayers;
+    [self setBoxes:renderBoxes];
 }
 
 - (void)dealloc {

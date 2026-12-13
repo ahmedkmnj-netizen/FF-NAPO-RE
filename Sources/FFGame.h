@@ -35,7 +35,7 @@ typedef struct { float m[4][4]; } FFMatrix4x4;
 @property (nonatomic, assign) uint64_t cameraTransform;
 
 // State
-@property (nonatomic, strong) NSArray<FFPlayer *> *players;
+@property (strong) NSArray<FFPlayer *> *players;   // #103 atomic: scan writes / main reads
 @property (nonatomic, assign) FFVector3 localPos;
 @property (nonatomic, assign) int localTeam;
 @property (nonatomic, assign) FFMatrix4x4 viewMatrix;
