@@ -120,7 +120,11 @@ void* FFClassByName(const char* className) {
         if (klass) return klass;
         
         // Try common namespaces
-        const char *namespaces[] = {"GameNamespace", "Assembly-CSharp", "", NULL};
+        // #113: FF classes live in COW*/GCommon (dump: UIBaseScene=GCommon,
+        // UIInGameScene/GameFacade=COW, Player=COW.GamePlay) — the #112
+        // roster chain died silently at FFClassByName("UIBaseScene").
+        const char *namespaces[] = {"GCommon", "COW", "COW.GamePlay",
+                                    "GameNamespace", "Assembly-CSharp", "", NULL};
         for (int j = 0; namespaces[j]; j++) {
             klass = p_il2cpp_class_from_name(image, namespaces[j], className);
             if (klass) return klass;

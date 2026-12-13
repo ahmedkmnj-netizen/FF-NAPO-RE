@@ -2077,22 +2077,36 @@ static uint64_t sRosterScene = 0;
 
 - (void)rosterEnsure {
     FFMemory *mem = [FFMemory shared];
-    uint64_t kb = (uint64_t)FFClassByName("UIBaseScene");
-    if (!kb) return;
-    uint64_t sf = 0, scene = 0;
-    if (![mem read:kb + OFF_KLASS_STATIC_FIELDS to:&sf size:8] ||
-        sf < 0x100000000ULL || sf > 0x800000000ULL) return;
-    if (![mem read:sf + 0x10 to:&scene size:8] ||
-        scene < 0x100000000ULL || scene > 0x800000000ULL) return;
+    // #113: full-chain diag while empty (first 3 attempts + every 60th) —
+    // #112 shipped SILENT (19:15 log has no `roster:` line at all); root
+    // cause found offline: FFClassByName missed namespace GCommon → kb=0
+    // → silent return every tick. Cache the klass once found.
+    static uint64_t sKb = 0;
+    if (!sKb) sKb = (uint64_t)FFClassByName("UIBaseScene");
+    static int sRAtt = 0;
+    sRAtt++;
+    BOOL rlog = (sRAtt <= 3) || (sRAtt % 60 == 0);
+    uint64_t kb = sKb;
+    uint64_t sf = 0, scene = 0, nd = 0, ne2 = 0;
+    int32_t nc = 0;
+    if (kb) {
+        [mem read:kb + OFF_KLASS_STATIC_FIELDS to:&sf size:8];
+        if (sf > 0x100000000ULL && sf < 0x800000000ULL)
+            [mem read:sf + 0x10 to:&scene size:8];
+        if (scene > 0x100000000ULL && scene < 0x800000000ULL)
+            [mem read:scene + 0x2A0 to:&nd size:8];
+        if (nd > 0x100000000ULL && nd < 0x800000000ULL)
+            [self readDict:nd entries:&ne2 count:&nc];
+    }
+    if (rlog && sRosterN == 0)
+        [self log:[NSString stringWithFormat:
+            @"rosterDiag a=%d k=0x%llX sf=0x%llX sc=0x%llX nd=0x%llX nc=%d",
+            sRAtt, kb, sf, scene, nd, nc]];
+    if (!kb || sf < 0x100000000ULL || scene < 0x100000000ULL ||
+        !ne2 || nc <= 0 || nc > 128) return;
     // Refill per scene change; keep retrying while the nameplate dict is
     // still empty (nameplates bind a beat after the scene loads).
     if (scene == sRosterScene && sRosterN > 0) return;
-    uint64_t nd = 0;
-    if (![mem read:scene + 0x2A0 to:&nd size:8] ||
-        nd < 0x100000000ULL || nd > 0x800000000ULL) return;
-    uint64_t ne2 = 0; int32_t nc = 0;
-    if (![self readDict:nd entries:&ne2 count:&nc] || !ne2 ||
-        nc <= 0 || nc > 128) return;
     int got = 0;
     for (int i = 0; i < nc && got < 64; i++) {
         uint64_t ent = ne2 + 0x20 + (uint64_t)i * 40;   // struct-key stride 40
@@ -2105,11 +2119,22 @@ static uint64_t sRosterScene = 0;
             nsp < 0x100000000ULL || nsp > 0x800000000ULL) continue;
         NSString *nick = [mem readIL2CPPString:nsp];
         if (nick.length < 2 || nick.length > 24) continue;
-        uint8_t kb2[24];
-        if (![mem read:ent + 8 to:kb2 size:24]) continue;
-        memcpy(sRoster[got].key, kb2, 24);
+        uint8_t keyb[24];
+        if (![mem read:ent + 8 to:keyb size:24]) continue;
+        memcpy(sRoster[got].key, keyb, 24);
         sRoster[got].str = nsp;
         got++;
+    }
+    if (got == 0 && rlog) {
+        // first entry raw — pins WHICH link rejects (ctrl / pd / nsp)
+        uint64_t e0 = ne2 + 0x20, c0 = 0, p0 = 0, n0 = 0;
+        [mem read:e0 + 0x20 to:&c0 size:8];
+        if (c0 > 0x100000000ULL && c0 < 0x800000000ULL)
+            [mem read:c0 + 0xC8 to:&p0 size:8];
+        if (p0 > 0x100000000ULL && p0 < 0x800000000ULL)
+            [mem read:p0 + 0x38 to:&n0 size:8];
+        [self log:[NSString stringWithFormat:
+            @"rosterDiag0: e0ctrl=0x%llX pd=0x%llX nsp=0x%llX", c0, p0, n0]];
     }
     if (got > 0) {
         sRosterN = got;
@@ -2637,10 +2662,20 @@ NSString *FFRosterNameForEntity(uint64_t addr) {
                     psv = [NSString stringWithFormat:@"%@ R=%@", nk, rg];
                 }
                 [dg appendFormat:@" prof=%@", psv];
-                uint64_t go2 = 0;
+                // #113: probe Player's OWN GameObject fields (dump-verified
+                // 0x308/0x390/0x3A0) — entity+0x10 = m_CachedPtr (native);
+                // the old `go=(nonm)` never tested the real GO chain.
                 NSString *gsv = @"(nogo)";
-                if ([mem read:entity + 0x10 to:&go2 size:8] &&
-                    go2 > 0x100000000ULL && go2 < 0x800000000ULL) {
+                static const int goO[3] = {0x308, 0x390, 0x3A0};
+                for (int g = 0; g < 3; g++) {
+                    uint64_t go2 = 0;
+                    if (![mem read:entity + (uint64_t)goO[g] to:&go2 size:8])
+                        continue;
+                    if (go2 < 0x100000000ULL || go2 > 0x800000000ULL) {
+                        if (go2 && [gsv isEqualToString:@"(nogo)"])
+                            gsv = [NSString stringWithFormat:@"(badgo:%llX)", go2];
+                        continue;
+                    }
                     gsv = @"(nonm)";
                     static const int nmO[9] = {0x40,0x48,0x50,0x58,0x60,0x68,0x70,0x78,0x80};
                     for (int i = 0; i < 9; i++) {
@@ -2649,12 +2684,12 @@ NSString *FFRosterNameForEntity(uint64_t addr) {
                             sp < 0x100000000ULL || sp > 0x800000000ULL) continue;
                         NSString *sg = [mem readIL2CPPString:sp];
                         if (sg.length >= 2 && sg.length <= 30) {
-                            gsv = [NSString stringWithFormat:@"0x%X=%@", nmO[i], sg];
+                            gsv = [NSString stringWithFormat:@"0x%X@0x%X=%@",
+                                   goO[g], nmO[i], sg];
                             break;
                         }
                     }
-                } else if (go2) {
-                    gsv = [NSString stringWithFormat:@"(badgo:%llX)", go2];
+                    if (![gsv isEqualToString:@"(nonm)"]) break;   // name found
                 }
                 [dg appendFormat:@" go=%@", gsv];
                 for (int i = 0; i < 7; i++) {
