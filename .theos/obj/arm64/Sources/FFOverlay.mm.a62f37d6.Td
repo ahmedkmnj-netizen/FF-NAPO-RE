@@ -61,7 +61,8 @@
   /home/user/theos/vendor/include/AppList/module.modulemap \
   /home/user/theos/sdks/iPhoneOS14.5.sdk/usr/include/mach-o/compact_unwind_encoding.modulemap \
   /home/user/theos/sdks/iPhoneOS14.5.sdk/usr/include/mach-o/dyld.modulemap \
-  Sources/FFGame.h Sources/FFGameReader.h Sources/FFConfig.h
+  Sources/FFGame.h Sources/FFGameReader.h Sources/FFMemory.h \
+  Sources/FFConfig.h
 
 /home/user/theos/Prefix.pch:
 
@@ -192,5 +193,7 @@ Sources/FFOverlay.h:
 Sources/FFGame.h:
 
 Sources/FFGameReader.h:
+
+Sources/FFMemory.h:
 
 Sources/FFConfig.h:

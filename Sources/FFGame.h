@@ -6,6 +6,17 @@
 typedef struct { float x, y, z; } FFVector3;
 typedef struct { float m[4][4]; } FFMatrix4x4;
 
+// #126 pos-resolve cache — the full readWorldPos ends in window
+// SCANS (84 + 248 vm_reads) that must never run at 60 Hz; they were
+// the severe ESP lag. path: 0 unset, 1 ext-walk, 2 nat+off,
+// 3 raw+off, -1 failed (keep last pos until the next0.5s scan).
+typedef struct {
+    uint64_t ent;
+    int8_t   path;
+    uint64_t nat;
+    int      off;
+} FFPosCache;
+
 @interface FFPlayer : NSObject
 @property (nonatomic, assign) uint64_t address;
 @property (nonatomic, assign) int index;
@@ -21,6 +32,7 @@ typedef struct { float m[4][4]; } FFMatrix4x4;
 @property (nonatomic, assign) float distance, screenHeight;
 @property (nonatomic, assign) int hpVarIdx;              // #100 PRI var idx of HP
 @property (nonatomic, assign) uint64_t priPool, priItems; // #100 cached for refresh
+@property (nonatomic, assign) FFPosCache posCache;         // #126
 - (void)updateFromAddress:(uint64_t)addr;
 @end
 

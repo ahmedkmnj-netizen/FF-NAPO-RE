@@ -893,9 +893,82 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag,
 }
 
 - (FFVector3)readWorldPos:(uint64_t)entity {
+    return [self readWorldPosC:entity cache:NULL];
+}
+
+- (FFVector3)readWorldPosC:(uint64_t)entity cache:(FFPosCache *)c {
     FFVector3 v = {0, 0, 0};
     if (!entity) return v;
     FFMemory *mem = [FFMemory shared];
+    // #126 fast paths — reuse the resolve from a previous frame. The
+    // full logic below ends in window SCANS (84 + 248 vm_reads) that
+    // must never run at 60 Hz; they were the ESP lag.
+    if (c && c->ent == entity && c->path != 0) {
+        if (c->path == -1) return v;   // failed this player's life
+        if (c->path == 1) {
+            uint64_t tr = 0;
+            if ([mem read:entity + OFF_ENTITY_TRANSFORM to:&tr size:8] &&
+                tr >= 0x100000000ULL && tr <= 0x800000000ULL) {
+                FFVector3 w = [self posExt:tr];
+                if (!(w.x == 0.f && w.y == 0.f && w.z == 0.f) &&
+                    isfinite(w.x) && isfinite(w.y) && isfinite(w.z))
+                    return w;
+            }
+            c->path = 0;   // structure changed → full resolve
+        } else if (c->path == 2) {
+            uint64_t tr = 0, nat = 0;
+            if ([mem read:entity + OFF_ENTITY_TRANSFORM to:&tr size:8] &&
+                tr >= 0x100000000ULL && tr <= 0x800000000ULL &&
+                [mem read:tr + OFF_MANAGED_CACHED_PTR to:&nat size:8] &&
+                nat == c->nat) {
+                float c3[3] = {0, 0, 0};
+                if ([mem read:nat + (uint64_t)c->off to:c3 size:12] &&
+                    isfinite(c3[0]) && isfinite(c3[1]) && isfinite(c3[2]) &&
+                    !(c3[0] == 0.f && c3[1] == 0.f && c3[2] == 0.f)) {
+                    float fy = c3[1];
+                    if (fy < -200.f || fy > 2000.f) fy = 0.f;
+                    if (FFValidTripletW(c3[0], fy, c3[2])) {
+                        BOOL okD = YES;
+                        if (_camCalibrated) {
+                            float dx = c3[0] - _camPos.x,
+                                  dy = fy - _camPos.y,
+                                  dz = c3[2] - _camPos.z;
+                            okD = (dx * dx + dy * dy + dz * dz) <=
+                                  2000.f * 2000.f;
+                        }
+                        if (okD) {
+                            v.x = c3[0]; v.y = fy; v.z = c3[2];
+                            return v;
+                        }
+                    }
+                }
+            }
+            c->path = 0;
+        } else if (c->path == 3) {
+            float c3[3] = {0, 0, 0};
+            if ([mem read:entity + (uint64_t)c->off to:c3 size:12] &&
+                isfinite(c3[0]) && isfinite(c3[1]) && isfinite(c3[2]) &&
+                !(c3[0] == 0.f && c3[1] == 0.f && c3[2] == 0.f)) {
+                float fy = c3[1];
+                if (fy < -200.f || fy > 2000.f) fy = 0.f;
+                if (FFValidTripletW(c3[0], fy, c3[2])) {
+                    BOOL okD = YES;
+                    if (_camCalibrated) {
+                        float dx = c3[0] - _camPos.x,
+                              dy = fy - _camPos.y,
+                              dz = c3[2] - _camPos.z;
+                        okD = (dx * dx + dy * dy + dz * dz) <=
+                              2000.f * 2000.f;
+                    }
+                    if (okD) {
+                        v.x = c3[0]; v.y = fy; v.z = c3[2];
+                        return v;
+                    }
+                }
+            }
+            c->path = 0;
+        }
+    }
     uint64_t tr0 = 0, nat0 = 0;
     float raw0[3] = {0, 0, 0};
     int rd0 = 0;
@@ -917,6 +990,10 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag,
             if (!(w.x == 0.f && w.y == 0.f && w.z == 0.f) &&
                 isfinite(w.x) && isfinite(w.y) && isfinite(w.z) &&
                 distOK(w.x, w.y, w.z)) {
+                if (c) {
+                    c->ent = entity; c->path = 1;
+                    c->nat = 0; c->off = 0;
+                }
                 return w;
             }
         }
@@ -959,6 +1036,10 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag,
                         if (FFValidTripletW(c3[0], fy, c3[2]) &&
                             distOK(c3[0], fy, c3[2])) {
                             v.x = c3[0]; v.y = fy; v.z = c3[2];
+                            if (c) {
+                                c->ent = entity; c->path = 2;
+                                c->nat = nat; c->off = off;
+                            }
                             return v;
                         }
                     }
@@ -1001,9 +1082,14 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag,
         if (fy < -200.f || fy > 2000.f) fy = 0.f;
         if (FFValidTripletW(c3[0], fy, c3[2]) && distOK(c3[0], fy, c3[2])) {
             v.x = c3[0]; v.y = fy; v.z = c3[2];
+            if (c) {
+                c->ent = entity; c->path = 3;
+                c->nat = 0; c->off = off;
+            }
             return v;
         }
     }
+    if (c) { c->ent = entity; c->path = -1; c->nat = 0; c->off = 0; }
     return v;
 }
 
@@ -1861,6 +1947,10 @@ static BOOL FFVPish(const float *m) {
 // Detects a frozen eye (player moves ≥4 m in 2 s while the eye does
 // not) so project() switches to the axis-derived eye.
 // ============================================================
+- (void)camEye:(float *)xyz {
+    if (xyz) { xyz[0] = _camPos.x; xyz[1] = _camPos.y; xyz[2] = _camPos.z; }
+}
+
 - (void)refreshCamPos {
     if (!_camCalibrated) return;
     FFMemory *mem = [FFMemory shared];
@@ -1960,6 +2050,10 @@ static BOOL FFVPish(const float *m) {
 // Failure policy: keep last-known state (no flicker); the0.5s scan
 // remains the authority for adding/removing entries.
 // ============================================================
+// #126: PlayerData.isDead@0x6C via roster (survival resets the PRI
+// HP var to 100 on death → corpse showed 100/200). Defined below.
+int FFRosterDeadForEntity(uint64_t addr);
+
 - (void)refreshFrame:(NSArray<FFPlayer *> *)players {
     FFMemory *mem = [FFMemory shared];
 
@@ -1987,6 +2081,11 @@ static BOOL FFVPish(const float *m) {
     }
     [self refreshCamPos];
 
+    // #126: remote positions refresh at 30 Hz (every other frame) —
+    // camera eye/quat stay at 60 Hz so projection tracks the view.
+    static int sPosTick = 0;
+    BOOL posPhase = ((sPosTick++ & 1) == 0);
+
     for (FFPlayer *p in players) {
         if (!p.address || p.address == _localPlayer) continue;
 
@@ -2001,6 +2100,13 @@ static BOOL FFVPish(const float *m) {
         // Throttled to ~10 Hz — HP/death do not need 60 Hz (pos does).
         static int sHpTick = 0;
         if ((sHpTick++ % 6) == 0) {
+            // #126: authoritative death — PlayerData.isDead@0x6C wins
+            // over the HP var (which resets to 100 on death in survival).
+            if (FFRosterDeadForEntity(p.address)) {
+                p.hp = 0;
+                p.alive = NO;
+                continue;
+            }
             uint64_t items = p.priItems;
             if (items < 0x100000000ULL || items > 0x800000000ULL) {
                 uint64_t pool = 0;
@@ -2042,8 +2148,11 @@ static BOOL FFVPish(const float *m) {
             }
         }
         if (!p.alive) continue;
+        if (!posPhase) continue;   // #126 remote pos @30 Hz
 
-        FFVector3 wp = [self readWorldPos:p.address];
+        FFPosCache pc = p.posCache;
+        FFVector3 wp = [self readWorldPosC:p.address cache:&pc];
+        p.posCache = pc;
         BOOL ok = isfinite(wp.x) && isfinite(wp.y) && isfinite(wp.z) &&
                   !(wp.x == 0 && wp.y == 0 && wp.z == 0) &&
                   fabsf(wp.x) <= 2000.f && fabsf(wp.z) <= 2000.f;
@@ -2070,8 +2179,12 @@ static BOOL FFVPish(const float *m) {
 // (@+0xC8) → PlayerData.nickname (@+0x38). Entities carry the SAME
 // BEADLMGGGGL key at Player+0x408 (dump: MHGFKKALMDK) → byte-exact key
 // lookup gives the server nickname for every rostered player.
-typedef struct { uint8_t key[24]; uint64_t str; NSString *name; }
-    FFRosterSlot;
+typedef struct {
+    uint8_t   key[24];
+    uint64_t  str;
+    NSString *name;   // #124 decoded (may be UTF-16)
+    uint64_t  pd;     // #126 PlayerData* for isDead@0x6C (0 = unknown)
+} FFRosterSlot;
 static FFRosterSlot sRoster[64];
 static int sRosterN = 0;
 static uint64_t sRosterScene = 0;
@@ -2362,6 +2475,7 @@ static uint64_t sRosterScene = 0;
                 memcpy(sRoster[got].key, keyb, 24);
                 sRoster[got].str = q;
                 sRoster[got].name = nick;   // #124 decoded (may be UTF-16)
+                sRoster[got].pd = pd;       // #126
                 got++;
             }
             if (!sRUDiagDone) sRUDiagDone = YES;
@@ -2485,6 +2599,7 @@ static uint64_t sRosterScene = 0;
         memcpy(sRoster[got].key, keyb, 24);
         sRoster[got].str = nsp;
         sRoster[got].name = nick;   // #124
+        sRoster[got].pd = 0;        // #126 no PlayerData link here
         got++;
     }
     if (got == 0 && rlog && ne2 && nc > 0 && nc <= 128) {
@@ -2598,6 +2713,7 @@ static uint64_t sRosterScene = 0;
                                         memcpy(sRoster[got].key, keyb, 24);
                                         sRoster[got].str = q;
                                         sRoster[got].name = nick;  // #124
+                                        sRoster[got].pd = O;       // #126
                                         got++;
                                         sRScanOk++;
                                     }
@@ -2657,6 +2773,24 @@ NSString *FFRosterNameForEntity(uint64_t addr) {
             return sRoster[i].name
                 ?: [mem readIL2CPPString:sRoster[i].str];
     return nil;
+}
+
+// #126: PlayerData.isDead@0x6C — authoritative death (survival resets
+// the PRI HP var to 100 on death, so HP alone showed corpses at
+// 100/200). Returns 1 = dead, 0 = alive/unknown.
+int FFRosterDeadForEntity(uint64_t addr) {
+    if (!addr || sRosterN == 0) return 0;
+    FFMemory *mem = [FFMemory shared];
+    uint8_t k[24];
+    if (![mem read:addr + 0x408 to:k size:24]) return 0;
+    for (int i = 0; i < sRosterN; i++) {
+        if (memcmp(k, sRoster[i].key, 24) != 0) continue;
+        if (!sRoster[i].pd) return 0;
+        uint8_t d = 0;
+        if (![mem read:sRoster[i].pd + 0x6C to:&d size:1]) return 0;
+        return d ? 1 : 0;
+    }
+    return 0;
 }
 
 NSString *FFRosterKeyDiag(uint64_t addr) {   // #120 one-shot key compare

@@ -5,12 +5,13 @@
 #include <stdio.h>
 #include <sys/types.h>
 #include <sys/sysctl.h>
-
+#include <stdatomic.h>
 
 @implementation FFMemory {
     task_t _task;
     pid_t _pid;
     BOOL _attached;
+    _Atomic(uint64_t) _rc;
 }
 
 + (instancetype)shared {
@@ -205,8 +206,13 @@
 // READ — dùng vm_read_overwrite (không cần mach_vm)
 // ============================================================
 
+- (uint64_t)readCount {
+    return atomic_load_explicit(&_rc, memory_order_relaxed);
+}
+
 - (BOOL)read:(uint64_t)addr to:(void *)buf size:(size_t)size {
     if (!_attached || addr == 0 || buf == 0 || size == 0) return NO;
+    atomic_fetch_add_explicit(&_rc, 1, memory_order_relaxed);
     
     vm_size_t outSize = (vm_size_t)size;
     kern_return_t kr = vm_read_overwrite(_task,

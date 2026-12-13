@@ -29,6 +29,9 @@
 // Get local player
 - (FFPlayer *)localPlayer;
 
+// #126 camera eye copy — overlay ghost-hold guard
+- (void)camEye:(float *)xyz;
+
 // Get current match status
 - (int)matchStatus;
 

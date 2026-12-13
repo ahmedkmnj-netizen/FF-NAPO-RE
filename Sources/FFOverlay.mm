@@ -11,6 +11,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import "FFGame.h"
 #import "FFGameReader.h"
+#import "FFMemory.h"   // #126 perf readCount
 #import "FFConfig.h"
 
 // Route overlay diagnostics to the UI log (NSLog never reaches the panel)
@@ -62,7 +63,9 @@ typedef struct {
             FFESPView *s = wself;
             if (!s) return;
             if (!s.window) return;
-            [s update_data];   // builds boxes → setNeedsDisplay → drawRect
+            @autoreleasepool {   // #126 NSValue/NSString churn per frame
+                [s update_data]; // builds boxes → setNeedsDisplay → drawRect
+            }
         });
         dispatch_resume(_pump);
     }
@@ -208,6 +211,7 @@ typedef struct {
 
 // ---- Fl0rk update_data: build box array every frame ----
 - (void)update_data {
+    CFAbsoluteTime tUp0 = CFAbsoluteTimeGetCurrent();   // #126 perf
     FFConfig *cfg = [FFConfig shared];
     NSArray<FFPlayer *> *players = [FFGame shared].players;
     FFGameReader *reader = [FFGameReader shared];
@@ -241,7 +245,8 @@ typedef struct {
             // ~4px tall at140m / ~10px at50m — the old bh<10 gate culled
             // everyone beyond50m (#93). width = height/2 like Fl0rk.
             float bh = fabsf((float)(f.y - h.y));
-            if (bh < 2) continue;
+            if (bh < 0.5f) continue;   // degenerate / behind
+            if (bh < 2.f) bh = 2.f;    // #126 far player: min box, no drop
             float bw = bh * 0.5f;
             if (bw > 300) bw = 300;
 
@@ -280,10 +285,10 @@ typedef struct {
     // #103: WHY blank? one line per ≥5 s with per-gate counts — nails
     // any remaining lookAt-phase blanks in the next user log.
     BOOL computedBlank = (cfg.espEnabled && boxes.count == 0 && players.count > 2);
-    static CFAbsoluteTime sBlankLogAt = 0;
-    if (computedBlank && tNow - sBlankLogAt > 5.0) {
-        sBlankLogAt = tNow;
-        int dN = 0, mN = 0, wN = 0, oN = 0, bN = 0;
+    // #126: gate counts computed on EVERY blank frame (the log stays
+    // 5 s throttled) — the hold rule needs oN/wN live to kill ghosts.
+    int dN = 0, mN = 0, wN = 0, oN = 0, bN = 0;
+    if (computedBlank) {
         for (FFPlayer *p in players) {
             if (!p.alive) { dN++; continue; }
             if (p.isTeammate && !allMateFrame) { mN++; continue; }
@@ -293,19 +298,31 @@ typedef struct {
             if (hh.x < -100 || hh.x > VW + 100 || hh.y < -100 || hh.y > VH + 100) { oN++; continue; }
             if (fabsf((float)(ff.y - hh.y)) < 2) bN++;
         }
+    }
+    static CFAbsoluteTime sBlankLogAt = 0;
+    if (computedBlank && tNow - sBlankLogAt > 5.0) {
+        sBlankLogAt = tNow;
         FFOLog([NSString stringWithFormat:
             @"ESP blank: dead=%d mate=%d w2s=%d off=%d bh=%d vpStale=%d",
             dN, mN, wN, oN, bN, [reader vpIsStale]]);
     }
 
     // #103 keep-last: a transient blank frame reuses the previous boxes
-    // (≤1.2 s) so the ESP NEVER visibly disappears (user: "hiện mọi lúc").
+    // so the ESP NEVER visibly disappears. #126 anti-ghost: NO hold when
+    // players merely left the screen (fast pan, oN>0) or the camera eye
+    // jumped >3 m; window shortened 1.2 → 0.6 s.
     static NSArray<NSValue *>  *sHoldBoxes = nil;
     static NSArray<FFPlayer *> *sHoldPlayers = nil;
     static CFAbsoluteTime sHoldAt = 0;
+    static float sHoldCam[3] = {0, 0, 0};
     NSArray<NSValue *>  *renderBoxes  = boxes;
     NSArray<FFPlayer *> *renderPlayers = boxP;
-    if (computedBlank && sHoldBoxes.count > 0 && tNow - sHoldAt < 1.2) {
+    float ce[3] = {0, 0, 0};
+    [reader camEye:ce];
+    BOOL camJump = (fabsf(ce[0] - sHoldCam[0]) + fabsf(ce[1] - sHoldCam[1]) +
+                    fabsf(ce[2] - sHoldCam[2])) > 3.0f;
+    if (computedBlank && sHoldBoxes.count > 0 && tNow - sHoldAt < 0.6 &&
+        oN == 0 && dN < (int)players.count && !camJump) {
         renderBoxes = sHoldBoxes;
         renderPlayers = sHoldPlayers;
         static CFAbsoluteTime sHoldLogAt = 0;
@@ -318,6 +335,7 @@ typedef struct {
         sHoldBoxes = boxes;
         sHoldPlayers = boxP;
         sHoldAt = tNow;
+        sHoldCam[0] = ce[0]; sHoldCam[1] = ce[1]; sHoldCam[2] = ce[2];
     }
 
     // #100 VP self-heal: a bad probed matrix blanks EVERY box while
@@ -347,6 +365,20 @@ typedef struct {
                 self.bounds.size.width, self.bounds.size.height,
                 (unsigned long)boxes.count]);
         }
+    }
+
+    // #126 perf: update_data duration + vm_read rate (1 line / 10 s)
+    static CFAbsoluteTime sPerfAt = 0;
+    static uint64_t sPerfRc = 0;
+    if (tNow - sPerfAt > 10.0) {
+        uint64_t rc = [[FFMemory shared] readCount];
+        FFOLog([NSString stringWithFormat:
+            @"perf: up=%.2fms reads=%llu/s boxes=%lu",
+            (tNow - tUp0) * 1000.0,
+            (unsigned long long)((rc - sPerfRc) / 10),
+            (unsigned long)boxes.count]);
+        sPerfAt = tNow;
+        sPerfRc = rc;
     }
 
     _boxPlayers = renderPlayers;

@@ -24,6 +24,8 @@
 @property (nonatomic, readonly) task_t targetTask;
 @property (nonatomic, readonly) pid_t targetPID;
 @property (nonatomic, readonly) BOOL attached;
+// #126 perf: total vm_read_overwrite calls (ESP lag verification)
+@property (nonatomic, readonly) uint64_t readCount;
 
 - (BOOL)read:(uint64_t)addr to:(void *)buf size:(size_t)size;
 - (BOOL)readU64:(uint64_t)addr to:(uint64_t *)val;
