@@ -234,7 +234,10 @@ typedef struct {
         [reader refreshFrame:players];   // #98 positions/HP/death @60Hz
         for (FFPlayer *p in players) {
             if (!p.alive) continue;
-            if (p.isTeammate && !allMateFrame) continue;   // #100 ESP = enemies only
+            // #128: teammates are DRAWN (blue box) — the outright skip
+            // above left users with "ESP lỗi cả đồng đội". Flags now
+            // decode correctly (UTF-16 TeamColorStr); allMateFrame still
+            // guards FFA/training where everyone shares one color.
             // W2S: Fl0rk VP matrix when available, else our lookAt project:
             CGPoint h = [reader w2sX:p.headPos.x y:p.headPos.y z:p.headPos.z];
             CGPoint f = [reader w2sX:p.worldPos.x y:p.worldPos.y z:p.worldPos.z];

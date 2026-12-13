@@ -274,20 +274,21 @@
 
 - (NSString *)readIL2CPPString:(uint64_t)addr {
     if (addr == 0) return nil;
-    
+    // #128: IL2CPP System.String is UTF-16LE — len@0x10 = CHAR count,
+    // data@0x14 = len*2 bytes. The old UTF-8 read truncated every string
+    // at the first NUL: TeamColorStr decoded as "[" for ALL teams ->
+    // local==p0==p1 -> allMate guard reset every flag -> mate=0 always
+    // and teammates drew as red enemies ("fix lỗi esp cả đồng đội").
     uint32_t len = 0;
     if (![self readU32:addr + 0x10 to:&len] || len == 0 || len > 4096) return nil;
-    
-    char *buf = (char *)malloc(len + 1);
+    uint8_t *buf = (uint8_t *)malloc((size_t)len * 2);
     if (!buf) return nil;
-    
-    if (![self read:addr + 0x14 to:buf size:len]) {
+    if (![self read:addr + 0x14 to:buf size:len * 2]) {
         free(buf);
         return nil;
     }
-    buf[len] = 0;
-    
-    NSString *str = [NSString stringWithUTF8String:buf];
+    NSString *str = [[NSString alloc] initWithBytes:buf length:len * 2
+        encoding:NSUTF16LittleEndianStringEncoding];
     free(buf);
     return str;
 }

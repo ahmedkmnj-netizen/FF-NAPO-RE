@@ -176,6 +176,24 @@ static NSData *FFSilentWAVData(void) {
         FFPlayer *lp = [reader localPlayer];
         if (!lp || !lp.alive) return;
 
+        // #128: lock ONLY while the trigger is live — fire button held
+        // or HUD aim/ads state ("khoá tâm vào bộ phận cơ thể địch khi
+        // tôi bắn hoặc nhắm"). Idle keeps a 1 Hz aimTrig diag so the
+        // next test log shows exactly what the game reports.
+        int trigAim = 0;
+        BOOL trigFire = [reader readFireState:&trigAim];
+        if (!trigFire && trigAim <= 0) {
+            static CFAbsoluteTime sAimTrgAt = 0;
+            CFAbsoluteTime tG = CFAbsoluteTimeGetCurrent();
+            if (tG - sAimTrgAt > 1.0) {
+                sAimTrgAt = tG;
+                void (^hg)(NSString *) = reader.logHandler;
+                if (hg) hg([NSString stringWithFormat:
+                    @"aimTrig: fire=%d ads=%d (idle — lock gated)", trigFire, trigAim]);
+            }
+            return;
+        }
+
         // #99: the app UI is portrait → UIScreen bounds = {414,736} →
         // center was (207,368) while the ESP view is landscape (368,207)
         // → every target sat OUTSIDE the FOV radius → aimbot never fired

@@ -2004,6 +2004,35 @@ static BOOL FFVPish(const float *m) {
 
 - (int)projWhy { return _projWhy; }
 
+// #128 fire/ADS trigger — the aimbot engages only while this is live.
+// UIInGameScene instance via UIBaseScene statics (same route as the
+// roster), then m_CrossHairCtrl@0x740 -> m_IsFiring@0x18A (bool, set
+// while the fire button drives the crosshair spread) and m_CurAimType
+// @0x15C (int, HUD aim state). Resolved once, 3 reads per call.
+- (BOOL)readFireState:(int *)aimType {
+    if (aimType) *aimType = 0;
+    static uint64_t sFbKlass = 0;
+    static int sFbTry = 0;
+    if (!sFbKlass && sFbTry < 3) {
+        sFbTry++;
+        uint64_t api = (uint64_t)FFClassByName("UIBaseScene");
+        sFbKlass = api ? api : [self classScan:"UIBaseScene" ns:"GCommon"];
+    }
+    if (!sFbKlass) return NO;
+    FFMemory *mem = [FFMemory shared];
+    uint64_t sf = 0, scene = 0, cross = 0;
+    [mem read:sFbKlass + OFF_KLASS_STATIC_FIELDS to:&sf size:8];
+    if (sf < 0x100000000ULL || sf >= 0x800000000ULL) return NO;
+    [mem read:sf + 0x10 to:&scene size:8];
+    if (scene < 0x100000000ULL || scene >= 0x800000000ULL) return NO;
+    [mem read:scene + 0x740 to:&cross size:8];
+    if (cross < 0x100000000ULL || cross >= 0x800000000ULL) return NO;
+    uint8_t firing = 0;
+    [mem readU8:cross + 0x18A to:&firing];
+    if (aimType) [mem read:cross + 0x15C to:aimType size:4];
+    return firing != 0;
+}
+
 - (void)refreshCamPos {
     if (!_camCalibrated) return;
     FFMemory *mem = [FFMemory shared];
@@ -2142,9 +2171,13 @@ int FFRosterDeadForEntity(uint64_t addr);
     for (FFPlayer *p in players) {
         if (!p.address || p.address == _localPlayer) continue;
 
-        uint8_t recycle = 0;
-        [mem readU8:p.address + OFF_ENTITY_RECYCLE to:&recycle];
-        if (recycle) { p.alive = NO; continue; }   // entity removed → clear now
+        // #128: entity-gone check rides the 30 Hz pos phase (was every
+        // frame) — +16 ms detection latency, ~360 reads/s saved.
+        if (posPhase) {
+            uint8_t recycle = 0;
+            [mem readU8:p.address + OFF_ENTITY_RECYCLE to:&recycle];
+            if (recycle) { p.alive = NO; continue; }   // entity removed → clear now
+        }
 
         // #100/#102 HP liveness — read the var the scan found, and NEVER
         // declare death on a FAILED read (transient vm_read errors under
@@ -2380,6 +2413,11 @@ static uint64_t sRosterScene = 0;
     static BOOL sRFromList = NO; // #121: roster came from UIModelMatch list
     static BOOL sRUDiagDone = NO; // #122: per-element UIMM diag once/scene
     sRAtt++;
+    // #128: once latched, revalidate the scene pointer at 4 Hz only —
+    // the statics+readDict walk ran every tick (biggest per-frame read
+    // source after the roster filled: ~12-20 reads x 60 Hz).
+    static BOOL sRLatch = NO;
+    if (sRLatch && (sRAtt & 15) != 0) return;
     BOOL rlog = (sRAtt <= 3) || (sRAtt % 60 == 0);
     uint64_t kb = sKb;
     uint64_t sf = 0, scene = 0, nd = 0, ne2 = 0;
@@ -2388,6 +2426,14 @@ static uint64_t sRosterScene = 0;
         [mem read:kb + OFF_KLASS_STATIC_FIELDS to:&sf size:8];
         if (sf > 0x100000000ULL && sf < 0x800000000ULL)
             [mem read:sf + 0x10 to:&scene size:8];
+        // #128: latch BEFORE the nameplate-dict walk — this condition
+        // never needed nd/nc, but readDict ran every tick anyway.
+        if (scene == sRosterScene && sRosterN >= 3 &&
+            (sRScanPass >= 1 || sRFromList)) {
+            sRLatch = YES;
+            return;
+        }
+        sRLatch = NO;
         if (scene > 0x100000000ULL && scene < 0x800000000ULL)
             [mem read:scene + 0x2A0 to:&nd size:8];
         if (nd > 0x100000000ULL && nd < 0x800000000ULL)
@@ -2405,8 +2451,7 @@ static uint64_t sRosterScene = 0;
     // still empty (nameplates bind a beat after the scene loads).
     // #120/#121: heap path needs a full pass; the UIModelMatch list path
     // is authoritative and latches as soon as it has n >= 3.
-    if (scene == sRosterScene && sRosterN >= 3 &&
-        (sRScanPass >= 1 || sRFromList)) return;
+    // #128: latch hoisted above readDict (see kb block).
     // #115: the dump says UIOB...+0xC8=m_PlayerData, but the LIVE value
     // reads FLOATS there (0x3F58D8D9/0x3F800000=1.0f) → the runtime
     // controller class has a different layout. Probe: log the klass name,
