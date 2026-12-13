@@ -92,18 +92,20 @@ static int32_t FFRepI(FFMemory *mem, uint64_t elem) {
         int32_t alen = 0;
         [mem read:items + 0x18 to:&alen size:4];
         if (alen >= 140 && alen <= 300) {
-            // Candidate indices (setter proof = 23; runtime dumps show
-            // 113/136/112 as constant-100 stats — take first sane pair).
-            static const int hpIdx[5]  = {PRI_VAR_HP, 113, 136, 112, 50};
-            static const int maxIdx[6] = {PRI_VAR_MAXHP, 137, 138, 52, 112, 113};
-            for (int i = 0; i < 5 && hp == 0; i++) {
+            // #96: varID0/1 = Fl0rk get_CurHP/get_MaxHP (dump shows
+            // 0:g3=200 1:g3=200 = FF full HP200/200, drops on damage).
+            // The old 23-first order picked constant-100 stats → always-full
+            // bars. var0/1 first, old candidates as fallback.
+            static const int hpIdx[6]  = {0, PRI_VAR_HP, 113, 136, 112, 50};
+            static const int maxIdx[7] = {1, PRI_VAR_MAXHP, 137, 138, 52, 112, 113};
+            for (int i = 0; i < 6 && hp == 0; i++) {
                 if (hpIdx[i] >= alen) continue;
                 uint64_t e = 0;
                 [mem read:items + 0x20 + (uint64_t)hpIdx[i] * 8 to:&e size:8];
                 int32_t v = FFRepI(mem, e);
                 if (v >= 1 && v <= 20000) hp = v;
             }
-            for (int i = 0; i < 6 && maxHp == 0; i++) {
+            for (int i = 0; i < 7 && maxHp == 0; i++) {
                 if (maxIdx[i] >= alen) continue;
                 uint64_t e = 0;
                 [mem read:items + 0x20 + (uint64_t)maxIdx[i] * 8 to:&e size:8];

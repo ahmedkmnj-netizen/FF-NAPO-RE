@@ -224,7 +224,9 @@ typedef struct {
         nl.hidden = !nameOn;
         if (nameOn) {
             nl.string = p.name;
-            nl.frame = CGRectMake(b.x - 30, b.y - 14, b.width + 60, 13);
+            // #96 wider label: bw+60 clipped long names to ~1 char on
+            // small boxes; give text room on both sides.
+            nl.frame = CGRectMake(b.x - 45, b.y - 16, b.width + 90, 14);
         }
 
         // snapline: screen bottom-center → box bottom-center
@@ -260,8 +262,6 @@ typedef struct {
     // #95: W2S target = LIVE view bounds (portrait over our app,
     // landscape over FF) — init-time max/min was always-landscape.
     if (VW > 1 && VH > 1) [reader setScreenW:(float)VW h:(float)VH];
-    static int sOriTick = 0;
-    if ((++sOriTick % 60) == 0) [[FFOverlay shared] syncOrientationIfForeground];
     if (cfg.espEnabled && players.count) {
         for (FFPlayer *p in players) {
             if (!p.alive) continue;
@@ -336,132 +336,23 @@ typedef struct {
 @interface FFHUDContainerVC : UIViewController @end
 @implementation FFHUDContainerVC
 - (void)viewDidLoad { [super viewDidLoad]; self.view.backgroundColor = [UIColor clearColor]; }
-// #95: All — the window is rebuilt portrait while our own app is front
-// and landscape over Free Fire; a landscape-only mask fights portrait.
-- (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskAll; }
+// #96: LOCKED landscape — the window is always built landscape (user
+// directive: ESP on → landscape immediately); mask matches.
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskLandscape; }
 - (BOOL)shouldAutorotate { return YES; }
 - (UIInterfaceOrientation)preferredInterfaceOrientationForPresentation { return UIInterfaceOrientationLandscapeRight; }
-@end
-
-// internal selectors used by shared-init observers + FFESPView poll
-@interface FFOverlay ()
-- (UIInterfaceOrientation)currentOri;
-- (void)rebuildToOrientation:(UIInterfaceOrientation)ori;
 @end
 
 @implementation FFOverlay {
     UIWindow *_window;
     FFESPView *_view;
-    UIInterfaceOrientation _builtOri;   // orientation the geometry was built for
 }
 
 + (instancetype)shared {
     static FFOverlay *inst;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        inst = [self new];
-        // #95 lifecycle: entering background → build for the GAME
-        // (Free Fire is landscape-only); returning to our own app →
-        // rebuild for the actual interface orientation (portrait).
-        NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
-        [nc addObserverForName:UIApplicationDidEnterBackgroundNotification
-                        object:nil queue:NSOperationQueue.mainQueue
-                    usingBlock:^(NSNotification *n) {
-            [inst rebuildToOrientation:UIInterfaceOrientationLandscapeRight];
-        }];
-        [nc addObserverForName:UIApplicationWillEnterForegroundNotification
-                        object:nil queue:NSOperationQueue.mainQueue
-                    usingBlock:^(NSNotification *n) {
-            [inst rebuildToOrientation:[inst currentOri]];
-        }];
-    });
+    dispatch_once(&once, ^{ inst = [self new]; });
     return inst;
-}
-
-// Actual interface orientation (Fl0rk currentInterfaceOrientation, no force)
-- (UIInterfaceOrientation)currentOri {
-    UIInterfaceOrientation ori = UIInterfaceOrientationUnknown;
-    if (@available(iOS 13.0, *)) {
-        for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
-            if ([s isKindOfClass:UIWindowScene.class]) {
-                UIWindowScene *ws = (UIWindowScene *)s;
-                if (ws.activationState == UISceneActivationStateForegroundActive ||
-                    ws.activationState == UISceneActivationStateForegroundInactive) {
-                    ori = ws.interfaceOrientation;
-                    break;
-                }
-            }
-        }
-    }
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    if (ori == UIInterfaceOrientationUnknown)
-        ori = UIApplication.sharedApplication.statusBarOrientation;
-#pragma clang diagnostic pop
-    if (ori == UIInterfaceOrientationUnknown)
-        ori = UIInterfaceOrientationLandscapeRight;
-    return ori;
-}
-
-// Fl0rk geometry dance on the EXISTING window (frame → center →
-// _setInterfaceOrientation: → transform → frame → layout pass) + re-register.
-- (void)rebuildToOrientation:(UIInterfaceOrientation)ori {
-    if (!self->_window) return;
-    if (self->_builtOri == ori) return;
-    self->_builtOri = ori;
-
-    BOOL wantLandscape = UIInterfaceOrientationIsLandscape(ori);
-    CGRect sb = UIScreen.mainScreen.bounds;
-    CGFloat W = MAX(sb.size.width, sb.size.height);
-    CGFloat H = MIN(sb.size.width, sb.size.height);
-    CGRect frame = wantLandscape ? CGRectMake(0, 0, W, H) : CGRectMake(0, 0, H, W);
-
-    UIWindow *win = self->_window;
-    win.transform = CGAffineTransformIdentity;
-    [win setFrame:frame];
-    win.center = CGPointMake(CGRectGetMidX(frame), CGRectGetMidY(frame));
-
-    SEL setOrientSel = NSSelectorFromString(@"_setInterfaceOrientation:");
-    if ([win respondsToSelector:setOrientSel]) {
-        NSMethodSignature *sig = [win methodSignatureForSelector:setOrientSel];
-        if (sig) {
-            NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
-            [inv setSelector:setOrientSel];
-            [inv setTarget:win];
-            NSInteger v = (NSInteger)ori;
-            [inv setArgument:&v atIndex:2];
-            [inv invoke];
-        }
-    }
-    if (wantLandscape) {
-        CGAffineTransform rot = (ori == UIInterfaceOrientationLandscapeLeft)
-            ? CGAffineTransformMakeRotation(-M_PI_2)
-            : CGAffineTransformMakeRotation(M_PI_2);
-        win.transform = rot;
-        win.frame = frame;
-    }
-
-    UIView *cv = win.rootViewController.view;
-    [cv setNeedsLayout];
-    [cv layoutIfNeeded];
-    self->_view.frame = cv.bounds;
-
-    [self registerWithSBS:3];
-    FFOLog([NSString stringWithFormat:
-        @"ORIENT rebuilt landscape=%d ori=%ld winF=%@ view=%@",
-        wantLandscape, (long)ori, NSStringFromCGRect(win.frame),
-        NSStringFromCGRect(self->_view.bounds)]);
-}
-
-// Foreground poll: our own app can rotate (portrait ⇄ landscape);
-// queries are only reliable while foreground — background transitions
-// are handled by the lifecycle observers above.
-- (void)syncOrientationIfForeground {
-    if (!self->_window) return;
-    if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive)
-        return;
-    UIInterfaceOrientation cur = [self currentOri];
-    if (cur != self->_builtOri) [self rebuildToOrientation:cur];
 }
 
 - (void)show {
@@ -472,9 +363,10 @@ typedef struct {
             return;
         }
 
-        // #95: build for the ACTUAL orientation (portrait in our own app);
-        // lifecycle observers + foreground poll keep it in sync afterwards.
-        UIInterfaceOrientation ori = [self currentOri];
+        // #96 LOCKED LANDSCAPE (user directive): ESP is landscape the
+        // moment it's toggled on. Identity transform + _setInterfaceOrientation:
+        // ONLY — the rotation dance transposed box coordinates ("lệch").
+        UIInterfaceOrientation ori = UIInterfaceOrientationLandscapeRight;
 
         FFHUDContainerVC *container = [[FFHUDContainerVC alloc] init];
 
@@ -497,12 +389,36 @@ typedef struct {
         self->_window.userInteractionEnabled = NO;
         self->_window.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
 
-        [self rebuildToOrientation:ori];   // geometry + SBS register + ORIENT log
+        // geometry: landscape frame + _setInterfaceOrientation:, NO rotation
+        CGRect sb = UIScreen.mainScreen.bounds;
+        CGFloat W = MAX(sb.size.width, sb.size.height);
+        CGFloat H = MIN(sb.size.width, sb.size.height);
+        CGRect frame = CGRectMake(0, 0, W, H);
+        [self->_window setFrame:frame];
+        self->_window.center = CGPointMake(CGRectGetMidX(frame), CGRectGetMidY(frame));
+
+        SEL setOrientSel = NSSelectorFromString(@"_setInterfaceOrientation:");
+        if ([self->_window respondsToSelector:setOrientSel]) {
+            NSMethodSignature *sig = [self->_window methodSignatureForSelector:setOrientSel];
+            if (sig) {
+                NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+                [inv setSelector:setOrientSel];
+                [inv setTarget:self->_window];
+                NSInteger v = (NSInteger)ori;
+                [inv setArgument:&v atIndex:2];
+                [inv invoke];
+            }
+        }
+
+        [container.view setNeedsLayout];
+        [container.view layoutIfNeeded];
+        self->_view.frame = container.view.bounds;
 
         [self->_window setHidden:NO];
         [self->_window makeKeyAndVisible];
+        [self registerWithSBS:3];
 
-        FFOLog([NSString stringWithFormat:@"Overlay shown (Fl0rk structure, level=10000010, ori=%ld)",
+        FFOLog([NSString stringWithFormat:@"Overlay shown (LOCKED landscape, level=10000010, ori=%ld)",
                 (long)ori]);
 
         // #94 one-shot structural dump → next log pinpoints display issues

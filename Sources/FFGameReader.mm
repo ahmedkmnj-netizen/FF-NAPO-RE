@@ -1770,6 +1770,7 @@ static BOOL FFVPish(const float *m) {
             uint64_t entity = arr[ci];
             BOOL fromWorld = NO;   // accepted via world-name gate (skip attr)
             NSString *worldTag = nil; // klass-name display when no nickname
+            NSString *wn = nil;    // world-accept validated name (hoisted #96)
             if (entity == _localPlayer) { localSeen = YES; continue; }
             BOOL dup = NO;
             for (FFPlayer *q in players) if (q.address == entity) { dup = YES; break; }
@@ -1801,7 +1802,6 @@ static BOOL FFVPish(const float *m) {
                         // while their transforms carry the real positions at
                         // 0x58). Gate = a real player name on a known offset.
                         uint64_t np = 0;
-                        NSString *wn = nil;
                         const int nOffs[5] = {0x498, 0x490, 0x520, 0x460, 0x468};
                         for (int ni = 0; ni < 5 && !wn; ni++) {
                             if ([mem read:entity + (uint64_t)nOffs[ni] to:&np size:8] &&
@@ -1863,10 +1863,39 @@ static BOOL FFVPish(const float *m) {
             }
             FFPlayer *p = [FFPlayer new];
             [p updateFromAddress:entity];
-            if (p.name.length == 0 && worldTag.length)
-                p.name = worldTag;   // klass-name display (kfn/exact path)
+            if (fromWorld) {
+                // #96: entity is NOT a Player object — updateFromAddress's
+                // Player-field reads (OriginalNickName@0x498, PRI pool) are
+                // garbage here → 1-char names + always-full fake HP bars.
+                // Use the world-accept validated name / klass tag instead,
+                // and zero HP so no fake bar renders (alive rule unchanged).
+                if (wn.length >= 2) p.name = wn;
+                else if (worldTag.length) p.name = worldTag;
+                p.hp = 0;
+                p.maxHp = 0;
+            } else if (p.name.length < 2 && worldTag.length) {
+                p.name = worldTag;   // klass-name display (exact-Player path)
+            }
             if (p.address) { [players addObject:p]; added++; }
         }
+    }
+
+    // #96 one-shot: what names actually reach the overlay (verify the
+    // 1-char fix + hp source in the next test log)
+    static BOOL sNamesLogged = NO;
+    if (!sNamesLogged && players.count >= 2) {
+        sNamesLogged = YES;
+        NSMutableString *ns = [NSMutableString stringWithString:@"names:"];
+        int shown = 0;
+        for (FFPlayer *p in players) {
+            if (shown >= 4) break;
+            if (p.address == _localPlayer) continue;
+            [ns appendFormat:@" '%@'%lu hp=%d/%d",
+             p.name.length > 12 ? [p.name substringToIndex:12] : p.name,
+             (unsigned long)p.name.length, p.hp, p.maxHp];
+            shown++;
+        }
+        [self log:ns];
     }
 
     if (!_srcLogged && (nList + nEnt + nP148) > 0) {
@@ -2038,7 +2067,7 @@ static BOOL FFVPish(const float *m) {
                 [mem read:wp + OFF_PRI_ITEMS to:&wi size:8];
             if (wi > 0x100000000ULL && wi < 0x800000000ULL) {
                 int32_t wv[6] = {0, 0, 0, 0, 0, 0};
-                const uint32_t widx[6] = {PRI_VAR_HP, PRI_VAR_MAXHP, 112, 113, 136, 137};
+                const uint32_t widx[6] = {0, 1, PRI_VAR_HP, PRI_VAR_MAXHP, 112, 113};
                 for (int i = 0; i < 6; i++) {
                     uint64_t e = 0, val = 0;
                     [mem read:wi + 0x20 + (uint64_t)widx[i] * 8 to:&e size:8];
@@ -2047,7 +2076,7 @@ static BOOL FFVPish(const float *m) {
                     wv[i] = (int32_t)(val & 0xFFFF);
                 }
                 hpWatch = [NSString stringWithFormat:
-                    @" | v23=%d v24=%d v112=%d v113=%d v136=%d v137=%d",
+                    @" | v0=%d v1=%d v23=%d v24=%d v112=%d v113=%d",
                     wv[0], wv[1], wv[2], wv[3], wv[4], wv[5]];
             }
         }
