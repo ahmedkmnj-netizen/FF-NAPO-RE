@@ -182,6 +182,12 @@ typedef struct {
                 if (nx + tw > VW - 2) nx = VW - 2 - tw;
                 CGFloat ny = b.y - 15;
                 if (ny < 0) ny = 0;
+                // #125: UIKit's context has a y-flipped CTM — CTLineDraw
+                // renders glyphs upside-down without a flipped text matrix.
+                // scale(1,-1) turns glyphs y-down so the CTM flips them
+                // upright; baseline stays at ny+ascent so the line occupies
+                // [ny, ny+ascent] above the box.
+                CGContextSetTextMatrix(ctx, CGAffineTransformMakeScale(1.0, -1.0));
                 CGContextSetTextPosition(ctx, nx, ny + ascent);
                 CTLineDraw(line, ctx);
             }
