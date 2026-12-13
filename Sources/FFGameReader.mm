@@ -2210,6 +2210,7 @@ static uint64_t sRosterScene = 0;
     }
     static int sRAtt = 0;
     static int sRScanPass = 0;   // #120: hoisted — latch needs it below
+    static BOOL sRFromList = NO; // #121: roster came from UIModelMatch list
     sRAtt++;
     BOOL rlog = (sRAtt <= 3) || (sRAtt % 60 == 0);
     uint64_t kb = sKb;
@@ -2234,9 +2235,10 @@ static uint64_t sRosterScene = 0;
     if (!kb || sf < 0x100000000ULL || scene < 0x100000000ULL) return;
     // Refill per scene change; keep retrying while the nameplate dict is
     // still empty (nameplates bind a beat after the scene loads).
-    // #120: don't freeze on early junk — keep scanning until at least one
-    // full heap pass completed (liveness check keeps junk out anyway).
-    if (scene == sRosterScene && sRosterN >= 3 && sRScanPass >= 1) return;
+    // #120/#121: heap path needs a full pass; the UIModelMatch list path
+    // is authoritative and latches as soon as it has n >= 3.
+    if (scene == sRosterScene && sRosterN >= 3 &&
+        (sRScanPass >= 1 || sRFromList)) return;
     // #115: the dump says UIOB...+0xC8=m_PlayerData, but the LIVE value
     // reads FLOATS there (0x3F58D8D9/0x3F800000=1.0f) → the runtime
     // controller class has a different layout. Probe: log the klass name,
@@ -2249,7 +2251,66 @@ static uint64_t sRosterScene = 0;
     static int sRProbeN = 0;
     // #118: continue accumulating across ticks for the same scene so the
     // incremental PD scan's finds survive to the next rosterEnsure call.
-    int got = (scene == sRosterScene) ? sRosterN : 0;
+    int got;
+    if (scene == sRosterScene) got = sRosterN;
+    else { got = 0; sRFromList = NO; }
+    // #121: GameFacade.m_UIModelMatch@0x318 → UIModelMatch.
+    // m_PlayerDataList@0x1F0 = AUTHORITATIVE match roster (every real
+    // player + nickname) — primary source; nameplate dict and heap scan
+    // are fallbacks. Runs while the roster is still thin (got < 3).
+    if (got < 3) {
+        uint64_t um = 0, ml = 0, items = 0;
+        int32_t sz = 0;
+        BOOL okList = NO;
+        if (_staticFieldsAddr > 0x100000000ULL &&
+            [mem read:_staticFieldsAddr + 0x318 to:&um size:8] &&
+            um > 0x100000000ULL && um < 0x800000000ULL) {
+            uint64_t uk = 0;
+            if ([mem read:um to:&uk size:8]) {
+                uk &= ~7ULL;
+                NSString *un = FFKlassName(mem, uk);
+                if ([un isEqualToString:@"UIModelMatch"]) okList = YES;
+            }
+        }
+        if (okList &&
+            [mem read:um + 0x1F0 to:&ml size:8] &&
+            ml > 0x100000000ULL && ml < 0x800000000ULL &&
+            [mem read:ml + 0x10 to:&items size:8] &&
+            items > 0x100000000ULL && items < 0x800000000ULL &&
+            [mem read:ml + 0x18 to:&sz size:4] && sz > 0 && sz <= 64) {
+            for (int i = 0; i < sz && got < 40; i++) {
+                uint64_t pd = 0;
+                if (![mem read:items + 0x20 + (uint64_t)i * 8 to:&pd
+                           size:8] ||
+                    pd < 0x100000000ULL || pd > 0x800000000ULL) continue;
+                uint64_t q = 0;
+                if (![mem read:pd + 0x38 to:&q size:8] ||
+                    q < 0x10000ULL || q >= 0x800000000ULL) continue;
+                NSString *nick = [mem readIL2CPPString:q];
+                if (nick.length < 2 || nick.length > 24 ||
+                    [nick isEqualToString:@"Player"] ||
+                    [nick isEqualToString:@"PlayerNetwork"] ||
+                    [nick hasPrefix:@"TXT"] || [nick hasPrefix:@"UI"] ||
+                    [nick hasPrefix:@"txt"]) continue;
+                uint8_t keyb[24];
+                if (![mem read:pd + 0x10 to:keyb size:24]) continue;
+                int dup = 0;
+                for (int d = 0; d < got; d++)
+                    if (memcmp(sRoster[d].key, keyb, 24) == 0) {
+                        dup = 1; break;
+                    }
+                if (dup) continue;
+                memcpy(sRoster[got].key, keyb, 24);
+                sRoster[got].str = q;
+                got++;
+            }
+            if (got >= 3) sRFromList = YES;
+        }
+        if (rlog)
+            [self log:[NSString stringWithFormat:
+                @"rosterUIMM: um=0x%llX ml=0x%llX sz=%d n=%d list=%d",
+                um, ml, sz, got, okList]];
+    }
     for (int i = 0; i < nc && got < 64; i++) {
         uint64_t ent = ne2 + 0x20 + (uint64_t)i * 40;   // struct-key stride 40
         uint64_t ctrl = 0;
@@ -2362,7 +2423,7 @@ static uint64_t sRosterScene = 0;
         [self log:[NSString stringWithFormat:
             @"rosterDiag0: e0ctrl=0x%llX pd=0x%llX nsp=0x%llX", c0, p0, n0]];
     }
-    if (got < 40) {
+    if (!sRFromList && got < 40) {
         // #116/#118: nameplate dict is visibility-dependent — scan the
         // heap for PlayerData instances (klass@0 needle, nickname@0x38,
         // id BEADLMGGGGL@0x10). #118: INCREMENTAL ≤256 chunks (64MB) per
