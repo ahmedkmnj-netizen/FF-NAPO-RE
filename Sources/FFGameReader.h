@@ -32,6 +32,10 @@
 // #126 camera eye copy — overlay ghost-hold guard
 - (void)camEye:(float *)xyz;
 
+// #127 last w2s failure reason: 1 calib, 2 behind, 3 up-degenerate,
+// 4 fwd-degenerate, 5 VP-w, 6 nonfinite, 7 pose-center-reject, 8 ndc
+- (int)projWhy;
+
 // Get current match status
 - (int)matchStatus;
 

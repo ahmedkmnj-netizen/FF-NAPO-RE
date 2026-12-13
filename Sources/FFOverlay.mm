@@ -245,9 +245,8 @@ typedef struct {
             // ~4px tall at140m / ~10px at50m — the old bh<10 gate culled
             // everyone beyond50m (#93). width = height/2 like Fl0rk.
             float bh = fabsf((float)(f.y - h.y));
-            if (bh < 0.5f) continue;   // degenerate / behind
-            if (bh < 2.f) bh = 2.f;    // #126 far player: min box, no drop
-            float bw = bh * 0.5f;
+            if (bh < 2) continue;   // #127 reverted — real cause was the
+            float bw = bh * 0.5f;   // projection (see projWhy), not range
             if (bw > 300) bw = 300;
 
             // #99: refresh aim target screen coords at render rate — they
@@ -302,9 +301,12 @@ typedef struct {
     static CFAbsoluteTime sBlankLogAt = 0;
     if (computedBlank && tNow - sBlankLogAt > 5.0) {
         sBlankLogAt = tNow;
+        float eye3[3] = {0, 0, 0};
+        [reader camEye:eye3];
         FFOLog([NSString stringWithFormat:
-            @"ESP blank: dead=%d mate=%d w2s=%d off=%d bh=%d vpStale=%d",
-            dN, mN, wN, oN, bN, [reader vpIsStale]]);
+            @"ESP blank: dead=%d mate=%d w2s=%d off=%d bh=%d vpStale=%d why=%d eye=(%.0f,%.0f,%.0f)",
+            dN, mN, wN, oN, bN, [reader vpIsStale], [reader projWhy],
+            eye3[0], eye3[1], eye3[2]]);
     }
 
     // #103 keep-last: a transient blank frame reuses the previous boxes

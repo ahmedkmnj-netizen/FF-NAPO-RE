@@ -83,6 +83,7 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
     BOOL     _vpD8Logged;        // one-shot Fl0rk-slot rejection diag
     float    _camQ[4];           // #107 composed world rotation of camera transform
     BOOL     _camPoseOK;         // #107 pose valid this frame
+    int      _projWhy;           // #127 last w2s failure reason
     CFAbsoluteTime _camQTime;    // #110 last SUCCESSFUL pose — 1.5 s hold
     int      _vpBlN;
     int      _vpProbeN;           // #102 pass2 full-scan throttle
@@ -1570,10 +1571,11 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
 
 - (CGPoint)project:(FFVector3)pos {
     CGPoint out = CGPointMake(-9999, -9999);
-    if (!_camCalibrated || _posOffset <= 0) return out;
+    if (!_camCalibrated || _posOffset <= 0) { _projWhy = 1; return out; }
     FFVector3 eye = _camPos;
     FFVector3 f = {0, 0, 0}, sv = {0, 0, 0}, u = {0, 0, 0};
-    if ([self poseUsable]) {
+    BOOL usePose = [self poseUsable];
+    if (usePose) {
         // #107 PRIMARY: full camera pose — basis from the camera
         // transform's world rotation composed up its hierarchy (the
         // local quat is FROZEN; the parent rotates live). No
@@ -1590,9 +1592,37 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
         u.x = 2.f * (qx * qy - qw * qz);
         u.y = 1.f - 2.f * (qx * qx + qz * qz);
         u.z = 2.f * (qw * qx + qy * qz);
-    } else {
-    // Fallback: lookAt toward the local head (axis eye from #106 when
-    // the aim quat is available).
+        // #127: reject wrong-quat windows — the local head must land
+        // near the screen center (same 35% rule probeVP uses to accept
+        // a matrix). Wrong pose → aim-quat fallback below THIS frame
+        // instead of mass-failing w2s for every player (blank
+        // w2s=15 off=0 — near players "not drawn").
+        BOOL centerOK = NO;
+        {
+            float lz = (_localPos[0] - eye.x) * f.x +
+                       (_localPos[1] + 1.6f - eye.y) * f.y +
+                       (_localPos[2] - eye.z) * f.z;
+            if (lz >= 0.5f) {
+                float sw = _screenW * 0.5f, sh = _screenH * 0.5f;
+                float sx = sw + ((_localPos[0] - eye.x) * sv.x +
+                    (_localPos[1] + 1.6f - eye.y) * sv.y +
+                    (_localPos[2] - eye.z) * sv.z) / lz * sw;
+                float sy = sh - ((_localPos[0] - eye.x) * u.x +
+                    (_localPos[1] + 1.6f - eye.y) * u.y +
+                    (_localPos[2] - eye.z) * u.z) / lz * sh;
+                centerOK = isfinite(sx) && isfinite(sy) &&
+                    fabsf(sx - sw) < sw * 0.35f &&
+                    fabsf(sy - sh) < sh * 0.35f;
+            }
+        }
+        if (!centerOK) { usePose = NO; _projWhy = 7; }
+    }
+    if (!usePose) {
+    // Fallback: aim-quat forward (#127). Targeting the local HEAD made
+    // f degenerate when looking straight down (up×f ≈ 0) and pointed
+    // f AWAY from the field when localPos glitched → z<0.5 for EVERY
+    // player → blank w2s=15 off=0 with near players "missing". The
+    // aim quat IS the camera/crosshair direction — use it directly.
     if (_eyeFwdOK) {
         eye.x = _localPos[0] - _eyeFwd[0] * 8.f;
         eye.y = _localPos[1] + 1.6f - _eyeFwd[1] * 8.f;
@@ -1604,12 +1634,29 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
                 @"eye=fwd axis (f=(%.2f,%.2f,%.2f) from aim quat)",
                 _eyeFwd[0], _eyeFwd[1], _eyeFwd[2]]];
         }
-    }
+        f.x = _eyeFwd[0]; f.y = _eyeFwd[1]; f.z = _eyeFwd[2];
+        float flf = sqrtf(f.x * f.x + f.y * f.y + f.z * f.z);
+        if (flf < 0.01f) { _projWhy = 4; return out; }
+        f.x /= flf; f.y /= flf; f.z /= flf;
+        FFVector3 upf = {0, 1, 0};
+        sv.x = upf.y * f.z - upf.z * f.y;
+        sv.y = upf.z * f.x - upf.x * f.z;
+        sv.z = upf.x * f.y - upf.y * f.x;
+        float slf = sqrtf(sv.x * sv.x + sv.y * sv.y + sv.z * sv.z);
+        if (slf < 0.001f) {          // looking straight down/up
+            sv.x = 1; sv.y = 0; sv.z = 0;
+        } else {
+            sv.x /= slf; sv.y /= slf; sv.z /= slf;
+        }
+        u.x = f.y * sv.z - f.z * sv.y;
+        u.y = f.z * sv.x - f.x * sv.z;
+        u.z = f.x * sv.y - f.y * sv.x;
+    } else {
     FFVector3 tgt = {_localPos[0], _localPos[1], _localPos[2]};
     tgt.y += 1.6f;
     f.x = tgt.x - eye.x; f.y = tgt.y - eye.y; f.z = tgt.z - eye.z;
     float fl = sqrtf(f.x * f.x + f.y * f.y + f.z * f.z);
-    if (fl < 0.01f) return out;
+    if (fl < 0.01f) { _projWhy = 4; return out; }
     f.x /= fl; f.y /= fl; f.z /= fl;
     FFVector3 up = {0, 1, 0};
     // #107: s = up × f — Unity is LEFT-handed; the old f × up produced
@@ -1618,26 +1665,30 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     sv.y = up.z * f.x - up.x * f.z;
     sv.z = up.x * f.y - up.y * f.x;
     float sl = sqrtf(sv.x * sv.x + sv.y * sv.y + sv.z * sv.z);
-    if (sl < 0.001f) return out;
+    if (sl < 0.001f) { _projWhy = 3; return out; }
     sv.x /= sl; sv.y /= sl; sv.z /= sl;
     // u = f × s (keeps up pointing UP with the corrected right axis)
     u.x = f.y * sv.z - f.z * sv.y;
     u.y = f.z * sv.x - f.x * sv.z;
     u.z = f.x * sv.y - f.y * sv.x;
     }
+    }
 
     float vx = pos.x - eye.x, vy = pos.y - eye.y, vz = pos.z - eye.z;
     float x = vx * sv.x + vy * sv.y + vz * sv.z;   // right
     float y = vx * u.x + vy * u.y + vz * u.z;   // up
     float z = vx * f.x + vy * f.y + vz * f.z;   // depth (must be > 0)
-    if (z < 0.5f) return out;                   // behind / too close
+    if (z < 0.5f) { _projWhy = 2; return out; }  // behind / too close
 
     const float fovYDeg = 65.f;
     float tanHalf = tanf(fovYDeg * 3.14159265f / 360.f);
     float aspect = _screenW / _screenH;
     float ndcX = (x / z) / (tanHalf * aspect);
     float ndcY = (y / z) / tanHalf;
-    if (ndcX < -3 || ndcX > 3 || ndcY < -3 || ndcY > 3) return out;
+    if (ndcX < -3 || ndcX > 3 || ndcY < -3 || ndcY > 3) {
+        _projWhy = 8;
+        return out;
+    }
     out.x = (ndcX + 1.f) * 0.5f * _screenW;
     out.y = (1.f - ndcY) * 0.5f * _screenH;
     return out;
@@ -1926,7 +1977,7 @@ static BOOL FFVPish(const float *m) {
     if (![self poseUsable] && _vpOK && !_vpStale) {
         float *m = _vpCur;
         float w = m[3] * x + m[7] * y + m[11] * z + m[15];
-        if (w < 0.5f) return CGPointMake(-9999, -9999);
+        if (w < 0.5f) { _projWhy = 5; return CGPointMake(-9999, -9999); }
         float sx = _screenW * 0.5f +
                    (m[0] * x + m[4] * y + m[8] * z + m[12]) / w * (_screenW * 0.5f);
         float sy = _screenH * 0.5f -
@@ -1950,6 +2001,8 @@ static BOOL FFVPish(const float *m) {
 - (void)camEye:(float *)xyz {
     if (xyz) { xyz[0] = _camPos.x; xyz[1] = _camPos.y; xyz[2] = _camPos.z; }
 }
+
+- (int)projWhy { return _projWhy; }
 
 - (void)refreshCamPos {
     if (!_camCalibrated) return;
