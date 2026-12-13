@@ -2103,9 +2103,38 @@ static uint64_t sRosterScene = 0;
         [mem read:tdTable + (uint64_t)i * tdStride + 4 to:&xi size:4];
         if ((int32_t)xi == xiWant) { tdIdx = i; break; }
     }
-    if (tdIdx < 0) return 0;
-    uint64_t nameStrAddr = strTable + (uint64_t)nIdx;
-    uint64_t nsStrAddr = strTable + (uint64_t)xiWant;
+    // #117: offset-match can miss when the #Strings heap holds a duplicate
+    // of the class name (member/property named "PlayerData") — the first
+    // findCString hit isn't the tdef's nameIdx. Content-compare every
+    // tdef's name+ns directly and use the tdef's OWN offsets as the
+    // needle (43K × 2 reads, only on primary-miss).
+    int32_t nIdxUse = nIdx, xiUse = xiWant;
+    if (tdIdx < 0) {
+        for (int32_t i = 0; i < tdCount && tdIdx < 0; i++) {
+            uint32_t ni = 0, xi = 0;
+            if (![mem read:tdTable + (uint64_t)i * tdStride to:&ni size:4])
+                continue;
+            [mem read:tdTable + (uint64_t)i * tdStride + 4 to:&xi size:4];
+            char nb[96] = {0}, xb[48] = {0};
+            size_t nl = strlen(cname), xl = strlen(cns);
+            if (nl >= sizeof(nb) || xl >= sizeof(xb)) continue;
+            if (![mem read:strTable + ni to:nb size:nl + 1] ||
+                memcmp(nb, cname, nl) != 0 || nb[nl] != 0) continue;
+            if (![mem read:strTable + xi to:xb size:xl + 1] ||
+                memcmp(xb, cns, xl) != 0 || xb[xl] != 0) continue;
+            tdIdx = i;
+            nIdxUse = (int32_t)ni;
+            xiUse = (int32_t)xi;
+        }
+    }
+    if (tdIdx < 0) {
+        [self log:[NSString stringWithFormat:
+            @"classScan %s/%s: tdef NOT FOUND (nIdx=%d xi=%d tdCount=%d)",
+            cname, cns, nIdx, xiWant, tdCount]];
+        return 0;
+    }
+    uint64_t nameStrAddr = strTable + (uint64_t)nIdxUse;
+    uint64_t nsStrAddr = strTable + (uint64_t)xiUse;
     uint8_t needle[8];
     memcpy(needle, &nameStrAddr, 8);
     uint64_t ranges[4][2] = {
