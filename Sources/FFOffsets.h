@@ -25,6 +25,8 @@
 
 // --- Player class fields (dump.cs v1.132.1) ---
 #define OFF_PLAYER_NAME                 0x498   // Player.OriginalNickName (String*)
+#define OFF_PLAYER_PROFILE              0x24D0  // #110 PlayerNetwork.BaseProfileInfo (dump td32304)
+#define OFF_PROFILE_NICK                0x28    // #110 BaseProfileInfo.NickName (server-synced)
 #define OFF_PLAYER_TEAM                 0x434   // Player.TeamModeID (uint)
 #define OFF_PLAYER_TEAM_COLOR           0x818   // #100 Player.TeamColorStr (string)
 #define OFF_PLAYER_SPEED                0x560   // Player.Speed (float)

@@ -47,16 +47,26 @@ static BOOL FFNameFake(NSString *s) {
     if (addr == 0) { self.alive = NO; return; }
     FFMemory *mem = [FFMemory shared];
 
-    // Name — OriginalNickName@0x498 works for LOCAL but reads 1-char/nil
-    // for other players (run74). When weak (<2 chars) try sibling string
-    // fields: 0x490 (protected), 0x520/0x460/0x468 (property backings).
-    uint64_t namePtr = 0;
+    // Name — #110: BaseProfileInfo.NickName (0x24D0→0x28) is the
+    // server-synced account nickname the nametag shows; remote players'
+    // OriginalNickName@0x498 reads 1-char junk ("_", ":", "Q" — nameDiag
+    // pinned it). 0x498 stays as fallback (it works for LOCAL).
     NSString *name = nil;
-    if ([mem readPtr:addr + OFF_PLAYER_NAME to:&namePtr] && namePtr)
-        name = [mem readIL2CPPString:namePtr];
-    // #109: "PlayerNetwork"/"Player"/class-style at 0x498 are placeholders
-    // — fall through to the alt offsets (user: real matches showed them too).
-    if (FFNameFake(name)) name = nil;
+    uint64_t prof = 0, pn = 0;
+    if ([mem read:addr + OFF_PLAYER_PROFILE to:&prof size:8] &&
+        prof > 0x100000000ULL && prof < 0x800000000ULL &&
+        [mem read:prof + OFF_PROFILE_NICK to:&pn size:8] &&
+        pn > 0x100000000ULL && pn < 0x800000000ULL)
+        name = [mem readIL2CPPString:pn];
+    if (FFNameFake(name) || name.length < 2 || name.length > 24) name = nil;
+    if (!name) {
+        uint64_t namePtr = 0;
+        if ([mem readPtr:addr + OFF_PLAYER_NAME to:&namePtr] && namePtr)
+            name = [mem readIL2CPPString:namePtr];
+        // #109: "PlayerNetwork"/"Player"/class-style at 0x498 are
+        // placeholders — fall through to the alt offsets.
+        if (FFNameFake(name)) name = nil;
+    }
     if (name.length < 2) {
         static const int altOffs[4] = {0x490, 0x520, 0x460, 0x468};
         NSString *best = nil;
@@ -91,6 +101,9 @@ static BOOL FFNameFake(NSString *s) {
             name = best;
         }
     }
+    // #110: final junk guard — 1-char strings ("_", ":", "Q") are never
+    // displayable nicknames; blank beats wrong.
+    if (name.length < 2 || name.length > 24) name = nil;
     self.name = name;
 
     int32_t team = 0;

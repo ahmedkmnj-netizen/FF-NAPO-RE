@@ -83,6 +83,7 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
     BOOL     _vpD8Logged;        // one-shot Fl0rk-slot rejection diag
     float    _camQ[4];           // #107 composed world rotation of camera transform
     BOOL     _camPoseOK;         // #107 pose valid this frame
+    CFAbsoluteTime _camQTime;    // #110 last SUCCESSFUL pose — 1.5 s hold
     int      _vpBlN;
     int      _vpProbeN;           // #102 pass2 full-scan throttle
     float    _vpCur[16];          // per-frame refresh (beginFrameVP)
@@ -1055,6 +1056,10 @@ static NSString *FFKlassName(FFMemory *mem, uint64_t k) {
 // layout varies by build) — accept if any hop == the local Player klass.
 static BOOL FFIsSubclass(FFMemory *mem, uint64_t k, uint64_t base) {
     k &= ~7ULL; base &= ~7ULL;   // #109 tag bits on klass pointers
+    if (k == base) return YES;   // #110: same klass IS its own subclass —
+                                 // without this, exact-match entities fell
+                                 // to the name-match branch (worldTag=
+                                 // "PlayerNetwork" on every Player).
     if (!k || k < 0x100000000ULL || k > 0x800000000ULL) return NO;
     for (int hop = 0; hop < 5; hop++) {
         uint64_t nxt = 0;
@@ -1448,12 +1453,20 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
 // PROJECT — camera-relative perspective (LH view via lookAt,
 // no z needed for 2D screen output).
 // ============================================================
+// #110: pose-hold — transient pose drops (eye=fwd axis frames) made all
+// boxes jump off-screen → "ESP blank" flicker. Reuse the last good quat
+// for 1.5 s before falling back to lookAt.
+- (BOOL)poseUsable {
+    return _camPoseOK ||
+           (_camQTime > 0 && CFAbsoluteTimeGetCurrent() - _camQTime < 1.5);
+}
+
 - (CGPoint)project:(FFVector3)pos {
     CGPoint out = CGPointMake(-9999, -9999);
     if (!_camCalibrated || _posOffset <= 0) return out;
     FFVector3 eye = _camPos;
     FFVector3 f = {0, 0, 0}, sv = {0, 0, 0}, u = {0, 0, 0};
-    if (_camPoseOK) {
+    if ([self poseUsable]) {
         // #107 PRIMARY: full camera pose — basis from the camera
         // transform's world rotation composed up its hierarchy (the
         // local quat is FROZEN; the parent rotates live). No
@@ -1801,10 +1814,9 @@ static BOOL FFVPish(const float *m) {
 }
 
 - (CGPoint)w2sX:(float)x y:(float)y z:(float)z {
-    // #109: the camera POSE owns projection when valid — the accepted VP
-    // matrices kept mirroring/staling (m0<0 windows = "name reversed"
-    // complaint); VP only runs while the pose is unavailable.
-    if (!_camPoseOK && _vpOK && !_vpStale) {
+    // #109/#110: pose owns projection (incl. the 1.5 s hold) — VP only
+    // runs while the pose is truly unavailable (mirrored m0<0 windows).
+    if (![self poseUsable] && _vpOK && !_vpStale) {
         float *m = _vpCur;
         float w = m[3] * x + m[7] * y + m[11] * z + m[15];
         if (w < 0.5f) return CGPointMake(-9999, -9999);
@@ -1839,6 +1851,7 @@ static BOOL FFVPish(const float *m) {
         if (n2 > 0.25f && n2 < 4.f) {
             _camQ[0] = q[0]; _camQ[1] = q[1]; _camQ[2] = q[2]; _camQ[3] = q[3];
             _camPoseOK = YES;
+            _camQTime = CFAbsoluteTimeGetCurrent();   // #110 pose-hold stamp
             static BOOL sPoseLog = NO;
             if (!sPoseLog) {
                 sPoseLog = YES;
@@ -2045,6 +2058,7 @@ static BOOL FFVPish(const float *m) {
             _eyeFwdOK = NO;
             _vpD8Logged = NO;
             _camPoseOK = NO;
+            _camQTime = 0;      // #110 no pose-hold across matches
             _posOffset = 0;
             _posOffY = 0;
             _posOffZ = 0;
@@ -2221,6 +2235,7 @@ static BOOL FFVPish(const float *m) {
     // Dictionary<id,Player> fields: 0x128, 0x130, 0x140, 0x148, 0x150.
     // Read ALL of them (0x148 was the only one tried before).
     int dcnt[5] = {0, 0, 0, 0, 0};
+    int pdEs[5] = {0, 0, 0, 0, 0}, pdGot[5] = {0, 0, 0, 0, 0};   // #110
     if (_matchObj) {
         const int pdOffs[5] = {0x128, 0x130, 0x140, 0x148, 0x150};
         for (int d = 0; d < 5; d++) {
@@ -2246,7 +2261,10 @@ static BOOL FFVPish(const float *m) {
                 if (sPdStride[d] > 0) {
                     strides[ns++] = sPdStride[d];
                 } else if (d == 3) {
-                    strides[ns++] = 16; strides[ns++] = 24; strides[ns++] = 20;
+                    // #110: byte-key Entry = hash4+next4+key1+pad7+value8
+                    // = stride 24 (value@16) — il2CPP-correct FIRST; the old
+                    // 16-first order could cache a garbage stride on a tie.
+                    strides[ns++] = 24; strides[ns++] = 16; strides[ns++] = 20;
                 } else {
                     strides[ns++] = 40; strides[ns++] = 36; strides[ns++] = 24;
                     strides[ns++] = 20; strides[ns++] = 16;
@@ -2263,7 +2281,19 @@ static BOOL FFVPish(const float *m) {
                     if (got > pBestN) { pBestN = got; pBest = es; }
                 }
                 if (sPdStride[d] == 0 && pBestN > 0) sPdStride[d] = pBest;
+                pdEs[d] = pBest;
+                pdGot[d] = pBestN > 0 ? pBestN : 0;
             }
+        }
+        // #110: per-dict stride/got — pins why kZero=14 (garbage values)
+        static BOOL sPdDiag = NO;
+        if (!sPdDiag && (pdGot[0] | pdGot[1] | pdGot[2] | pdGot[3] | pdGot[4])) {
+            sPdDiag = YES;
+            [self log:[NSString stringWithFormat:
+                @"pdDiag: 128 pc=%d es=%d got=%d | 130 pc=%d es=%d got=%d | 140 pc=%d es=%d got=%d | 148 pc=%d es=%d got=%d | 150 pc=%d es=%d got=%d",
+                dcnt[0], pdEs[0], pdGot[0], dcnt[1], pdEs[1], pdGot[1],
+                dcnt[2], pdEs[2], pdGot[2], dcnt[3], pdEs[3], pdGot[3],
+                dcnt[4], pdEs[4], pdGot[4]]];
         }
     }
 
@@ -2306,7 +2336,22 @@ static BOOL FFVPish(const float *m) {
                 uint64_t k = 0;
                 [mem read:entity to:&k size:8];
                 k &= ~7ULL;   // #109: tag bits (kfail=0x1438FE6C1 ODD → klass read broke)
-                if (k == 0 || k < 0x100000000ULL || k > 0x800000000ULL) kZero++;
+                if (k == 0 || k < 0x100000000ULL || k > 0x800000000ULL) {
+                    kZero++;
+                    // #110: first 3 garbage candidates — raw bytes show
+                    // whether the value slot read a key/hash (small) or
+                    // landed mid-object (heap ptr).
+                    static int sKzDiag = 0;
+                    if (sKzDiag < 3) {
+                        sKzDiag++;
+                        uint64_t r0 = 0, r1 = 0;
+                        [mem read:entity to:&r0 size:8];
+                        [mem read:entity + 8 to:&r1 size:8];
+                        [self log:[NSString stringWithFormat:
+                            @"kZeroDiag s%d e=0x%llX raw0=0x%llX raw8=0x%llX",
+                            src, entity, r0, r1]];
+                    }
+                }
                 if (k != _playerKlass) {
                     BOOL accepted = NO;
                     for (int t = 0; t < nks; t++) if (ksub[t] == k) { accepted = YES; break; }
@@ -2440,8 +2485,19 @@ static BOOL FFVPish(const float *m) {
                     @"nameDiag s%d e=0x%llX k=0x%llX wn=%@(%d) tag=%@ → name=%@ |",
                     src, entity, kd, wn ?: @"-", wnField, worldTag ?: @"-",
                     p.name.length ? p.name : @"(blank)"];
-                for (int i = 0; i < 5; i++) {
-                    static const int co[5] = {0x498, 0x490, 0x520, 0x460, 0x468};
+                // #110: profile NickName first (0x24D0→0x28) + the Player
+                // string fields never probed before (10F8/11D0/1298).
+                uint64_t prof2 = 0, pn2 = 0;
+                NSString *psv = @"-";
+                if ([mem read:entity + OFF_PLAYER_PROFILE to:&prof2 size:8] &&
+                    prof2 > 0x100000000ULL && prof2 < 0x800000000ULL &&
+                    [mem read:prof2 + OFF_PROFILE_NICK to:&pn2 size:8] &&
+                    pn2 > 0x100000000ULL && pn2 < 0x800000000ULL)
+                    psv = [mem readIL2CPPString:pn2] ?: @"(badptr)";
+                else psv = @"(noptr)";
+                [dg appendFormat:@" prof=%@", psv];
+                for (int i = 0; i < 6; i++) {
+                    static const int co[6] = {0x498, 0x490, 0x520, 0x10F8, 0x11D0, 0x1298};
                     uint64_t np2 = 0; NSString *sv = @"(nil)";
                     if ([mem read:entity + (uint64_t)co[i] to:&np2 size:8] &&
                         np2 > 0x100000000ULL && np2 < 0x800000000ULL)
