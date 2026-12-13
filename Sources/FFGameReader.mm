@@ -81,6 +81,8 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
     BOOL     _eyeFwdOK;
     float    _eyeFwd[3];
     BOOL     _vpD8Logged;        // one-shot Fl0rk-slot rejection diag
+    float    _camQ[4];           // #107 composed world rotation of camera transform
+    BOOL     _camPoseOK;         // #107 pose valid this frame
     int      _vpBlN;
     int      _vpProbeN;           // #102 pass2 full-scan throttle
     float    _vpCur[16];          // per-frame refresh (beginFrameVP)
@@ -764,13 +766,21 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag,
 // world position lives in the matrix_list/indices structure and must
 // be composed up the parent chain (TRS). Layout probed once.
 // ============================================================
-- (FFVector3)posExt:(uint64_t)transManaged {
+// #107: posExt + composed WORLD rotation (camera pose). Same hierarchy
+// walk as posExt — plus quaternion composition: each ancestor's local
+// rotation multiplies on the LEFT (world = P × ... × node). The camera
+// transform's local quat is FROZEN (C flt 48/4C/50/54 identical across
+// matches) while its parent rotates live — the composition yields the
+// LIVE camera orientation. outQ = zeros on rotation failure.
+- (BOOL)posExtFull:(uint64_t)transManaged pos:(FFVector3 *)outPos rot:(float *)outQ {
     FFVector3 bad = {0, 0, 0};
+    if (outPos) *outPos = bad;
+    if (outQ) { outQ[0] = outQ[1] = outQ[2] = outQ[3] = 0; }
     FFMemory *mem = [FFMemory shared];
     static int sMOff = -1;                    // probed native layout (global)
     uint64_t nat = 0;
     [mem read:transManaged + OFF_MANAGED_CACHED_PTR to:&nat size:8];
-    if (nat < 0x100000000ULL || nat > 0x800000000ULL) return bad;
+    if (nat < 0x100000000ULL || nat > 0x800000000ULL) return NO;
 
     int cand[6] = {0x38, 0x40, 0x30, 0x48, 0x50, 0x28};   // Fl0rk first
     int nCand = (sMOff > 0) ? 1 : 6;
@@ -795,6 +805,19 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag,
         int32_t ti = 0;
         if (![mem read:idxs + (uint64_t)4 * index to:&ti size:4]) continue;
 
+        // node's own local rotation (quat at +16 of the 48-byte entry)
+        float wq[4] = {0, 0, 0, 1};
+        BOOL rotOK = (outQ != NULL);
+        if (rotOK) {
+            float nq[4];
+            if (![mem read:list + (uint64_t)48 * index + 16 to:nq size:16]) rotOK = NO;
+            else {
+                float n2 = nq[0]*nq[0] + nq[1]*nq[1] + nq[2]*nq[2] + nq[3]*nq[3];
+                if (!(n2 > 0.5f && n2 < 1.5f)) rotOK = NO;
+                else { wq[0] = nq[0]; wq[1] = nq[1]; wq[2] = nq[2]; wq[3] = nq[3]; }
+            }
+        }
+
         BOOL ok = YES;
         int hops = 0;
         while (ti >= 0 && hops++ < 32) {
@@ -807,6 +830,16 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag,
             float qn = rx * rx + ry * ry + rz * rz + rw * rw;
             if (!(qn > 0.5f && qn < 1.5f)) { ok = NO; break; }  // wrong offset guard
 
+            // #107 rotation compose: wq = parent × wq
+            if (rotOK) {
+                float x1 = rx, y1 = ry, z1 = rz, w1 = rw;
+                float x2 = wq[0], y2 = wq[1], z2 = wq[2], w2 = wq[3];
+                wq[0] = w1*x2 + x1*w2 + y1*z2 - z1*y2;
+                wq[1] = w1*y2 - x1*z2 + y1*w2 + z1*x2;
+                wq[2] = w1*z2 + x1*y2 - y1*x2 + z1*w2;
+                wq[3] = w1*w2 - x1*x2 - y1*y2 - z1*z2;
+            }
+
             float scaleX = result.x * sx;
             float scaleY = result.y * sy;
             float scaleZ = result.z * sz;
@@ -818,10 +851,10 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag,
             result.y = py + scaleY +
                 (scaleX * ((rx * ry * 2.0f) - (rw * rz * -2.0f))) +
                 (scaleY * ((rz * rz * -2.0f) - (rx * rx * 2.0f))) +
-                (scaleZ * ((rw * rx * -2.0f) - (rz * ry * -2.0f)));
+                (scaleZ * ((rw * ry * -2.0f) - (rz * rx * 2.0f)));
             result.z = pz + scaleZ +
-                (scaleX * ((rw * ry * -2.0f) - (rx * rz * -2.0f))) +
-                (scaleY * ((ry * rz * 2.0f) - (rw * rx * -2.0f))) +
+                (scaleX * ((rw * rz * 2.0f) - (ry * rx * -2.0f))) +
+                (scaleY * ((rw * ry * -2.0f) - (rz * rx * 2.0f))) +
                 (scaleZ * ((rx * rx * -2.0f) - (ry * ry * 2.0f)));
 
             int32_t nti = 0;
@@ -833,15 +866,28 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag,
         if (fabsf(result.x) > 2000.f || fabsf(result.z) > 2000.f) continue;
         if (result.y < -100.f || result.y > 2000.f) continue;
 
+        if (outQ && rotOK) {
+            float n2 = wq[0]*wq[0] + wq[1]*wq[1] + wq[2]*wq[2] + wq[3]*wq[3];
+            if (n2 > 0.25f && n2 < 4.f) {
+                outQ[0] = wq[0]; outQ[1] = wq[1]; outQ[2] = wq[2]; outQ[3] = wq[3];
+            }
+        }
         if (sMOff != mo) {
             sMOff = mo;
             [self log:[NSString stringWithFormat:
                 @"posExt layout: nat+0x%X/+0x%X OK (%.1f,%.1f,%.1f)",
                 mo, io, result.x, result.y, result.z]];
         }
-        return result;
+        if (outPos) *outPos = result;
+        return YES;
     }
-    return bad;
+    return NO;
+}
+
+- (FFVector3)posExt:(uint64_t)transManaged {
+    FFVector3 v = {0, 0, 0};
+    [self posExtFull:transManaged pos:&v rot:NULL];
+    return v;
 }
 
 - (FFVector3)readWorldPos:(uint64_t)entity {
@@ -1389,14 +1435,27 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     CGPoint out = CGPointMake(-9999, -9999);
     if (!_camCalibrated || _posOffset <= 0) return out;
     FFVector3 eye = _camPos;
-    // #106: posExt camera eye sits ON the player (the camera pivot
-    // transform is player-anchored — log: eye=(66.7,13.1,16.4) vs
-    // local=(67.0,11.4,16.2)). lookAt dir = target - eye then equals a
-    // sub-meter measurement residual → RANDOM direction → boxes
-    // scattered/flipped: "ESP bị lệch và bị ngược".
-    // PRIMARY eye: on the aim axis BEHIND the local head —
-    // dir(target - eye) becomes EXACTLY the live aim forward (the
-    // game's real camera yaw/pitch from m_CurrentAimRotation).
+    FFVector3 f = {0, 0, 0}, sv = {0, 0, 0}, u = {0, 0, 0};
+    if (_camPoseOK) {
+        // #107 PRIMARY: full camera pose — basis from the camera
+        // transform's world rotation composed up its hierarchy (the
+        // local quat is FROZEN; the parent rotates live). No
+        // lookAt-to-head: when aiming, the camera points at the
+        // CROSSHAIR, not at the player's head — that angular gap was
+        // the massive constant offset ("lệch siêu nặng").
+        float qx = _camQ[0], qy = _camQ[1], qz = _camQ[2], qw = _camQ[3];
+        f.x = 2.f * (qw * qy + qx * qz);
+        f.y = 2.f * (qy * qz - qw * qx);
+        f.z = 1.f - 2.f * (qx * qx + qy * qy);
+        sv.x = 1.f - 2.f * (qy * qy + qz * qz);
+        sv.y = 2.f * (qx * qy + qw * qz);
+        sv.z = 2.f * (qx * qz - qw * qy);
+        u.x = 2.f * (qx * qy - qw * qz);
+        u.y = 1.f - 2.f * (qx * qx + qz * qz);
+        u.z = 2.f * (qw * qx + qy * qz);
+    } else {
+    // Fallback: lookAt toward the local head (axis eye from #106 when
+    // the aim quat is available).
     if (_eyeFwdOK) {
         eye.x = _localPos[0] - _eyeFwd[0] * 8.f;
         eye.y = _localPos[1] + 1.6f - _eyeFwd[1] * 8.f;
@@ -1409,28 +1468,29 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
                 _eyeFwd[0], _eyeFwd[1], _eyeFwd[2]]];
         }
     }
-    // target = local player head (camera always roughly looks at player in TPS)
     FFVector3 tgt = {_localPos[0], _localPos[1], _localPos[2]};
     tgt.y += 1.6f;
-    FFVector3 f = {tgt.x - eye.x, tgt.y - eye.y, tgt.z - eye.z};
+    f.x = tgt.x - eye.x; f.y = tgt.y - eye.y; f.z = tgt.z - eye.z;
     float fl = sqrtf(f.x * f.x + f.y * f.y + f.z * f.z);
     if (fl < 0.01f) return out;
     f.x /= fl; f.y /= fl; f.z /= fl;
     FFVector3 up = {0, 1, 0};
-    // s = f × up
-    FFVector3 s = {f.y * up.z - f.z * up.y,
-                   f.z * up.x - f.x * up.z,
-                   f.x * up.y - f.y * up.x};
-    float sl = sqrtf(s.x * s.x + s.y * s.y + s.z * s.z);
+    // #107: s = up × f — Unity is LEFT-handed; the old f × up produced
+    // a LEFT-pointing "right" axis → screen X mirrored ("ESP bị ngược")
+    sv.x = up.y * f.z - up.z * f.y;
+    sv.y = up.z * f.x - up.x * f.z;
+    sv.z = up.x * f.y - up.y * f.x;
+    float sl = sqrtf(sv.x * sv.x + sv.y * sv.y + sv.z * sv.z);
     if (sl < 0.001f) return out;
-    s.x /= sl; s.y /= sl; s.z /= sl;
-    // u = s × f
-    FFVector3 u = {s.y * f.z - s.z * f.y,
-                   s.z * f.x - s.x * f.z,
-                   s.x * f.y - s.y * f.x};
+    sv.x /= sl; sv.y /= sl; sv.z /= sl;
+    // u = f × s (keeps up pointing UP with the corrected right axis)
+    u.x = f.y * sv.z - f.z * sv.y;
+    u.y = f.z * sv.x - f.x * sv.z;
+    u.z = f.x * sv.y - f.y * sv.x;
+    }
 
     float vx = pos.x - eye.x, vy = pos.y - eye.y, vz = pos.z - eye.z;
-    float x = vx * s.x + vy * s.y + vz * s.z;   // right
+    float x = vx * sv.x + vy * sv.y + vz * sv.z;   // right
     float y = vx * u.x + vy * u.y + vz * u.z;   // up
     float z = vx * f.x + vy * f.y + vz * f.z;   // depth (must be > 0)
     if (z < 0.5f) return out;                   // behind / too close
@@ -1752,7 +1812,25 @@ static BOOL FFVPish(const float *m) {
     if (!_camCalibrated) return;
     FFMemory *mem = [FFMemory shared];
     FFVector3 w = {0, 0, 0};
-    if (_camTrM) w = [self posExt:_camTrM];
+    float q[4] = {0, 0, 0, 0};
+    _camPoseOK = NO;
+    if (_camTrM && [self posExtFull:_camTrM pos:&w rot:q]) {
+        float n2 = q[0]*q[0] + q[1]*q[1] + q[2]*q[2] + q[3]*q[3];
+        if (n2 > 0.25f && n2 < 4.f) {
+            _camQ[0] = q[0]; _camQ[1] = q[1]; _camQ[2] = q[2]; _camQ[3] = q[3];
+            _camPoseOK = YES;
+            static BOOL sPoseLog = NO;
+            if (!sPoseLog) {
+                sPoseLog = YES;
+                float fx = 2.f * (q[3]*q[1] + q[0]*q[2]);
+                float fy = 2.f * (q[1]*q[2] - q[3]*q[0]);
+                float fz = 1.f - 2.f * (q[0]*q[0] + q[1]*q[1]);
+                [self log:[NSString stringWithFormat:
+                    @"cam pose: eye=(%.1f,%.1f,%.1f) fwd=(%.2f,%.2f,%.2f)",
+                    w.x, w.y, w.z, fx, fy, fz]];
+            }
+        }
+    }
     BOOL ok = isfinite(w.x) && isfinite(w.y) && isfinite(w.z) &&
               w.y >= 1.f && w.y <= 2000.f &&
               fabsf(w.x) <= 5000.f && fabsf(w.z) <= 5000.f;
@@ -1946,6 +2024,7 @@ static BOOL FFVPish(const float *m) {
             _camEyeStale = NO;
             _eyeFwdOK = NO;
             _vpD8Logged = NO;
+            _camPoseOK = NO;
             _posOffset = 0;
             _posOffY = 0;
             _posOffZ = 0;
