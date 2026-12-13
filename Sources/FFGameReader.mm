@@ -2203,16 +2203,110 @@ static uint64_t sRosterScene = 0;
     // Refill per scene change; keep retrying while the nameplate dict is
     // still empty (nameplates bind a beat after the scene loads).
     if (scene == sRosterScene && sRosterN > 0) return;
+    // #115: the dump says UIOB...+0xC8=m_PlayerData, but the LIVE value
+    // reads FLOATS there (0x3F58D8D9/0x3F800000=1.0f) → the runtime
+    // controller class has a different layout. Probe: log the klass name,
+    // window-scan ctrl+0x10..0x1C0 and auto-detect the name route:
+    //   mode1 = ptr→PlayerData.nickname@0x38   mode2 = field IS string
+    //   mode3 = ptr→UILabel.mText@0x180        mode4 = ptr→nick@0x28
+    static int sRMode = 0;      // 0=probe, 1=pd38, 2=direct, 3=label, 4=pd28
+    static uint32_t sROff = 0;
+    static BOOL sRIdent = NO;
+    static int sRProbeN = 0;
     int got = 0;
     for (int i = 0; i < nc && got < 64; i++) {
         uint64_t ent = ne2 + 0x20 + (uint64_t)i * 40;   // struct-key stride 40
-        uint64_t ctrl = 0, pd = 0, nsp = 0;
+        uint64_t ctrl = 0;
         if (![mem read:ent + 0x20 to:&ctrl size:8] ||
             ctrl < 0x100000000ULL || ctrl > 0x800000000ULL) continue;
-        if (![mem read:ctrl + 0xC8 to:&pd size:8] ||
-            pd < 0x100000000ULL || pd > 0x800000000ULL) continue;
-        if (![mem read:pd + 0x38 to:&nsp size:8] ||
-            nsp < 0x100000000ULL || nsp > 0x800000000ULL) continue;
+        uint64_t nsp = 0;
+        if (sRMode == 0) {
+            if (!sRIdent) {
+                sRIdent = YES;
+                uint64_t ck = 0;
+                [mem read:ctrl to:&ck size:8];
+                ck &= ~7ULL;
+                NSString *cn = FFKlassName(mem, ck) ?: @"?";
+                [self log:[NSString stringWithFormat:
+                    @"rosterCtrl: ctrl=0x%llX klass=0x%llX name=%@",
+                    ctrl, ck, cn]];
+            }
+            if (sRProbeN < 6) {
+                sRProbeN++;
+                static const uint32_t pOff[] = {
+                    0x10,0x18,0x20,0x28,0x30,0x38,0x40,0x48,0x50,0x58,0x60,
+                    0x68,0x70,0x78,0x80,0x88,0x90,0x98,0xA0,0xA8,0xB0,0xB8,
+                    0xC0,0xC8,0xD0,0xD8,0xE0,0xE8,0xF0,0xF8,0x100,0x108,
+                    0x110,0x118,0x120,0x128,0x130,0x138,0x140,0x148,0x150,
+                    0x158,0x160,0x168,0x170,0x178,0x180,0x188,0x190,0x198,
+                    0x1A0,0x1A8,0x1B0,0x1B8,0x1C0 };
+                NSMutableString *win = [NSMutableString string];
+                int wl = 0;
+                for (int o = 0; o < (int)(sizeof(pOff)/sizeof(pOff[0])) && !nsp;
+                     o++) {
+                    uint64_t v = 0;
+                    if (![mem read:ctrl + pOff[o] to:&v size:8] ||
+                        v < 0x100000000ULL || v > 0x800000000ULL) continue;
+                    if (wl < 10) {
+                        [win appendFormat:@" %X=%llX", pOff[o], v];
+                        wl++;
+                    }
+                    NSString *(^valid)(NSString *) = ^NSString *(NSString *t) {
+                        if (t.length < 2 || t.length > 24) return nil;
+                        if ([t isEqualToString:@"Player"] ||
+                            [t isEqualToString:@"PlayerNetwork"]) return nil;
+                        if ([t hasPrefix:@"TXT"] || [t hasPrefix:@"UI"] ||
+                            [t hasPrefix:@"txt"]) return nil;
+                        return t;
+                    };
+                    // (a) the field IS the string pointer
+                    if (valid([mem readIL2CPPString:v])) {
+                        sRMode = 2; sROff = pOff[o]; nsp = v; break;
+                    }
+                    uint64_t q = 0;
+                    // (b) PlayerData-like nickname @+0x38
+                    if ([mem read:v + 0x38 to:&q size:8] &&
+                        q > 0x100000000ULL && q < 0x800000000ULL &&
+                        valid([mem readIL2CPPString:q])) {
+                        sRMode = 1; sROff = pOff[o]; nsp = q; break;
+                    }
+                    // (c) UILabel mText @+0x180
+                    q = 0;
+                    if ([mem read:v + 0x180 to:&q size:8] &&
+                        q > 0x100000000ULL && q < 0x800000000ULL &&
+                        valid([mem readIL2CPPString:q])) {
+                        sRMode = 3; sROff = pOff[o]; nsp = q; break;
+                    }
+                    // (d) profile-like nickname @+0x28
+                    q = 0;
+                    if ([mem read:v + 0x28 to:&q size:8] &&
+                        q > 0x100000000ULL && q < 0x800000000ULL &&
+                        valid([mem readIL2CPPString:q])) {
+                        sRMode = 4; sROff = pOff[o]; nsp = q; break;
+                    }
+                }
+                if (nsp) {
+                    [self log:[NSString stringWithFormat:
+                        @"rosterHit: mode=%d off=0x%X", sRMode, sROff]];
+                } else {
+                    [self log:[NSString stringWithFormat:
+                        @"rosterProbe no-hit:%@", win]];
+                }
+            }
+        } else if (sRMode == 2) {
+            uint64_t v = 0;
+            if ([mem read:ctrl + sROff to:&v size:8] &&
+                v > 0x100000000ULL && v < 0x800000000ULL) nsp = v;
+        } else {
+            uint32_t inner = (sRMode == 1) ? 0x38 :
+                             (sRMode == 4) ? 0x28 : 0x180;
+            uint64_t v = 0, q = 0;
+            if ([mem read:ctrl + sROff to:&v size:8] &&
+                v > 0x100000000ULL && v < 0x800000000ULL &&
+                [mem read:v + inner to:&q size:8] &&
+                q > 0x100000000ULL && q < 0x800000000ULL) nsp = q;
+        }
+        if (!nsp) continue;
         NSString *nick = [mem readIL2CPPString:nsp];
         if (nick.length < 2 || nick.length > 24) continue;
         uint8_t keyb[24];
