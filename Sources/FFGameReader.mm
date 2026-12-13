@@ -1846,7 +1846,9 @@ static BOOL FFVPish(const float *m) {
     FFVector3 w = {0, 0, 0};
     float q[4] = {0, 0, 0, 0};
     _camPoseOK = NO;
-    if (_camTrM && [self posExtFull:_camTrM pos:&w rot:q]) {
+    BOOL extRan = NO;
+    if (_camTrM) extRan = [self posExtFull:_camTrM pos:&w rot:q];
+    if (extRan) {
         float n2 = q[0]*q[0] + q[1]*q[1] + q[2]*q[2] + q[3]*q[3];
         if (n2 > 0.25f && n2 < 4.f) {
             _camQ[0] = q[0]; _camQ[1] = q[1]; _camQ[2] = q[2]; _camQ[3] = q[3];
@@ -1862,6 +1864,15 @@ static BOOL FFVPish(const float *m) {
                     @"cam pose: eye=(%.1f,%.1f,%.1f) fwd=(%.2f,%.2f,%.2f)",
                     w.x, w.y, w.z, fx, fy, fz]];
             }
+        }
+    }
+    if (!_camPoseOK) {
+        static BOOL sPoseDiag = NO;
+        if (!sPoseDiag) {
+            sPoseDiag = YES;
+            [self log:[NSString stringWithFormat:
+                @"poseDiag: trM=0x%llX extRan=%d (first pose fail)",
+                _camTrM, extRan]];
         }
     }
     BOOL ok = isfinite(w.x) && isfinite(w.y) && isfinite(w.z) &&
@@ -2197,13 +2208,17 @@ static BOOL FFVPish(const float *m) {
         static int sEntStride = 0;   // #100: stride that actually yields values
         int eStr[3]; int ne = 0;
         if (sEntStride > 0) eStr[ne++] = sEntStride;
-        else { eStr[ne++] = 16; eStr[ne++] = 24; eStr[ne++] = 20; }
+        // #111: uint-key Entry = hash4+next4+key4+pad4+value8 = 24 (value@16)
+        // FIRST; +0x20 = array DATA offset (obj+bounds+len — same +0x20 the
+        // device-verified PRI/HP reads use; pdDiag got=3/15 + kZeroDiag
+        // e=0x3FFFFFFFF = hash/next read as value proved the missing offset).
+        else { eStr[ne++] = 24; eStr[ne++] = 16; eStr[ne++] = 20; }
         int eBest = 0, eBestN = -1;
         for (int esi = 0; esi < ne; esi++) {
             int es = eStr[esi], before = nEnt;
             for (int i = 0; i < count; i++) {
                 uint64_t pl = 0;
-                [mem read:entries + (uint64_t)i * es + (es - 8) to:&pl size:8];
+                [mem read:entries + 0x20 + (uint64_t)i * es + (es - 8) to:&pl size:8];
                 FFPUSH(cEnt, nEnt, 160, pl);
                 // Stash dict-entity natives as BACKUP probes (loot etc.) —
                 // player natives get probe slots first (validation loop),
@@ -2274,7 +2289,8 @@ static BOOL FFVPish(const float *m) {
                     int es = strides[si], before = nP148;
                     for (int i = 0; i < pc; i++) {
                         uint64_t pl = 0;
-                        [mem read:pe + (uint64_t)i * es + (es - 8) to:&pl size:8];
+                        // #111: +0x20 array data (see entity-dict note)
+                        [mem read:pe + 0x20 + (uint64_t)i * es + (es - 8) to:&pl size:8];
                         FFPUSH(cP148, nP148, 200, pl);
                     }
                     int got = nP148 - before;
@@ -2485,23 +2501,55 @@ static BOOL FFVPish(const float *m) {
                     @"nameDiag s%d e=0x%llX k=0x%llX wn=%@(%d) tag=%@ → name=%@ |",
                     src, entity, kd, wn ?: @"-", wnField, worldTag ?: @"-",
                     p.name.length ? p.name : @"(blank)"];
-                // #110: profile NickName first (0x24D0→0x28) + the Player
-                // string fields never probed before (10F8/11D0/1298).
+                // #111: profile+Region validity, GameObject.name chain
+                // (m_GameObject@0x10 → m_Name probe), raw ptrs when a
+                // string read fails (shows WHERE badptr points), and the
+                // remaining Player string fields (460/468/11D8/2430).
                 uint64_t prof2 = 0, pn2 = 0;
-                NSString *psv = @"-";
+                NSString *psv = @"(noptr)";
                 if ([mem read:entity + OFF_PLAYER_PROFILE to:&prof2 size:8] &&
-                    prof2 > 0x100000000ULL && prof2 < 0x800000000ULL &&
-                    [mem read:prof2 + OFF_PROFILE_NICK to:&pn2 size:8] &&
-                    pn2 > 0x100000000ULL && pn2 < 0x800000000ULL)
-                    psv = [mem readIL2CPPString:pn2] ?: @"(badptr)";
-                else psv = @"(noptr)";
+                    prof2 > 0x100000000ULL && prof2 < 0x800000000ULL) {
+                    uint64_t rp = 0; NSString *rg = @"-";
+                    if ([mem read:prof2 + 0x18 to:&rp size:8] &&
+                        rp > 0x100000000ULL && rp < 0x800000000ULL)
+                        rg = [mem readIL2CPPString:rp] ?: @"(bad)";
+                    NSString *nk = @"(nonick)";
+                    if ([mem read:prof2 + OFF_PROFILE_NICK to:&pn2 size:8] &&
+                        pn2 > 0x100000000ULL && pn2 < 0x800000000ULL) {
+                        nk = [mem readIL2CPPString:pn2];
+                        if (!nk) nk = [NSString stringWithFormat:@"(bad:%llX)", pn2];
+                    }
+                    psv = [NSString stringWithFormat:@"%@ R=%@", nk, rg];
+                }
                 [dg appendFormat:@" prof=%@", psv];
-                for (int i = 0; i < 6; i++) {
-                    static const int co[6] = {0x498, 0x490, 0x520, 0x10F8, 0x11D0, 0x1298};
+                uint64_t go2 = 0;
+                NSString *gsv = @"(nogo)";
+                if ([mem read:entity + 0x10 to:&go2 size:8] &&
+                    go2 > 0x100000000ULL && go2 < 0x800000000ULL) {
+                    gsv = @"(nonm)";
+                    static const int nmO[9] = {0x40,0x48,0x50,0x58,0x60,0x68,0x70,0x78,0x80};
+                    for (int i = 0; i < 9; i++) {
+                        uint64_t sp = 0;
+                        if (![mem read:go2 + (uint64_t)nmO[i] to:&sp size:8] ||
+                            sp < 0x100000000ULL || sp > 0x800000000ULL) continue;
+                        NSString *sg = [mem readIL2CPPString:sp];
+                        if (sg.length >= 2 && sg.length <= 30) {
+                            gsv = [NSString stringWithFormat:@"0x%X=%@", nmO[i], sg];
+                            break;
+                        }
+                    }
+                } else if (go2) {
+                    gsv = [NSString stringWithFormat:@"(badgo:%llX)", go2];
+                }
+                [dg appendFormat:@" go=%@", gsv];
+                for (int i = 0; i < 7; i++) {
+                    static const int co[7] = {0x498, 0x490, 0x520, 0x460, 0x468, 0x11D8, 0x2430};
                     uint64_t np2 = 0; NSString *sv = @"(nil)";
                     if ([mem read:entity + (uint64_t)co[i] to:&np2 size:8] &&
-                        np2 > 0x100000000ULL && np2 < 0x800000000ULL)
-                        sv = [mem readIL2CPPString:np2] ?: @"(badptr)";
+                        np2 > 0x100000000ULL && np2 < 0x800000000ULL) {
+                        sv = [mem readIL2CPPString:np2];
+                        if (!sv) sv = [NSString stringWithFormat:@"(bad:%llX)", np2];
+                    }
                     [dg appendFormat:@" %X=%@", co[i], sv];
                 }
                 [self log:dg];
@@ -2614,16 +2662,10 @@ static BOOL FFVPish(const float *m) {
             }
             continue;
         }
-        // Not a real player: +0x498 failed IL2CPP string validation
-        if (p.name.length == 0 || p.name.length > 64) {
-            skipName++;
-            if (samples < 2) { samples++;
-                [self log:[NSString stringWithFormat:
-                    @"skip name: '%@' len=%lu hp=%d",
-                    p.name ?: @"(nil)", (unsigned long)p.name.length, p.hp]];
-            }
-            continue;
-        }
+        // #111: the old "+0x498 failed string validation → not a player"
+        // gate is GONE — names are blank by design (#109/#110 junk guard)
+        // and klass+transform+attr already prove the entity. Culling on
+        // name emptied the final list (log: name=7 → 0 boxes everywhere).
 
         // World position via calibrated native-transform chain
         FFVector3 wp = [self readWorldPos:p.address];

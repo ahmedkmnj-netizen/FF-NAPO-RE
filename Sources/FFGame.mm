@@ -59,6 +59,26 @@ static BOOL FFNameFake(NSString *s) {
         pn > 0x100000000ULL && pn < 0x800000000ULL)
         name = [mem readIL2CPPString:pn];
     if (FFNameFake(name) || name.length < 2 || name.length > 24) name = nil;
+    // #111: GameObject.name — Component.m_GameObject sits at 0x10 (Object
+    // header) and FF names the player GO with the account nick. Prefab
+    // style names (contain "_") are rejected; guards keep junk out.
+    if (!name) {
+        uint64_t go = 0;
+        if ([mem read:addr + 0x10 to:&go size:8] &&
+            go > 0x100000000ULL && go < 0x800000000ULL) {
+            static const int nmOffs[9] = {0x40, 0x48, 0x50, 0x58, 0x60,
+                                         0x68, 0x70, 0x78, 0x80};
+            for (int i = 0; i < 9 && !name; i++) {
+                uint64_t sp = 0;
+                if (![mem read:go + (uint64_t)nmOffs[i] to:&sp size:8] ||
+                    sp < 0x100000000ULL || sp > 0x800000000ULL) continue;
+                NSString *gs = [mem readIL2CPPString:sp];
+                if (gs.length >= 2 && gs.length <= 24 && !FFNameFake(gs) &&
+                    [gs rangeOfString:@"_"].location == NSNotFound)
+                    name = gs;
+            }
+        }
+    }
     if (!name) {
         uint64_t namePtr = 0;
         if ([mem readPtr:addr + OFF_PLAYER_NAME to:&namePtr] && namePtr)
