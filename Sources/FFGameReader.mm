@@ -2070,7 +2070,8 @@ static BOOL FFVPish(const float *m) {
 // (@+0xC8) → PlayerData.nickname (@+0x38). Entities carry the SAME
 // BEADLMGGGGL key at Player+0x408 (dump: MHGFKKALMDK) → byte-exact key
 // lookup gives the server nickname for every rostered player.
-typedef struct { uint8_t key[24]; uint64_t str; } FFRosterSlot;
+typedef struct { uint8_t key[24]; uint64_t str; NSString *name; }
+    FFRosterSlot;
 static FFRosterSlot sRoster[64];
 static int sRosterN = 0;
 static uint64_t sRosterScene = 0;
@@ -2360,6 +2361,7 @@ static uint64_t sRosterScene = 0;
                 if (dup) continue;
                 memcpy(sRoster[got].key, keyb, 24);
                 sRoster[got].str = q;
+                sRoster[got].name = nick;   // #124 decoded (may be UTF-16)
                 got++;
             }
             if (!sRUDiagDone) sRUDiagDone = YES;
@@ -2482,6 +2484,7 @@ static uint64_t sRosterScene = 0;
         if (![mem read:ent + 8 to:keyb size:24]) continue;
         memcpy(sRoster[got].key, keyb, 24);
         sRoster[got].str = nsp;
+        sRoster[got].name = nick;   // #124
         got++;
     }
     if (got == 0 && rlog && ne2 && nc > 0 && nc <= 128) {
@@ -2594,6 +2597,7 @@ static uint64_t sRosterScene = 0;
                                     if (!dup) {
                                         memcpy(sRoster[got].key, keyb, 24);
                                         sRoster[got].str = q;
+                                        sRoster[got].name = nick;  // #124
                                         got++;
                                         sRScanOk++;
                                     }
@@ -2631,7 +2635,8 @@ static uint64_t sRosterScene = 0;
     if (got > 0 && (got != sRosterN || scene != sRosterScene)) {
         sRosterN = got;
         sRosterScene = scene;
-        NSString *s0 = [mem readIL2CPPString:sRoster[0].str] ?: @"-";
+        NSString *s0 = sRoster[0].name
+            ?: [mem readIL2CPPString:sRoster[0].str] ?: @"-";
         char kh[49];
         for (int i = 0; i < 24; i++)
             snprintf(kh + i * 2, 3, "%02X", sRoster[0].key[i]);
@@ -2649,7 +2654,8 @@ NSString *FFRosterNameForEntity(uint64_t addr) {
     if (![mem read:addr + 0x408 to:k size:24]) return nil;
     for (int i = 0; i < sRosterN; i++)
         if (memcmp(k, sRoster[i].key, 24) == 0)
-            return [mem readIL2CPPString:sRoster[i].str];
+            return sRoster[i].name
+                ?: [mem readIL2CPPString:sRoster[i].str];
     return nil;
 }
 
