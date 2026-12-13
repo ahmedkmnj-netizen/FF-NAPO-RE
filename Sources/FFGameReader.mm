@@ -2075,6 +2075,92 @@ static FFRosterSlot sRoster[64];
 static int sRosterN = 0;
 static uint64_t sRosterScene = 0;
 
+// #114: metadata class scan — FFClassByName (dlsym il2cpp API) returns
+// NULL for every game class (rosterDiag k=0x0 even with GCommon/COW in
+// the ns list), while the resolve's GameFacade name-scan proves this
+// path works: string-heap addr → memmem for class->name pointer →
+// validate class+nameOff+8 == class->namespaze (+ image ptr sanity).
+- (uint64_t)classScan:(const char *)cname ns:(const char *)cns {
+    FFMemory *mem = [FFMemory shared];
+    uint64_t md = _metadataBase;
+    if (!md) return 0;
+    uint32_t hdr[48] = {0};
+    if (![mem read:md to:hdr size:192]) return 0;
+    uint32_t strOff = hdr[6], strSz = hdr[7], tdOff = hdr[40];
+    uint64_t strTable = md + strOff;
+    uint64_t tdTable = md + tdOff;
+    int32_t nIdx = [self findCStringInRegion:strTable size:strSz name:cname];
+    if (nIdx < 0) return 0;
+    int32_t xiWant = [self findCStringInRegion:strTable size:strSz name:cns];
+    if (xiWant < 0) return 0;
+    int32_t tdStride = _cachedTdStride, tdCount = _cachedTdCount;
+    if (tdStride <= 0 || tdCount <= 0 || tdCount > 100000) return 0;
+    int32_t tdIdx = -1;
+    for (int32_t i = 0; i < tdCount; i++) {
+        uint32_t ni = 0, xi = 0;
+        if (![mem read:tdTable + (uint64_t)i * tdStride to:&ni size:4]) continue;
+        if ((int32_t)ni != nIdx) continue;
+        [mem read:tdTable + (uint64_t)i * tdStride + 4 to:&xi size:4];
+        if ((int32_t)xi == xiWant) { tdIdx = i; break; }
+    }
+    if (tdIdx < 0) return 0;
+    uint64_t nameStrAddr = strTable + (uint64_t)nIdx;
+    uint64_t nsStrAddr = strTable + (uint64_t)xiWant;
+    uint8_t needle[8];
+    memcpy(needle, &nameStrAddr, 8);
+    uint64_t ranges[4][2] = {
+        {0x100000000ULL, 0x140000000ULL},
+        {0x140000000ULL, 0x1C0000000ULL},
+        {0x1C0000000ULL, 0x400000000ULL},
+        {0x400000000ULL, 0x800000000ULL},
+    };
+    size_t chunkSize = 256 * 1024;
+    uint8_t *buf = (uint8_t *)malloc(chunkSize);
+    if (!buf) return 0;
+    uint64_t found = 0;
+    for (int r = 0; r < 4 && !found; r++) {
+        uint64_t scanStart = ranges[r][0], scanEnd = ranges[r][1];
+        uint64_t chunkNo = 0;
+        for (uint64_t addr = scanStart; addr < scanEnd && !found;
+             addr += (chunkSize - 8)) {
+            vm_size_t outSize = 0;
+            if (vm_read_overwrite(mem.targetTask, addr, chunkSize,
+                                  (vm_address_t)buf, &outSize) != KERN_SUCCESS)
+                continue;
+            if (outSize < 8) continue;
+            uint8_t *p = buf;
+            size_t remain = (size_t)outSize;
+            while (remain >= 8 && !found) {
+                uint8_t *hit = (uint8_t *)memmem(p, remain, needle, 8);
+                if (!hit) break;
+                uint64_t hitAddr = addr + (uint64_t)(hit - buf);
+                for (int nameOff = 8; nameOff <= 32 && !found; nameOff += 8) {
+                    uint64_t K = hitAddr - (uint64_t)nameOff;
+                    if (K < 0x100000000ULL) continue;
+                    uint64_t ns = 0;
+                    if ([mem read:K + nameOff + 8 to:&ns size:8] &&
+                        ns == nsStrAddr) {
+                        uint64_t image = 0;
+                        [mem read:K to:&image size:8];
+                        if (image >= 0x100000000ULL &&
+                            image <= 0x800000000ULL) {
+                            found = K;
+                            break;
+                        }
+                    }
+                }
+                p = hit + 1;
+                remain = (size_t)outSize - (size_t)(p - buf);
+            }
+            if ((++chunkNo & 0xF) == 0) usleep(200);
+        }
+    }
+    free(buf);
+    [self log:[NSString stringWithFormat:
+        @"classScan %s/%s → 0x%llX (tdef=%d)", cname, cns, found, tdIdx]];
+    return found;
+}
+
 - (void)rosterEnsure {
     FFMemory *mem = [FFMemory shared];
     // #113: full-chain diag while empty (first 3 attempts + every 60th) —
@@ -2082,7 +2168,17 @@ static uint64_t sRosterScene = 0;
     // cause found offline: FFClassByName missed namespace GCommon → kb=0
     // → silent return every tick. Cache the klass once found.
     static uint64_t sKb = 0;
-    if (!sKb) sKb = (uint64_t)FFClassByName("UIBaseScene");
+    static int sKbTry = 0;
+    if (!sKb && sKbTry < 3) {
+        sKbTry++;
+        uint64_t api = (uint64_t)FFClassByName("UIBaseScene");
+        uint64_t sc = api ? 0 :
+            [self classScan:"UIBaseScene" ns:"GCommon"];
+        sKb = api ? api : sc;
+        [self log:[NSString stringWithFormat:
+            @"klass UIBaseScene try%d: api=0x%llX scan=0x%llX",
+            sKbTry, api, sc]];
+    }
     static int sRAtt = 0;
     sRAtt++;
     BOOL rlog = (sRAtt <= 3) || (sRAtt % 60 == 0);
