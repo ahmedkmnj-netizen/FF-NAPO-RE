@@ -176,21 +176,31 @@ static NSData *FFSilentWAVData(void) {
         FFPlayer *lp = [reader localPlayer];
         if (!lp || !lp.alive) return;
 
-        CGPoint screenCenter = CGPointMake(
-            [UIScreen mainScreen].bounds.size.width / 2,
-            [UIScreen mainScreen].bounds.size.height / 2);
+        // #99: the app UI is portrait → UIScreen bounds = {414,736} →
+        // center was (207,368) while the ESP view is landscape (368,207)
+        // → every target sat OUTSIDE the FOV radius → aimbot never fired
+        // ("aimbot không có tác dụng lúc bật"). Landscape-locked app:
+        // cx = MAX/2, cy = MIN/2 — correct in either bound order.
+        CGRect sb = [UIScreen mainScreen].bounds;
+        CGFloat W = MAX(sb.size.width, sb.size.height);
+        CGFloat H = MIN(sb.size.width, sb.size.height);
+        CGPoint screenCenter = CGPointMake(W / 2, H / 2);
+        [reader setScreenW:(float)W h:(float)H];
 
         FFPlayer *best = nil;
         float bestDist = 1e9f;
-        float fovPx = MAX(cfg.aimFov, 1.f) * screenCenter.y / 90.0f;
+        float fovPx = MAX(cfg.aimFov, 1.f) * (float)(H / 2.0) / 90.0f;
 
         for (FFPlayer *p in players) {
             if (!p.alive) continue;
             if (cfg.aimTeamCheck && p.isTeammate) continue;
             if (cfg.espMaxDistance > 0 && p.distance > cfg.espMaxDistance) continue;
-
-            float dx = p.headScreenX - screenCenter.x;
-            float dy = p.headScreenY - screenCenter.y;
+            // Project the head directly at aim rate — stored headScreen
+            // coords were scan-rate (0.5 s) and absent with ESP off.
+            CGPoint hs = [reader w2sX:p.headPos.x y:p.headPos.y z:p.headPos.z];
+            if (!isfinite(hs.x) || !isfinite(hs.y) || hs.x < -9990.f) continue;
+            float dx = (float)hs.x - (float)screenCenter.x;
+            float dy = (float)hs.y - (float)screenCenter.y;
             float dist = sqrtf(dx * dx + dy * dy);
             if (dist > fovPx) continue;
             if (dist < bestDist) { bestDist = dist; best = p; }
@@ -229,14 +239,26 @@ static NSData *FFSilentWAVData(void) {
         if (ql < 1e-6f) return;
         for (int i = 0; i < 4; i++) q[i] /= ql;
 
+        void (^h)(NSString *) = [FFGameReader shared].logHandler;
         if ([mem write:aimAddr from:q size:16]) {
-            static int aimLogCounter = 0;
-            if ((aimLogCounter++ % 30) == 0) {
-                NSLog(@"[Aim] snapped %.0fm yaw=%.0f pitch=%.0f → 0x%llX",
-                      fl, yaw * 180.f / 3.14159265f,
-                      pitch * 180.f / 3.14159265f, aimAddr);
+            // #99: visible, rate-limited lock log — NSLog never reaches
+            // the panel, so aim activity was invisible during testing.
+            static CFAbsoluteTime sAimLogAt = 0;
+            CFAbsoluteTime tA = CFAbsoluteTimeGetCurrent();
+            if (tA - sAimLogAt > 2.0) {
+                sAimLogAt = tA;
+                if (h) h([NSString stringWithFormat:
+                    @"Aim lock: %dm off-center %.0fpx fov=%.0fpx yaw=%.0f",
+                    (int)fl, bestDist, fovPx, yaw * 180.f / 3.1415926f]);
             }
         } else {
+            static CFAbsoluteTime sAimFailAt = 0;
+            CFAbsoluteTime tB = CFAbsoluteTimeGetCurrent();
+            if (tB - sAimFailAt > 5.0) {
+                sAimFailAt = tB;
+                if (h) h([NSString stringWithFormat:
+                    @"Aim write FAILED @0x%llX", aimAddr]);
+            }
             NSLog(@"[Aim] write FAILED to 0x%llX", aimAddr);
         }
     }

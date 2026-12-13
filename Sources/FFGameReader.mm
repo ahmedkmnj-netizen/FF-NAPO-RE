@@ -667,6 +667,12 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
         //      NOT via PlayerAttributes. Dump every replication var. ----
         uint64_t pool = 0;
         [mem read:_localPlayer + 0x70 to:&pool size:8];
+        // #99: PRI variable dump is resolve-time diagnostic — gate to the
+        // first 2 resolves (match changes re-ran it → ~15 huge lines each
+        // time → log flood while playing).
+        static int sPriDumpN = 0;
+        BOOL sPriDo = (sPriDumpN < 2);
+        if (sPriDo) sPriDumpN++;
         if (pool > 0x100000000ULL && pool < 0x800000000ULL) {
             uint64_t items = 0;
             int32_t maxVar = 0;
@@ -675,10 +681,10 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
             int32_t alen = 0;
             if (items > 0x100000000ULL && items < 0x800000000ULL)
                 [mem read:items + 0x18 to:&alen size:4];
-            [self log:[NSString stringWithFormat:
+            if (sPriDo) [self log:[NSString stringWithFormat:
                 @"PRI: pool=0x%llX items=0x%llX maxVar=%d arrLen=%d",
                 pool, items, maxVar, alen]];
-            if (items > 0x100000000ULL && items < 0x800000000ULL && alen > 0 && alen <= 300) {
+            if (sPriDo && items > 0x100000000ULL && items < 0x800000000ULL && alen > 0 && alen <= 300) {
                 NSMutableString *line = [NSMutableString stringWithString:@"PRIvars:"];
                 for (int i = 0; i < alen; i++) {
                     uint64_t elem = 0;
@@ -693,7 +699,7 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
                 }
                 [self log:line];
             }
-        } else {
+        } else if (sPriDo) {
             [self log:[NSString stringWithFormat:@"PRI: pool=INVALID 0x%llX (this+0x70)", pool]];
         }
 
@@ -1725,9 +1731,9 @@ static BOOL FFVPish(const float *m) {
     //   bounded arrays so a garbage source cannot starve the others;
     //   validation accepts ONLY klass == local player's klass.
     // ============================================================
-    uint64_t cList[96];  int nList = 0;   // lists 0x158/0x160/0x570
-    uint64_t cEnt[64];   int nEnt = 0;    // entity dict (both strides)
-    uint64_t cP148[128]; int nP148 = 0;   // Player dicts @match+0x128..0x150
+    uint64_t cList[96];   int nList = 0;  // lists 0x158/0x160/0x570
+    uint64_t cEnt[160];   int nEnt = 0;   // entity dict (16/20/24 strides)
+    uint64_t cP148[200];  int nP148 = 0;  // Player dicts @match+0x128..0x150
     int src158 = 0, src160 = 0, src570 = 0;
 #define FFPUSH(arr, n, cap, v) do { \
         uint64_t _v = (v); \
@@ -1763,13 +1769,19 @@ static BOOL FFVPish(const float *m) {
         src158 = listCnt[0]; src160 = listCnt[1]; src570 = listCnt[2];
     }
 
-    // Entity Dictionary<uint, ReplicationEntity> — both strides
+    // Entity Dictionary<uint, ReplicationEntity> — #99 stride order:
+    // uint key → Entry = hash4+key4+value8 = stride 16 (dump.cs). The old
+    // {24,20} loop never hit the value slot on stride-16 dicts → in modes
+    // where only the entity dict is populated, ZERO players appeared
+    // ("other modes no ESP"), and in BR half the roster was missed.
+    // Correct stride first so real pushes land before the cap fills.
     if (isDictionary) {
-        for (int es = 24; es >= 20; es -= 4)
-            for (int i = 0; i < count; i++) {
+        const int eStr[3] = {16, 24, 20};
+        for (int esi = 0; esi < 3; esi++)
+            for (int es = eStr[esi], i = 0; i < count; i++) {
                 uint64_t pl = 0;
                 [mem read:entries + (uint64_t)i * es + (es - 8) to:&pl size:8];
-                FFPUSH(cEnt, nEnt, 64, pl);
+                FFPUSH(cEnt, nEnt, 160, pl);
                 // Stash dict-entity natives as BACKUP probes (loot etc.) —
                 // player natives get probe slots first (validation loop),
                 // then these fill the remainder.
@@ -1806,11 +1818,28 @@ static BOOL FFVPish(const float *m) {
             uint64_t pe = 0; int32_t pc = 0;
             if ([self readDict:pd entries:&pe count:&pc] && pe && pc > 0 && pc <= 512) {
                 dcnt[d] = pc;
-                for (int es = 24; es >= 16; es -= 4)
-                    for (int i = 0; i < pc; i++) {
+                // #99 dump.cs JMAGGLCNGIG: 0x128/130/140/150 are
+                // Dictionary<BEADLMGGGGL, Player> — key is a 24-byte
+                // STRUCT (uint,uint,byte,byte,pad,ulong) → Entry =
+                // hash4 + pad4 + key24 + value8 = stride 40 (36 if
+                // packed). The old {16,20,24} loop only hit the value
+                // slot by coincidence → ~half the roster never became
+                // candidates (BR "quét chỉ được gần nửa"), and modes
+                // with empty roster lists had NO ESP at all.
+                // 0x148 is Dictionary<byte,Player> → stride 16.
+                // Correct stride FIRST so real pushes precede garbage.
+                int strides[6]; int ns = 0;
+                if (d == 3) {
+                    strides[ns++] = 16; strides[ns++] = 24; strides[ns++] = 20;
+                } else {
+                    strides[ns++] = 40; strides[ns++] = 36; strides[ns++] = 24;
+                    strides[ns++] = 20; strides[ns++] = 16;
+                }
+                for (int si = 0; si < ns; si++)
+                    for (int es = strides[si], i = 0; i < pc; i++) {
                         uint64_t pl = 0;
                         [mem read:pe + (uint64_t)i * es + (es - 8) to:&pl size:8];
-                        FFPUSH(cP148, nP148, 128, pl);
+                        FFPUSH(cP148, nP148, 200, pl);
                     }
             }
         }
@@ -1832,6 +1861,8 @@ static BOOL FFVPish(const float *m) {
     // ---- validate every candidate: klass == Player klass, transform,
     //      recycle, attr; cross-source dupes die on players-array scan ----
     int klassFail = 0, trFail = 0, recycled = 0, noAttr = 0, added = 0;
+    int accSrc[3] = {0, 0, 0};   // #99 accepts per source (158/Ent/P148)
+    int kZero = 0;               // #99 klass ptr unreadable (garbage stride)
     int worldAcc = 0;   // accepted via world-name gate (non-Player klass)
     BOOL localSeen = NO;
     uint64_t kfail[4]; int nkf = 0;   // distinct rejected klasses (diag)
@@ -1851,6 +1882,7 @@ static BOOL FFVPish(const float *m) {
             if (_playerKlass) {
                 uint64_t k = 0;
                 [mem read:entity to:&k size:8];
+                if (k == 0 || k < 0x100000000ULL || k > 0x800000000ULL) kZero++;
                 if (k != _playerKlass) {
                     BOOL accepted = NO;
                     for (int t = 0; t < nks; t++) if (ksub[t] == k) { accepted = YES; break; }
@@ -1963,7 +1995,7 @@ static BOOL FFVPish(const float *m) {
             } else if (p.name.length < 2 && worldTag.length) {
                 p.name = worldTag;   // klass-name display (exact-Player path)
             }
-            if (p.address) { [players addObject:p]; added++; }
+            if (p.address) { [players addObject:p]; added++; accSrc[src]++; }
         }
     }
 
@@ -1988,14 +2020,15 @@ static BOOL FFVPish(const float *m) {
     if (!_srcLogged && (nList + nEnt + nP148) > 0) {
         _srcLogged = YES;
         [self log:[NSString stringWithFormat:
-            @"psrc: L158=%d L160=%d L570=%d | nList=%d nEnt=%d nP148=%d add=%d klassFail=%d trFail=%d recy=%d noAttr=%d localInSrc=%d klass=0x%llX | raw158=0x%llX raw160=0x%llX raw570=0x%llX raw148=0x%llX | kfail=%llX %llX %llX %llX | kfn=%@/%@",
+            @"psrc: L158=%d L160=%d L570=%d | nList=%d nEnt=%d nP148=%d add=%d klassFail=%d trFail=%d recy=%d noAttr=%d localInSrc=%d klass=0x%llX | raw158=0x%llX raw160=0x%llX raw570=0x%llX raw148=0x%llX | kfail=%llX %llX %llX %llX | kfn=%@/%@ | acc=%d/%d/%d kZero=%d",
             src158, src160, src570, nList, nEnt, nP148,
             added, klassFail, trFail, recycled, noAttr, localSeen, _playerKlass,
             rawL[0], rawL[1], rawL[2], rawD148,
             nkf > 0 ? kfail[0] : 0, nkf > 1 ? kfail[1] : 0,
             nkf > 2 ? kfail[2] : 0, nkf > 3 ? kfail[3] : 0,
             nkf > 0 ? (FFKlassName(mem, kfail[0]) ?: @"?") : @"-",
-            nkf > 1 ? (FFKlassName(mem, kfail[1]) ?: @"?") : @"-"]];
+            nkf > 1 ? (FFKlassName(mem, kfail[1]) ?: @"?") : @"-",
+            accSrc[0], accSrc[1], accSrc[2], kZero]];
     }
 
     // Fill remaining probe slots with backup dict natives (players first)
@@ -2139,10 +2172,12 @@ static BOOL FFVPish(const float *m) {
         [final addObject:p];
     }
 
-    // Surface cleanup stats to the UI log (throttled — every ~3 s)
+    // Surface cleanup stats to the UI log — #99:6s + change-only (the
+    // 3s repeat with live hp values spammed ~20 lines/min and lagged play)
     static CFAbsoluteTime sLastStats = 0;
+    static NSString *sLastStatsLine = nil;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (now - sLastStats > 3.0) {
+    if (now - sLastStats > 6.0) {
         sLastStats = now;
         samples = 0;   // new stats window: allow 2 fresh samples
         // hp-source watch: local pool vars (which one tracks damage?)
@@ -2167,12 +2202,16 @@ static BOOL FFVPish(const float *m) {
                     wv[0], wv[1], wv[2], wv[3], wv[4], wv[5]];
             }
         }
-        [self log:[NSString stringWithFormat:
+        NSString *sl = [NSString stringWithFormat:
             @"→ %lu alive+named / %lu entities (dead=%d name=%d pos=%d dist=%d w=%d) | off=0x%X calib=%d%@ | d128=%d d130=%d d140=%d d148=%d d150=%d C8=%d",
             (unsigned long)final.count, (unsigned long)players.count,
             skipDead, skipName, skipPos, skipDist, worldAcc,
             _posOffset, _camCalibrated, hpWatch,
-            dcnt[0], dcnt[1], dcnt[2], dcnt[3], dcnt[4], c8cnt]];
+            dcnt[0], dcnt[1], dcnt[2], dcnt[3], dcnt[4], c8cnt];
+        if (!sLastStatsLine || ![sLastStatsLine isEqualToString:sl]) {
+            sLastStatsLine = sl;
+            [self log:sl];
+        }
     }
     return final;
 }

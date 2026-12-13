@@ -52,7 +52,6 @@
 	<string>Keeps the scanner alive while Free Fire is in the foreground</string>
 	<key>UIBackgroundModes</key>
 	<array>
-		<string>location</string>
 		<string>audio</string>
 	</array>
 </dict>

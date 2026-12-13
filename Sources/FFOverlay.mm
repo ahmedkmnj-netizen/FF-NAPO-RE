@@ -22,7 +22,7 @@ static void FFOLog(NSString *msg) {
 // ============================================================
 // Fl0rk ESP structure (esp/drawing_view/esp.mm):
 //   ESPBox → NSValue array → CALayer pool, dual CADisplayLink
-//   (update_data builds boxes @60fps, updateBoxes applies).
+//   (update_data builds boxes @60fps, ONE drawRect applies — #99).
 // Data pipeline stays ours (resolve/scan/projection fallback).
 // ============================================================
 typedef struct {
@@ -34,17 +34,10 @@ typedef struct {
 
 @interface FFESPView : UIView
 - (void)setBoxes:(NSArray<NSValue *> *)boxes;
-- (void)updateBoxes;
 - (void)update_data;
 @end
 
 @implementation FFESPView {
-    NSMutableArray<CALayer *>   *_boxLayers;   // Fl0rk pool: red border 2pt r3
-    NSMutableArray<CALayer *>   *_hpBgLayers;
-    NSMutableArray<CALayer *>   *_hpLayers;
-    NSMutableArray<CATextLayer *> *_nameLayers;
-    CAShapeLayer                *_snapLayer;   // single layer, path rebuilt
-    CAShapeLayer                *_fovLayer;    // #97 aim-FOV circle (center)
     dispatch_source_t            _pump;        // #97 single 60 Hz GCD timer
     NSArray<NSValue *>          *_boxesData;
     NSArray<FFPlayer *>         *_boxPlayers;  // parallel snapshot for HP/name
@@ -53,20 +46,9 @@ typedef struct {
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
     if (self) {
-        _boxLayers   = [NSMutableArray array];
-        _hpBgLayers  = [NSMutableArray array];
-        _hpLayers    = [NSMutableArray array];
-        _nameLayers  = [NSMutableArray array];
         self.backgroundColor = [UIColor clearColor];
         self.opaque = NO;
-
-        // #97 FOV circle (replaces the magenta test rect): radius follows
-        // the aimFov slider (5–60° → fraction of the short screen side).
-        _fovLayer = [CAShapeLayer layer];
-        _fovLayer.strokeColor = [UIColor colorWithRed:0 green:0.85 blue:1 alpha:0.75].CGColor;
-        _fovLayer.fillColor = [UIColor clearColor].CGColor;
-        _fovLayer.lineWidth = 1.5;
-        [self.layer addSublayer:_fovLayer];
+        self.contentMode = UIViewContentModeRedraw;
 
         // #97 single 60 Hz pump (CADisplayLink throttles when the app is
         // backgrounded → choppy ESP; GCD timers keep firing with audio bg).
@@ -79,7 +61,7 @@ typedef struct {
             FFESPView *s = wself;
             if (!s) return;
             if (!s.window) return;
-            [s update_data];   // chains setBoxes → updateBoxes
+            [s update_data];   // builds boxes → setNeedsDisplay → drawRect
         });
         dispatch_resume(_pump);
     }
@@ -89,173 +71,108 @@ typedef struct {
 - (void)layoutSubviews {
     [super layoutSubviews];
     if (self.superview) self.frame = self.superview.bounds;
-    [self updateBoxes];
+    [self setNeedsDisplay];
 }
 
 - (void)setBoxes:(NSArray<NSValue *> *)boxes {
     _boxesData = [boxes copy];
-    [self updateBoxes];
+    [self setNeedsDisplay];   // #99 single drawRect pass (no layer pools)
 }
 
-// ---- Fl0rk updateBoxes: apply CALayer pool (CATransaction no-animate) ----
-- (void)updateBoxes {
-    if (!self.window) return;
-    NSUInteger count = _boxesData.count;
+// ---- #99 SINGLE-STREAM RENDER: box + snapline + HP + name + FOV in ONE
+// drawRect pass. The old code kept 4 CALayer pools + CATextLayers and
+// committed dozens of layer changes per frame (the ESP weight). Each
+// frame repaints ONLY the current player list, so name/HP/box disappear
+// the instant a target dies or vanishes — auto-clear by construction.
+- (void)drawRect:(CGRect)rect {
+    [super drawRect:rect];
     FFConfig *cfg = [FFConfig shared];
-
-    // #97 FOV circle — center, radius = aimFov° as a fraction of the
-    // short side (15° → ~70px, 60° → ~276px on a 414pt screen).
-    CGFloat VW0 = self.bounds.size.width, VH0 = self.bounds.size.height;
-    _fovLayer.hidden = !cfg.espEnabled;
-    if (!_fovLayer.hidden && VW0 > 1 && VH0 > 1) {
-        CGFloat r = (cfg.aimFov / 90.f) * MIN(VW0, VH0);
-        if (r > MIN(VW0, VH0) * 0.48f) r = MIN(VW0, VH0) * 0.48f;
-        CGRect fc = CGRectMake(VW0 * 0.5 - r, VH0 * 0.5 - r, r * 2, r * 2);
-        if (!CGRectEqualToRect(_fovLayer.frame, fc)) {
-            [CATransaction begin];
-            [CATransaction setDisableActions:YES];
-            _fovLayer.frame = fc;
-            _fovLayer.path = [UIBezierPath bezierPathWithOvalInRect:
-                              CGRectMake(0, 0, fc.size.width, fc.size.height)].CGPath;
-            [CATransaction commit];
-        }
-    }
-
-    // #94 box coordinate diagnostic (1 per 15 s while boxes exist)
-    if (count > 0) {
-        static CFAbsoluteTime sBoxLogAt = 0;
-        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-        if (now - sBoxLogAt > 15.0) {
-            sBoxLogAt = now;
-            FFESPBox b0;
-            [_boxesData[0] getValue:&b0];
-            FFOLog([NSString stringWithFormat:
-                @"box0=(%.0f,%.0f,%.0f,%.0f) view=%.0fx%.0f n=%lu",
-                b0.x, b0.y, b0.width, b0.height,
-                self.bounds.size.width, self.bounds.size.height,
-                (unsigned long)count]);
-        }
-    }
-
-    if (count == 0) {
-        for (CALayer *l in _boxLayers)   [l removeFromSuperlayer];
-        for (CALayer *l in _hpBgLayers)  [l removeFromSuperlayer];
-        for (CALayer *l in _hpLayers)    [l removeFromSuperlayer];
-        for (CATextLayer *l in _nameLayers) [l removeFromSuperlayer];
-        [_boxLayers removeAllObjects];
-        [_hpBgLayers removeAllObjects];
-        [_hpLayers removeAllObjects];
-        [_nameLayers removeAllObjects];
-        _snapLayer.hidden = YES;
-        return;
-    }
-
-    // --- box borders (Fl0rk: border 2pt, radius 3) ---
-    while (_boxLayers.count < count) {
-        CALayer *l = [CALayer layer];
-        l.borderWidth = 2.0;
-        l.cornerRadius = 3.0;
-        [self.layer addSublayer:l];
-        [_boxLayers addObject:l];
-    }
-    // --- health bars ---
-    while (_hpBgLayers.count < count) {
-        CALayer *bg = [CALayer layer];
-        bg.backgroundColor = [UIColor colorWithWhite:0 alpha:0.5].CGColor;
-        [self.layer addSublayer:bg];
-        [_hpBgLayers addObject:bg];
-        CALayer *fill = [CALayer layer];
-        [self.layer addSublayer:fill];
-        [_hpLayers addObject:fill];
-    }
-    // --- names ---
-    while (_nameLayers.count < count) {
-        CATextLayer *t = [CATextLayer layer];
-        t.fontSize = 10;
-        t.font = (__bridge CFTypeRef)[UIFont boldSystemFontOfSize:10];
-        t.foregroundColor = [UIColor whiteColor].CGColor;
-        t.alignmentMode = kCAAlignmentCenter;
-        t.contentsScale = [UIScreen mainScreen].scale;
-        [self.layer addSublayer:t];
-        [_nameLayers addObject:t];
-    }
-    // --- snapline (single layer) ---
-    if (!_snapLayer) {
-        _snapLayer = [CAShapeLayer layer];
-        _snapLayer.strokeColor = [UIColor colorWithRed:1 green:0.2 blue:0.2 alpha:0.7].CGColor;
-        _snapLayer.lineWidth = 1.5;
-        _snapLayer.fillColor = [UIColor clearColor].CGColor;
-        [self.layer addSublayer:_snapLayer];
-    }
-
+    if (!cfg.espEnabled) return;
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
     CGFloat VW = self.bounds.size.width, VH = self.bounds.size.height;
-    UIBezierPath *snapPath = cfg.espSnapline ? [UIBezierPath bezierPath] : nil;
+    if (VW < 1 || VH < 1) return;
 
-    for (NSUInteger i = 0; i < _boxLayers.count; i++) {
-        CALayer *bl = _boxLayers[i];
-        if (i >= count) { bl.hidden = YES; continue; }
+    // FOV circle (was _fovLayer) — radius = aimFov° fraction of short side
+    CGFloat r = (cfg.aimFov / 90.f) * MIN(VW, VH);
+    if (r > MIN(VW, VH) * 0.48f) r = MIN(VW, VH) * 0.48f;
+    CGRect fc = CGRectMake(VW * 0.5 - r, VH * 0.5 - r, r * 2, r * 2);
+    CGContextSetStrokeColorWithColor(ctx,
+        [UIColor colorWithRed:0 green:0.85 blue:1 alpha:0.75].CGColor);
+    CGContextSetLineWidth(ctx, 1.5);
+    CGContextStrokeEllipseInRect(ctx, fc);
 
+    NSUInteger count = _boxesData.count;
+    if (count == 0) return;
+
+    // Grouped paths by color — one stroke/fill commit per color
+    UIBezierPath *red  = [UIBezierPath bezierPath];  // enemy boxes + snaplines
+    UIBezierPath *blue = [UIBezierPath bezierPath];  // teammate boxes
+    UIBezierPath *hpBg = [UIBezierPath bezierPath];
+    UIBezierPath *hpG  = [UIBezierPath bezierPath];
+    UIBezierPath *hpY  = [UIBezierPath bezierPath];
+    UIBezierPath *hpR  = [UIBezierPath bezierPath];
+    red.lineWidth = 2.0;
+    blue.lineWidth = 2.0;
+
+    NSDictionary *nameAttr = @{
+        NSFontAttributeName: [UIFont boldSystemFontOfSize:10],
+        NSForegroundColorAttributeName: [UIColor whiteColor],
+        NSStrokeColorAttributeName: [UIColor blackColor],
+        NSStrokeWidthAttributeName: @(-2.0)
+    };
+
+    for (NSUInteger i = 0; i < count; i++) {
         FFESPBox b;
         [_boxesData[i] getValue:&b];
         FFPlayer *p = (i < _boxPlayers.count) ? _boxPlayers[i] : nil;
 
-        [CATransaction begin];
-        [CATransaction setDisableActions:YES];
-        bl.hidden = NO;
-        CGRect nf = CGRectMake(b.x, b.y, b.width, b.height);
-        if (!CGRectEqualToRect(bl.frame, nf)) bl.frame = nf;   // #97 change-only
-        bl.borderColor = b.mate
-            ? [UIColor colorWithRed:0 green:0.45 blue:1 alpha:0.85].CGColor
-            : [UIColor colorWithRed:1 green:0 blue:0 alpha:0.85].CGColor;
+        UIBezierPath *bp = b.mate ? blue : red;
+        [bp appendPath:[UIBezierPath bezierPathWithRoundedRect:
+            CGRectMake(b.x, b.y, b.width, b.height) cornerRadius:3]];
 
-        // health bar (left of box)
-        CALayer *hbg = _hpBgLayers[i], *hfl = _hpLayers[i];
-        BOOL hpOn = cfg.espHealth && p && b.hasHp;
-        hbg.hidden = !hpOn;
-        hfl.hidden = !hpOn;
-        if (hpOn) {
+        // snapline: screen bottom-center → box bottom-center (same red pass)
+        if (cfg.espSnapline) {
+            [red moveToPoint:CGPointMake(VW / 2, VH)];
+            [red addLineToPoint:CGPointMake(b.x + b.width / 2,
+                                            b.y + b.height)];
+        }
+
+        // health bar (left of box): bg + ratio-colored fill
+        FFPlayer *pp = p;
+        if (cfg.espHealth && pp && b.hasHp) {
             CGFloat bx = b.x - 8, bw = 4;
-            CGRect nh = CGRectMake(bx, b.y, bw, b.height);
-            if (!CGRectEqualToRect(hbg.frame, nh)) hbg.frame = nh;
+            [hpBg appendPath:[UIBezierPath bezierPathWithRect:
+                CGRectMake(bx, b.y, bw, b.height)]];
             CGFloat fh = b.height * b.hpPct;
-            CGRect nf2 = CGRectMake(bx, b.y + b.height - fh, bw, fh);
-            if (!CGRectEqualToRect(hfl.frame, nf2)) hfl.frame = nf2;
-            hfl.backgroundColor = (b.hpPct > 0.5f ? [UIColor greenColor] :
-                                   b.hpPct > 0.25f ? [UIColor yellowColor] :
-                                   [UIColor redColor]).CGColor;
+            UIBezierPath *fill = [UIBezierPath bezierPathWithRect:
+                CGRectMake(bx, b.y + b.height - fh, bw, fh)];
+            if (b.hpPct > 0.5f)      [hpG appendPath:fill];
+            else if (b.hpPct > 0.25f) [hpY appendPath:fill];
+            else                     [hpR appendPath:fill];
         }
 
-        // name (above box)
-        CATextLayer *nl = _nameLayers[i];
-        BOOL nameOn = cfg.espName && p.name.length > 0;
-        nl.hidden = !nameOn;
-        if (nameOn) {
-            // #97 change-only: re-assigning string every frame forces a
-            // CATextLayer text re-render (the main ESP lag source).
-            if (![nl.string isEqual:p.name]) nl.string = p.name;
-            // #96 wider label: bw+60 clipped long names to ~1 char on
-            // small boxes; give text room on both sides.
-            CGRect nn = CGRectMake(b.x - 45, b.y - 16, b.width + 90, 14);
-            if (!CGRectEqualToRect(nl.frame, nn)) nl.frame = nn;
+        // name above box — drawn straight into this pass (was CATextLayer)
+        if (cfg.espName && pp.name.length > 0) {
+            CGSize ts = [pp.name sizeWithAttributes:nameAttr];
+            CGFloat nx = b.x + b.width / 2 - ts.width / 2;
+            if (nx < 2) nx = 2;
+            if (nx + ts.width > VW - 2) nx = VW - 2 - ts.width;
+            CGFloat ny = b.y - 15;
+            if (ny < 0) ny = 0;
+            [pp.name drawAtPoint:CGPointMake(nx, ny) withAttributes:nameAttr];
         }
-
-        // snapline: screen bottom-center → box bottom-center
-        if (snapPath) {
-            [snapPath moveToPoint:CGPointMake(VW / 2, VH)];
-            [snapPath addLineToPoint:CGPointMake(b.x + b.width / 2, b.y + b.height)];
-        }
-        [CATransaction commit];
     }
 
-    if (cfg.espSnapline && snapPath) {
-        _snapLayer.hidden = NO;
-        [CATransaction begin];
-        [CATransaction setDisableActions:YES];
-        _snapLayer.path = snapPath.CGPath;
-        [CATransaction commit];
-    } else {
-        _snapLayer.hidden = YES;
-    }
+    // One stroke/fill per color — four commits total for the whole frame
+    [[UIColor colorWithRed:1 green:0 blue:0 alpha:0.85] setStroke];
+    [red stroke];
+    [[UIColor colorWithRed:0 green:0.45 blue:1 alpha:0.85] setStroke];
+    [blue stroke];
+    [[UIColor colorWithWhite:0 alpha:0.5] setFill];
+    [hpBg fill];
+    [[UIColor greenColor] setFill];   [hpG fill];
+    [[UIColor yellowColor] setFill];  [hpY fill];
+    [[UIColor redColor] setFill];     [hpR fill];
 }
 
 // ---- Fl0rk update_data: build box array every frame ----
@@ -290,6 +207,11 @@ typedef struct {
             float bw = bh * 0.5f;
             if (bw > 300) bw = 300;
 
+            // #99: refresh aim target screen coords at render rate — they
+            // were only set by the 0.5s scan → aimbot chased stale pixels.
+            p.headScreenX = (float)h.x;
+            p.headScreenY = (float)h.y;
+
             FFESPBox b;
             b.x = (float)(h.x - bw / 2);
             b.y = (float)h.y;
@@ -303,13 +225,33 @@ typedef struct {
             [boxP addObject:p];
         }
     }
-    // Diagnostic: log ONLY on change (was3s repeat → spam)
+    // #99 log smoothing: boxes= change-only + ≥2s gap (the0/1 flapping
+    // near screen edges spammed ~10 lines/s and lagged the log panel)
     static NSInteger sLastN = -1, sLastP = -1;
-    if ((NSInteger)boxes.count != sLastN || (NSInteger)players.count != sLastP) {
+    static CFAbsoluteTime sBoxesLogAt = 0;
+    CFAbsoluteTime tNow = CFAbsoluteTimeGetCurrent();
+    if (((NSInteger)boxes.count != sLastN || (NSInteger)players.count != sLastP)
+        && tNow - sBoxesLogAt > 2.0) {
+        sBoxesLogAt = tNow;
         sLastN = (NSInteger)boxes.count;
         sLastP = (NSInteger)players.count;
         FFOLog([NSString stringWithFormat:@"ESP boxes=%lu players=%lu",
                 (unsigned long)boxes.count, (unsigned long)players.count]);
+    }
+
+    // #94 box coordinate diagnostic (1 per 15 s while boxes exist)
+    if (boxes.count > 0) {
+        static CFAbsoluteTime sBox0At = 0;
+        if (tNow - sBox0At > 15.0) {
+            sBox0At = tNow;
+            FFESPBox b0;
+            [boxes[0] getValue:&b0];
+            FFOLog([NSString stringWithFormat:
+                @"box0=(%.0f,%.0f,%.0f,%.0f) view=%.0fx%.0f n=%lu",
+                b0.x, b0.y, b0.width, b0.height,
+                self.bounds.size.width, self.bounds.size.height,
+                (unsigned long)boxes.count]);
+        }
     }
 
     _boxPlayers = boxP;

@@ -1,6 +1,5 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
-#import <CoreLocation/CoreLocation.h>
 #import "FFCheat.h"
 #import "FFOverlay.h"
 #import "FFConfig.h"
@@ -27,13 +26,14 @@
     UILabel *_smoothLb;
     UILabel *_distLb;
     UITextView *_logView;
+    NSMutableArray *_logBuf;    // #99 coalesced log lines
+    BOOL _flushPending;          // #99 max one flush scheduled
     UIButton *_startBtn;
     UIButton *_stopBtn;
     UIButton *_scanBtn;
     UIButton *_copyBtn;
     NSMutableArray *_processList;
     NSTimer *_timer;
-    CLLocationManager *_locMgr;   // background keep-alive (aim while in game)
 }
 
 - (void)viewDidLoad {
@@ -226,17 +226,6 @@
     [cfg save];
 }
 
-// Location keep-alive — requested ONLY when Aimbot is turned on (iOS
-// requires the permission dialog for background execution; asking at
-// Start annoyed users who only want ESP).
-- (void)ensureLocationKeepAlive {
-    if (_locMgr) return;
-    _locMgr = [CLLocationManager new];
-    [_locMgr requestWhenInUseAuthorization];
-    [_locMgr startUpdatingLocation];
-    [self log:@"Aimbot ON → location keep-alive requested (iOS requirement for background)" level:@"OK"];
-}
-
 - (void)toggleChanged:(UISwitch *)sender {
     FFConfig *cfg = [FFConfig shared];
     if (sender == _espSw) {
@@ -246,10 +235,7 @@
         // the window uncreated → nothing ever drew).
         if (sender.on) [[FFOverlay shared] show];
     }
-    if (sender == _aimSw) {
-        cfg.aimEnabled = sender.on;
-        if (sender.on) [self ensureLocationKeepAlive];
-    }
+    if (sender == _aimSw) cfg.aimEnabled = sender.on;   // #99 no location ask
     if (sender == _snapSw) cfg.espSnapline = sender.on;
     if (sender == _hpSw) cfg.espHealth = sender.on;
     if (sender == _nameSw) cfg.espName = sender.on;
@@ -361,8 +347,8 @@
 - (void)stopScan {
     [[FFCheat shared] stop];
     [[FFMemory shared] detach];
-    // Location keep-alive intentionally keeps running once granted —
-    // iOS won't re-prompt, and aim must work on the NEXT Start too.
+    // #99: no location keep-alive exists anymore — background aim runs
+    // on the silent-audio keep-alive only (no permission dialog ever).
     [_timer invalidate]; _timer = nil;
     
     _statusLabel.text = @"● STOPPED";
@@ -417,19 +403,54 @@
                (unsigned long)txt.length] level:@"OK"];
 }
 
+// #99 log smoothing: per-line UITextView append+scroll on the main queue
+// was the "log causes lag" source. Lines are buffered and flushed at <=4 Hz
+// in ONE text replace; the view is trimmed to the last ~60 KB so long
+// sessions never grow unbounded.
+- (void)flushLogBuf {
+    NSArray *buf;
+    @synchronized (self->_logBuf) {
+        self->_flushPending = NO;
+        if (self->_logBuf.count == 0) return;
+        buf = [self->_logBuf copy];
+        [self->_logBuf removeAllObjects];
+    }
+    NSString *joined = [buf componentsJoinedByString:@""];
+    NSString *text = [(self->_logView.text ?: @"") stringByAppendingString:joined];
+    if (text.length > 60000) {
+        text = [text substringFromIndex:text.length - 60000];
+        NSRange nl = [text rangeOfString:@"\n"];
+        if (nl.location != NSNotFound) text = [text substringFromIndex:nl.location + 1];
+    }
+    self->_logView.text = text;
+    if (text.length > 0)
+        [self->_logView scrollRangeToVisible:NSMakeRange(text.length - 1, 1)];
+}
+
 - (void)log:(NSString *)msg level:(NSString *)level {
-    NSDateFormatter *fmt = [NSDateFormatter new];
-    fmt.dateFormat = @"HH:mm:ss";
-    NSString *line = [NSString stringWithFormat:@"[%@] [%@] %@\n", [fmt stringFromDate:[NSDate date]], level, msg];
-    
+    static NSDateFormatter *fmt = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        fmt = [NSDateFormatter new];
+        fmt.dateFormat = @"HH:mm:ss";
+    });
+    NSString *line = [NSString stringWithFormat:@"[%@] [%@] %@\n",
+                      [fmt stringFromDate:[NSDate date]], level, msg];
+    NSLog(@"[NAPO] [%@] %@", level, msg);
     dispatch_async(dispatch_get_main_queue(), ^{
-        self->_logView.text = [self->_logView.text stringByAppendingString:line];
-        if (self->_logView.text.length > 0) {
-            NSRange r = NSMakeRange(self->_logView.text.length - 1, 1);
-            [self->_logView scrollRangeToVisible:r];
+        if (!self->_logBuf) self->_logBuf = [NSMutableArray array];
+        @synchronized (self->_logBuf) {
+            [self->_logBuf addObject:line];
+            if (!self->_flushPending) {
+                self->_flushPending = YES;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                             (int64_t)(0.25 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    [self flushLogBuf];
+                });
+            }
         }
     });
-    NSLog(@"[NAPO] [%@] %@", level, msg);
 }
 
 - (void)loadConfig {
