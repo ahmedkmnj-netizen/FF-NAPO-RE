@@ -2301,27 +2301,53 @@ static uint64_t sRosterScene = 0;
                     if (![mem read:pd + nickOffs[n] to:&t size:8] ||
                         t < 0x10000ULL || t >= 0x800000000ULL) continue;
                     NSString *s = [mem readIL2CPPString:t];
-                    if (s.length >= 2 && s.length <= 24 &&
+                    BOOL good = (s.length >= 2 && s.length <= 24 &&
                         ![s isEqualToString:@"Player"] &&
                         ![s isEqualToString:@"PlayerNetwork"] &&
                         ![s hasPrefix:@"TXT"] && ![s hasPrefix:@"UI"] &&
-                        ![s hasPrefix:@"txt"]) {
-                        q = t; nick = s; break;
+                        ![s hasPrefix:@"txt"]);
+                    if (!good) {
+                        // #123: raw bytes showed NULs/high bytes — try
+                        // UTF-16LE over 2×len bytes (len = char count).
+                        uint32_t l16 = 0;
+                        uint8_t b16[128];
+                        if ([mem read:t + 0x10 to:&l16 size:4] &&
+                            l16 >= 2 && l16 <= 64 &&
+                            [mem read:t + 0x14 to:b16 size:l16 * 2]) {
+                            NSString *u16 = [[NSString alloc]
+                                initWithBytes:b16 length:l16 * 2
+                                encoding:NSUTF16LittleEndianStringEncoding];
+                            if (u16.length >= 2 && u16.length <= 24 &&
+                                ![u16 isEqualToString:@"Player"] &&
+                                ![u16 isEqualToString:@"PlayerNetwork"] &&
+                                ![u16 hasPrefix:@"TXT"] &&
+                                ![u16 hasPrefix:@"UI"] &&
+                                ![u16 hasPrefix:@"txt"]) {
+                                s = u16; good = YES;
+                            }
+                        }
                     }
+                    if (good) { q = t; nick = s; break; }
                 }
                 if (!sRUDiagDone) {
-                    uint64_t q38 = 0;
+                    uint64_t q38 = 0, k38 = 0;
                     [mem read:pd + 0x38 to:&q38 size:8];
                     int32_t rl = -1;
-                    char rb[25] = {0};
+                    uint8_t hb[16] = {0};
                     if (q38 >= 0x10000ULL && q38 < 0x800000000ULL) {
                         [mem read:q38 + 0x10 to:&rl size:4];
-                        if (rl > 0 && rl < 24)
-                            [mem read:q38 + 0x14 to:rb size:(size_t)rl];
+                        [mem read:q38 + 0x14 to:hb size:16];
+                        [mem read:q38 to:&k38 size:8];
+                        k38 &= ~7ULL;
                     }
+                    NSString *kn = (k38 > 0x100000000ULL)
+                        ? (FFKlassName(mem, k38) ?: @"?") : @"-";
+                    NSMutableString *hx = [NSMutableString string];
+                    for (int b = 0; b < 16; b++)
+                        [hx appendFormat:@"%02X", hb[b]];
                     [self log:[NSString stringWithFormat:
-                        @"uimmEl: i=%d pd=0x%llX q38=0x%llX rawlen=%d raw=%s nick=%@",
-                        i, pd, q38, rl, rb, nick ?: @"(none)"]];
+                        @"uimmEl: i=%d pd=0x%llX q38=0x%llX k=%@ rawlen=%d hex=%@ nick=%@",
+                        i, pd, q38, kn, rl, hx, nick ?: @"(none)"]];
                 }
                 if (!nick) continue;
                 uint8_t keyb[24];
@@ -2435,6 +2461,19 @@ static uint64_t sRosterScene = 0;
                 v > 0x100000000ULL && v < 0x800000000ULL &&
                 [mem read:v + inner to:&q size:8] &&
                 q > 0x100000000ULL && q < 0x800000000ULL) nsp = q;
+        }
+        // #123: dump-verified view chain — ctrl+0x180 UIHudNameView →
+        // +0x98 UILabel Name → +0x180 mText = game-decrypted PLAINTEXT.
+        // Wins over probe/mode when the chain resolves.
+        uint64_t vw = 0, lb = 0;
+        if ([mem read:ctrl + 0x180 to:&vw size:8] &&
+            vw > 0x100000000ULL && vw < 0x800000000ULL &&
+            [mem read:vw + 0x98 to:&lb size:8] &&
+            lb > 0x100000000ULL && lb < 0x800000000ULL) {
+            uint64_t mt = 0;
+            if ([mem read:lb + 0x180 to:&mt size:8] &&
+                mt > 0x10000ULL && mt < 0x800000000ULL)
+                nsp = mt;
         }
         if (!nsp) continue;
         NSString *nick = [mem readIL2CPPString:nsp];
