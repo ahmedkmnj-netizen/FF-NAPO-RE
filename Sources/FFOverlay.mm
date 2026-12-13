@@ -1,4 +1,5 @@
 #import "FFOverlay.h"
+#import <CoreText/CoreText.h>
 #ifndef MIN
 #define MIN(a,b) ((a)<(b)?(a):(b))
 #endif
@@ -114,13 +115,6 @@ typedef struct {
     red.lineWidth = 2.0;
     blue.lineWidth = 2.0;
 
-    NSDictionary *nameAttr = @{
-        NSFontAttributeName: [UIFont boldSystemFontOfSize:10],
-        NSForegroundColorAttributeName: [UIColor whiteColor],
-        NSStrokeColorAttributeName: [UIColor blackColor],
-        NSStrokeWidthAttributeName: @(-2.0)
-    };
-
     for (NSUInteger i = 0; i < count; i++) {
         FFESPBox b;
         [_boxesData[i] getValue:&b];
@@ -153,13 +147,44 @@ typedef struct {
 
         // name above box — drawn straight into this pass (was CATextLayer)
         if (cfg.espName && pp.name.length > 0) {
-            CGSize ts = [pp.name sizeWithAttributes:nameAttr];
-            CGFloat nx = b.x + b.width / 2 - ts.width / 2;
-            if (nx < 2) nx = 2;
-            if (nx + ts.width > VW - 2) nx = VW - 2 - ts.width;
-            CGFloat ny = b.y - 15;
-            if (ny < 0) ny = 0;
-            [pp.name drawAtPoint:CGPointMake(nx, ny) withAttributes:nameAttr];
+            // #102: cache a shaped CTLine per name — laying out text with
+            // NSString drawAtPoint every frame was the render hot path.
+            static NSMutableDictionary *lc = nil;
+            static dispatch_once_t once;
+            dispatch_once(&once, ^{ lc = [NSMutableDictionary dictionary]; });
+            CTLineRef line = (__bridge CTLineRef)lc[pp.name];
+            if (!line) {
+                if (lc.count > 64) [lc removeAllObjects];
+                NSDictionary *attr = @{
+                    (__bridge NSString *)kCTFontAttributeName:
+                        [UIFont boldSystemFontOfSize:10],
+                    (__bridge NSString *)kCTForegroundColorAttributeName:
+                        [UIColor whiteColor],
+                    (__bridge NSString *)kCTStrokeWidthAttributeName: @(-2.0),
+                    (__bridge NSString *)kCTStrokeColorAttributeName:
+                        [UIColor blackColor]
+                };
+                NSAttributedString *as = [[NSAttributedString alloc]
+                    initWithString:pp.name attributes:attr];
+                line = CTLineCreateWithAttributedString(
+                    (__bridge CFAttributedStringRef)as);
+                if (line) {
+                    lc[pp.name] = (__bridge id)line;
+                    CFRelease(line);
+                }
+            }
+            if (line) {
+                CGFloat ascent = 0, descent = 0, leading = 0;
+                double tw = CTLineGetTypographicBounds(line, &ascent,
+                                                        &descent, &leading);
+                CGFloat nx = b.x + b.width / 2 - (CGFloat)tw / 2;
+                if (nx < 2) nx = 2;
+                if (nx + tw > VW - 2) nx = VW - 2 - tw;
+                CGFloat ny = b.y - 15;
+                if (ny < 0) ny = 0;
+                CGContextSetTextPosition(ctx, nx, ny + ascent);
+                CTLineDraw(line, ctx);
+            }
         }
     }
 

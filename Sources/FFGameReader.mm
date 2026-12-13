@@ -69,6 +69,11 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
     BOOL     _vpOK;               // probe passed → w2s uses Fl0rk formula
     CFAbsoluteTime _vpNextProbe;  // lazy probe retry clock (5 s)
     BOOL     _vpFailLogged;       // first-failure log only (no spam)
+    // #102: probe slots that blanked every box — refuse re-accept 60 s
+    // (user log: accept→drop→accept the same bad matrix every ~2 s).
+    uint64_t _vpBlNat[8]; uint32_t _vpBlOff[8]; CFAbsoluteTime _vpBlAt[8];
+    int      _vpBlN;
+    int      _vpProbeN;           // #102 pass2 full-scan throttle
     float    _vpCur[16];          // per-frame refresh (beginFrameVP)
 }
 
@@ -1436,10 +1441,19 @@ static BOOL FFVPish(const float *m) {
 }
 
 - (void)dropVP {
-    // #100/#101: called by the overlay when every box is invalid >2 s.
-    // No-op (silent) when lookAt is already in use — the old code
-    // re-logged "VP dropped" every 2 s for the rest of the session.
+    // #100/#101/#102: overlay calls this when every box is invalid >2 s.
+    // No-op when lookAt already in use. On a real drop, blacklist the
+    // slot so probeVP stops re-accepting the same bad matrix.
     if (!_vpOK) return;
+    if (_vpBlN < 8) {
+        _vpBlNat[_vpBlN] = _vpNat; _vpBlOff[_vpBlN] = _vpOff;
+        _vpBlAt[_vpBlN] = CFAbsoluteTimeGetCurrent(); _vpBlN++;
+    } else {
+        int oi = 0;
+        for (int i = 1; i < 8; i++) if (_vpBlAt[i] < _vpBlAt[oi]) oi = i;
+        _vpBlNat[oi] = _vpNat; _vpBlOff[oi] = _vpOff;
+        _vpBlAt[oi] = CFAbsoluteTimeGetCurrent();
+    }
     _vpOK = NO;
     _vpNat = 0;
     [self log:@"VP dropped (all boxes invalid 2s) → lookAt fallback"];
@@ -1447,6 +1461,7 @@ static BOOL FFVPish(const float *m) {
 
 - (void)probeVP {
     _vpOK = NO; _vpNat = 0;
+    _vpProbeN++;
     FFMemory *mem = [FFMemory shared];
 
     // Empirical check: the TPS camera frames the local player, so a real
@@ -1461,9 +1476,39 @@ static BOOL FFVPish(const float *m) {
                    (m[0]*lx + m[4]*ly + m[8]*lz + m[12]) / w * (_screenW * 0.5f);
         float sy = _screenH * 0.5f -
                    (m[1]*lx + m[5]*ly + m[9]*lz + m[13]) / w * (_screenH * 0.5f);
-        return isfinite(sx) && isfinite(sy) &&
-               fabsf(sx - _screenW * 0.5f) < _screenW * 0.35f &&
-               fabsf(sy - _screenH * 0.5f) < _screenH * 0.35f;
+        if (!(isfinite(sx) && isfinite(sy) &&
+              fabsf(sx - _screenW * 0.5f) < _screenW * 0.35f &&
+              fabsf(sy - _screenH * 0.5f) < _screenH * 0.35f))
+            return NO;
+        // #102: a wrong/secondary camera STILL frames the local player
+        // (center-check passes) but scatters everyone else offscreen —
+        // require ≥50% of up to4 known world positions on screen.
+        int tot = 0, good = 0;
+        for (FFPlayer *pp in [FFGame shared].players) {
+            if (!pp.alive || pp.isTeammate) continue;
+            FFVector3 wp = pp.worldPos;
+            if (wp.x == 0 && wp.y == 0 && wp.z == 0) continue;
+            if (tot >= 4) break;
+            tot++;
+            float pw = m[3]*wp.x + m[7]*wp.y + m[11]*wp.z + m[15];
+            if (pw < 0.5f) continue;
+            float px = _screenW * 0.5f +
+                (m[0]*wp.x + m[4]*wp.y + m[8]*wp.z + m[12]) / pw * (_screenW * 0.5f);
+            float py = _screenH * 0.5f -
+                (m[1]*wp.x + m[5]*wp.y + m[9]*wp.z + m[13]) / pw * (_screenH * 0.5f);
+            if (isfinite(px) && isfinite(py) &&
+                px > -_screenW * 0.3f && px < _screenW * 1.3f &&
+                py > -_screenH * 0.3f && py < _screenH * 1.3f) good++;
+        }
+        if (tot >= 2 && good * 2 < tot) return NO;
+        return YES;
+    };
+    auto bl = [&](uint64_t nat, uint32_t off) -> BOOL {
+        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+        for (int i = 0; i < _vpBlN; i++)
+            if (_vpBlNat[i] == nat && _vpBlOff[i] == off &&
+                now - _vpBlAt[i] < 60.0) return YES;
+        return NO;
     };
 
     // Candidate natives: (A) Fl0rk chain manager+0x18→+0x10,
@@ -1493,7 +1538,7 @@ static BOOL FFVPish(const float *m) {
                 if (![mem readFloat:nats[ni] + pref[pi] + (uint64_t)i * 4
                                  to:&m[i]]) { ok = NO; break; }
             }
-            if (ok && usable(m)) {
+            if (ok && !bl(nats[ni], pref[pi]) && usable(m)) {
                 _vpNat = nats[ni];
                 _vpOff = pref[pi];
                 _vpOK = YES;
@@ -1503,7 +1548,10 @@ static BOOL FFVPish(const float *m) {
                 return;
             }
         }
-        // pass2: full bounded scan
+        // pass2: full bounded scan — #102 ~8k reads per run → only on
+        // every 3rd probe attempt (15 s); pass1 (12 known offsets) runs
+        // every time.
+        if ((_vpProbeN % 3) == 0)
         for (uint32_t off = 0x10; off <= 0x3F4; off += 4) {
             float m[16];
             BOOL ok = YES;
@@ -1511,7 +1559,7 @@ static BOOL FFVPish(const float *m) {
                 if (![mem readFloat:nats[ni] + off + (uint64_t)i * 4
                                  to:&m[i]]) { ok = NO; break; }
             }
-            if (ok && usable(m)) {
+            if (ok && !bl(nats[ni], off) && usable(m)) {
                 _vpNat = nats[ni];
                 _vpOff = off;
                 _vpOK = YES;
@@ -1590,50 +1638,50 @@ static BOOL FFVPish(const float *m) {
         [mem readU8:p.address + OFF_ENTITY_RECYCLE to:&recycle];
         if (recycle) { p.alive = NO; continue; }   // entity removed → clear now
 
-        // #100 HP liveness — var0-only used to ZERO hp for players whose
-        // HP lives at another PRI var (var0 read0) → alive=NO → their
-        // boxes never appeared ("địch spam ra mà esp không định vị").
-        // Use the idx the scan found (hpVarIdx) + cached pool/items, and
-        // only declare death when the read is unambiguous.
-        uint64_t items = p.priItems;
-        if (items < 0x100000000ULL || items > 0x800000000ULL) {
-            uint64_t pool = 0;
-            [mem read:p.address + OFF_PRI_POOL to:&pool size:8];
-            if (pool > 0x100000000ULL && pool < 0x800000000ULL)
-                [mem read:pool + OFF_PRI_ITEMS to:&items size:8];
-        }
-        if (items > 0x100000000ULL && items < 0x800000000ULL) {
-            int32_t alen = 0;
-            [mem read:items + 0x18 to:&alen size:4];
-            if (alen >= 140 && alen <= 300) {
-                auto readVar = [&](int idx) -> int32_t {
-                    if (idx < 0 || idx >= alen) return -1;
-                    uint64_t e = 0, v = 0;
-                    [mem read:items + 0x20 + (uint64_t)idx * 8 to:&e size:8];
-                    if (e < 0x100000000ULL || e > 0x800000000ULL) return -1;
-                    if (![mem read:e + OFF_REPL_DATA_VALUE to:&v size:8]) return -1;
-                    int32_t r = (int32_t)(v & 0xFFFF);
-                    return (r >= 0 && r <= 20000) ? r : -1;
-                };
-                int32_t vIdx = (p.hpVarIdx > 0) ? readVar(p.hpVarIdx) : -1;
-                int32_t v0 = readVar(0);
-                int32_t hpNow = (vIdx >= 1) ? vIdx : ((v0 >= 1) ? v0 : -1);
-                if (hpNow >= 1) {
-                    p.hp = hpNow;
-                    int32_t v1 = readVar(1);
-                    if (v1 >= hpNow) p.maxHp = v1;
-                    else if (p.maxHp < hpNow) p.maxHp = hpNow;
-                    p.alive = YES;
-                } else {
-                    // cur HP reads 0/unavailable — only trust death when
-                    // maxHP says the pool is live (cur=0, max>0).
-                    int32_t v1 = readVar(1);
-                    if (v1 >= 1) { p.hp = 0; p.alive = NO; }
-                    else {
-                        int32_t v23 = readVar(23);
-                        if (v23 >= 1) { p.hp = v23; p.alive = YES; }
-                        // else ambiguous → keep previous state (no flicker)
+        // #100/#102 HP liveness — read the var the scan found, and NEVER
+        // declare death on a FAILED read (transient vm_read errors under
+        // load were flipping everyone dead → boxes=9→0 flicker). Death
+        // only when the RIGHT var reads a confirmed 0 with max>0.
+        // Throttled to ~10 Hz — HP/death do not need 60 Hz (pos does).
+        static int sHpTick = 0;
+        if ((sHpTick++ % 6) == 0) {
+            uint64_t items = p.priItems;
+            if (items < 0x100000000ULL || items > 0x800000000ULL) {
+                uint64_t pool = 0;
+                [mem read:p.address + OFF_PRI_POOL to:&pool size:8];
+                if (pool > 0x100000000ULL && pool < 0x800000000ULL)
+                    [mem read:pool + OFF_PRI_ITEMS to:&items size:8];
+            }
+            if (items > 0x100000000ULL && items < 0x800000000ULL) {
+                int32_t alen = 0;
+                [mem read:items + 0x18 to:&alen size:4];
+                if (alen >= 140 && alen <= 300) {
+                    auto readVar = [&](int idx) -> int32_t {
+                        if (idx < 0 || idx >= alen) return -1;
+                        uint64_t e = 0, v = 0;
+                        [mem read:items + 0x20 + (uint64_t)idx * 8 to:&e size:8];
+                        if (e < 0x100000000ULL || e > 0x800000000ULL) return -1;
+                        if (![mem read:e + OFF_REPL_DATA_VALUE to:&v size:8]) return -1;
+                        int32_t r = (int32_t)(v & 0xFFFF);
+                        return (r >= 0 && r <= 20000) ? r : -1;
+                    };
+                    if (p.hpVarIdx >= 0) {
+                        int32_t r = readVar(p.hpVarIdx);
+                        if (r >= 1) {
+                            p.hp = r;
+                            int32_t r1 = readVar(1);
+                            if (r1 >= r) p.maxHp = r1;
+                            else if (p.maxHp < r) p.maxHp = r;
+                            p.alive = YES;
+                        } else if (r == 0) {
+                            // confirmed HP=0 on the correct var → dead
+                            int32_t r1 = readVar(1);
+                            if (r1 >= 1) { p.hp = 0; p.alive = NO; }
+                        }
+                        // r == -1 (read FAILED) → keep previous state
                     }
+                    // hpVarIdx < 0 → attr-fallback player: pool vars are
+                    // not their HP source — the scan owns their liveness.
                 }
             }
         }
