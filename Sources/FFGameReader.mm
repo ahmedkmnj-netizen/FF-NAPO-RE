@@ -74,6 +74,13 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
     // #102: probe slots that blanked every box — refuse re-accept 60 s
     // (user log: accept→drop→accept the same bad matrix every ~2 s).
     uint64_t _vpBlNat[8]; uint32_t _vpBlOff[8]; CFAbsoluteTime _vpBlAt[8];
+    // #105: live camera eye — managed transform for posExt WORLD walk,
+    // frozen-eye detection, derived axis eye from the local aim quat.
+    uint64_t _camTrM;
+    BOOL     _camEyeStale;
+    BOOL     _eyeFwdOK;
+    float    _eyeFwd[3];
+    BOOL     _vpD8Logged;        // one-shot Fl0rk-slot rejection diag
     int      _vpBlN;
     int      _vpProbeN;           // #102 pass2 full-scan throttle
     float    _vpCur[16];          // per-frame refresh (beginFrameVP)
@@ -1121,7 +1128,10 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
                 if (cTr < 0x100000000ULL || cTr > 0x800000000ULL) continue;
                 uint64_t nat = 0;
                 [mem read:cTr + OFF_MANAGED_CACHED_PTR to:&nat size:8];
-                if (nat > 0x100000000ULL && nat < 0x800000000ULL) camNat = nat;
+                if (nat > 0x100000000ULL && nat < 0x800000000ULL) {
+                    camNat = nat;
+                    _camTrM = cTr;   // #105: posExt walk → WORLD eye
+                }
             }
         }
     }
@@ -1379,6 +1389,16 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     CGPoint out = CGPointMake(-9999, -9999);
     if (!_camCalibrated || _posOffset <= 0) return out;
     FFVector3 eye = _camPos;
+    // #105: frozen eye (native m_LocalPosition is constant across
+    // matches — parent-driven transform) → rebuild the eye ON the
+    // camera axis behind the local head using live aim forward.
+    // Direction head→eye becomes exactly the aim forward, so angular
+    // projection stays correct even though the eye is synthetic.
+    if (_camEyeStale && _eyeFwdOK) {
+        eye.x = _localPos[0] - _eyeFwd[0] * 8.f;
+        eye.y = _localPos[1] + 1.6f - _eyeFwd[1] * 8.f;
+        eye.z = _localPos[2] - _eyeFwd[2] * 8.f;
+    }
     // target = local player head (camera always roughly looks at player in TPS)
     FFVector3 tgt = {_localPos[0], _localPos[1], _localPos[2]};
     tgt.y += 1.6f;
@@ -1548,6 +1568,10 @@ static BOOL FFVPish(const float *m) {
     uint32_t pref[] = {0xD8, 0xC0, 0x100, 0x110, 0x118, 0x120,
                        0x128, 0x130, 0x140, 0x150, 0x160, 0x180};
 
+    if (!_vpD8Logged && (nats[0] < 0x100000000ULL || nats[0] > 0x800000000ULL)) {
+        _vpD8Logged = YES;
+        [self log:@"VP p1: natA invalid (camMgr+0x18→+0x10 chain)"];
+    }
     for (int ni = 0; ni < 2; ni++) {
         if (nats[ni] < 0x100000000ULL || nats[ni] > 0x800000000ULL) continue;
         // pass1: preferred offsets (Fl0rk exact +0xD8 first)
@@ -1557,6 +1581,21 @@ static BOOL FFVPish(const float *m) {
             for (int i = 0; i < 16; i++) {
                 if (![mem readFloat:nats[ni] + pref[pi] + (uint64_t)i * 4
                                  to:&m[i]]) { ok = NO; break; }
+            }
+            // #105 one-shot: WHY did the Fl0rk slot (camMain+0xD8) fail?
+            if (ok && ni == 0 && pref[pi] == 0xD8 && !_vpD8Logged) {
+                _vpD8Logged = YES;
+                BOOL vpish = FFVPish(m);
+                float lx = _localPos[0], ly = _localPos[1] + 1.6f, lz = _localPos[2];
+                float w8 = m[3]*lx + m[7]*ly + m[11]*lz + m[15];
+                float sx8 = 0, sy8 = 0;
+                if (w8 >= 0.5f) {
+                    sx8 = _screenW*0.5f + (m[0]*lx+m[4]*ly+m[8]*lz+m[12])/w8*(_screenW*0.5f);
+                    sy8 = _screenH*0.5f - (m[1]*lx+m[5]*ly+m[9]*lz+m[13])/w8*(_screenH*0.5f);
+                }
+                [self log:[NSString stringWithFormat:
+                    @"VP p1 camMain+0xD8: vpish=%d w=%.1f s=(%.0f,%.0f) m=(%.2f,%.2f,%.2f,%.2f)",
+                    vpish, w8, sx8, sy8, m[0], m[5], m[11], m[15]]];
             }
             if (ok && !bl(nats[ni], pref[pi]) && usable(m)) {
                 _vpNat = nats[ni];
@@ -1631,6 +1670,26 @@ static BOOL FFVPish(const float *m) {
                    fabsf(sy - _screenH*0.5f) < _screenH*0.35f;
         }
     }
+    if (good) {
+        // #105: multi-point — a matrix that frames the local head but
+        // scatters the enemies (log: accepted → w2s=8) must not pass.
+        int tot = 0, on = 0;
+        for (FFPlayer *pp in [FFGame shared].players) {
+            if (!pp.alive) continue;
+            FFVector3 wp = pp.worldPos;
+            if (wp.x == 0 && wp.y == 0 && wp.z == 0) continue;
+            if (tot >= 3) break;
+            tot++;
+            float pw = m[3]*wp.x + m[7]*wp.y + m[11]*wp.z + m[15];
+            if (pw < 0.5f) continue;
+            float px = _screenW*0.5f + (m[0]*wp.x + m[4]*wp.y + m[8]*wp.z + m[12])/pw*(_screenW*0.5f);
+            float py = _screenH*0.5f - (m[1]*wp.x + m[5]*wp.y + m[9]*wp.z + m[13])/pw*(_screenH*0.5f);
+            if (isfinite(px) && isfinite(py) &&
+                px > -_screenW*0.3f && px < _screenW*1.3f &&
+                py > -_screenH*0.3f && py < _screenH*1.3f) on++;
+        }
+        if (tot >= 1 && on * 2 < tot) good = NO;
+    }
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     if (good) {
         memcpy(_vpCur, m, sizeof(_vpCur));
@@ -1662,6 +1721,75 @@ static BOOL FFVPish(const float *m) {
 }
 
 // ============================================================
+// #105 LIVE CAMERA EYE — best source first:
+//  (1) posExt WORLD walk of the managed camera transform (the native
+//      m_LocalPosition@0x58 is frozen across matches — the transform
+//      is parent-driven; only the hierarchy walk yields a live world
+//      position);
+//  (2) fallback: native +_camPosOff read (old behavior).
+// Detects a frozen eye (player moves ≥4 m in 2 s while the eye does
+// not) so project() switches to the axis-derived eye.
+// ============================================================
+- (void)refreshCamPos {
+    if (!_camCalibrated) return;
+    FFMemory *mem = [FFMemory shared];
+    FFVector3 w = {0, 0, 0};
+    if (_camTrM) w = [self posExt:_camTrM];
+    BOOL ok = isfinite(w.x) && isfinite(w.y) && isfinite(w.z) &&
+              w.y >= 1.f && w.y <= 2000.f &&
+              fabsf(w.x) <= 5000.f && fabsf(w.z) <= 5000.f;
+    if (!ok && _camNat && _camPosOff > 0) {
+        float c[3];
+        if ([mem read:_camNat + (uint64_t)_camPosOff to:c size:12] &&
+            isfinite(c[0]) && isfinite(c[1]) && isfinite(c[2]) &&
+            c[1] >= 1.f && c[1] <= 2000.f &&
+            fabsf(c[0]) <= 5000.f && fabsf(c[2]) <= 5000.f) {
+            w.x = c[0]; w.y = c[1]; w.z = c[2];
+            ok = YES;
+        }
+    }
+    if (!ok) return;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    // frozen-eye detection (2 s windows)
+    static float sLB[3] = {0, 0, 0}, sCB[3] = {0, 0, 0};
+    static CFAbsoluteTime sChk = 0;
+    if (sChk == 0) {
+        sChk = now;
+        sLB[0] = _localPos[0]; sLB[1] = _localPos[1]; sLB[2] = _localPos[2];
+        sCB[0] = w.x; sCB[1] = w.y; sCB[2] = w.z;
+    } else if (now - sChk > 2.0) {
+        float dx = _localPos[0] - sLB[0], dz = _localPos[2] - sLB[2];
+        float ex = w.x - sCB[0], ez = w.z - sCB[2];
+        float dl = sqrtf(dx * dx + dz * dz);
+        float dc = sqrtf(ex * ex + ez * ez);
+        if (dl > 4.f && dc < 0.75f) {
+            if (!_camEyeStale) [self log:@"cam eye FROZEN → derived eye (axis)"];
+            _camEyeStale = YES;
+        } else if (dc > 0.75f) {
+            _camEyeStale = NO;
+        }
+        sLB[0] = _localPos[0]; sLB[1] = _localPos[1]; sLB[2] = _localPos[2];
+        sCB[0] = w.x; sCB[1] = w.y; sCB[2] = w.z;
+        sChk = now;
+    }
+    // cam-moved log (8 s throttle — now actually fires with a live eye)
+    static float sCX = 1e9f, sCY = 1e9f, sCZ = 1e9f;
+    static CFAbsoluteTime sCLog = 0;
+    if (sCX < 1e8f &&
+        (fabsf(sCX - w.x) > 0.5f || fabsf(sCY - w.y) > 0.5f ||
+         fabsf(sCZ - w.z) > 0.5f)) {
+        if (now - sCLog > 8.0) {
+            sCLog = now;
+            [self log:[NSString stringWithFormat:
+                @"cam moved: (%.1f,%.1f,%.1f) → (%.1f,%.1f,%.1f)",
+                sCX, sCY, sCZ, w.x, w.y, w.z]];
+        }
+    }
+    sCX = w.x; sCY = w.y; sCZ = w.z;
+    _camPos = w;
+}
+
+// ============================================================
 // #98 PER-FRAME REFRESH — runs at60Hz from the ESP pump.
 // The scan timer only rebuilds the players array every0.5s, so boxes
 // jumped at2Hz ("ESP ko keo duoc toc do dich") and dead/removed enemies
@@ -1674,9 +1802,29 @@ static BOOL FFVPish(const float *m) {
 - (void)refreshFrame:(NSArray<FFPlayer *> *)players {
     FFMemory *mem = [FFMemory shared];
 
-    // #103: _localPos is OWNED by the scan thread (updatePlayers @2 Hz).
-    // Writing it here from the 60 Hz main-thread refresh raced the scan
-    // and could point lookAt at garbage → every box off-screen (mass blank).
+    // #105: live local pos + camera eye at RENDER rate. (#103 once
+    // moved localPos to scan-only — movement went janky: lookAt's
+    // target updated at 2 Hz while boxes drew at 60 Hz. Both writers
+    // only store validated non-zero values → concurrent writes safe.)
+    FFVector3 lp = [self readWorldPos:_localPlayer];
+    if (lp.x != 0 || lp.y != 0 || lp.z != 0) {
+        _localPos[0] = lp.x; _localPos[1] = lp.y; _localPos[2] = lp.z;
+    }
+    // camera forward from the local aim rotation — feeds the derived
+    // eye when the camera transform's world position is frozen.
+    if (_localPlayer) {
+        float q[4];
+        if ([mem read:_localPlayer + OFF_PLAYER_AIM_QUAT to:q size:16] &&
+            isfinite(q[0]) && isfinite(q[1]) && isfinite(q[2]) && isfinite(q[3]) &&
+            q[0]*q[0] + q[1]*q[1] + q[2]*q[2] + q[3]*q[3] > 0.25f) {
+            float qx = q[0], qy = q[1], qz = q[2], qw = q[3];
+            _eyeFwd[0] = 2.f * (qw * qy + qx * qz);
+            _eyeFwd[1] = 2.f * (qy * qz - qw * qx);
+            _eyeFwd[2] = 1.f - 2.f * (qx * qx + qy * qy);
+            _eyeFwdOK = YES;
+        }
+    }
+    [self refreshCamPos];
 
     for (FFPlayer *p in players) {
         if (!p.address || p.address == _localPlayer) continue;
@@ -1776,6 +1924,10 @@ static BOOL FFVPish(const float *m) {
             _camCalibrated = NO;
             _camNat = 0;
             _camPosOff = 0;
+            _camTrM = 0;
+            _camEyeStale = NO;
+            _eyeFwdOK = NO;
+            _vpD8Logged = NO;
             _posOffset = 0;
             _posOffY = 0;
             _posOffZ = 0;
@@ -1790,31 +1942,10 @@ static BOOL FFVPish(const float *m) {
         }
     }
 
-    // Per-tick camera refresh — the gameplay camera moves (run77 cam went
-    // lobby → aircraft). Read position at the calibrated camera offset.
-    if (_camCalibrated && _camNat && _camPosOff > 0) {
-        float c[3];
-        if ([mem read:_camNat + (uint64_t)_camPosOff to:c size:12] &&
-            isfinite(c[0]) && isfinite(c[1]) && isfinite(c[2]) &&
-            c[1] >= 1.f && c[1] <= 2000.f &&
-            fabsf(c[0]) <= 5000.f && fabsf(c[2]) <= 5000.f) {
-            static float sCX = 1e9f, sCY = 1e9f, sCZ = 1e9f;
-            static CFAbsoluteTime sCLog = 0;
-            if (sCX < 1e8f &&
-                (fabsf(sCX - c[0]) > 0.5f || fabsf(sCY - c[1]) > 0.5f ||
-                 fabsf(sCZ - c[2]) > 0.5f)) {
-                CFAbsoluteTime n2 = CFAbsoluteTimeGetCurrent();
-                if (n2 - sCLog > 8.0) {
-                    sCLog = n2;
-                    [self log:[NSString stringWithFormat:
-                        @"cam moved: (%.1f,%.1f,%.1f) → (%.1f,%.1f,%.1f)",
-                        sCX, sCY, sCZ, c[0], c[1], c[2]]];
-                }
-            }
-            sCX = c[0]; sCY = c[1]; sCZ = c[2];
-            _camPos.x = c[0]; _camPos.y = c[1]; _camPos.z = c[2];
-        }
-    }
+    // #105: camera eye now refreshed on the MAIN thread at 60 Hz from
+    // refreshFrame (refreshCamPos) — the scan-thread native read here
+    // was returning a FROZEN local position (identical across matches)
+    // and raced the live writer. Removed from this path on purpose.
 
     // Local player may not have been in the dict yet (late join) — retry
     if (_entityList && !_localPlayer) [self resolveLocal];
