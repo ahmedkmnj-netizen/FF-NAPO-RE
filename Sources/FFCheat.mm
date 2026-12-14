@@ -6,18 +6,6 @@
 #import "FFConfig.h"
 #import "FFOffsets.h"
 #import "FFAim.h"
-
-// The quaternion helpers live in FFAim.h. The CI toolchain has been observed
-// to import that header (the FFAimVec3 typedef and the @interface FFAim are
-// visible) yet report these four selectors as undeclared, so repeat them here
-// in a class extension. Redeclaring an existing method is legal and the
-// implementations stay in FFAim.mm.
-@interface FFAim (FFCheatQuaternionAPI)
-+ (float)angleBetween:(const float *)a target:(const float *)b;
-+ (void)quatFromDir:(FFAimVec3)dir pitchSign:(int)pitchSign out:(float *)out;
-+ (FFAimVec3)forwardFromQuat:(const float *)q;
-+ (void)slerpStep:(const float *)cur target:(float *)tgt maxStep:(float)maxStep out:(float *)out;
-@end
 #import <AVFoundation/AVFoundation.h>
 #include <math.h>
 #include <unistd.h>
@@ -327,7 +315,7 @@ static NSData *FFSilentWAVData(void) {
                     float ql = sqrtf(qc[0]*qc[0] + qc[1]*qc[1] + qc[2]*qc[2] + qc[3]*qc[3]);
                     if (ql > 0.5f && ql < 2.f) {
                         for (int i = 0; i < 4; i++) qc[i] /= ql;
-                        FFAimVec3 u = [[FFAim shared] forwardFromQuat:qc];
+                        FFAimVec3 u = [FFAim forwardFromQuat:qc];
                         // forwardFromQuat là nghịch đảo của
                         // quatFromDir(..., -1). Nếu nó trả về đúng hướng
                         // nhìn hiện tại (u.y cùng dấu vf.y) thì quaternion
@@ -462,7 +450,7 @@ static NSData *FFSilentWAVData(void) {
         if (fl < 0.5f) return;
         dir.x /= fl; dir.y /= fl; dir.z /= fl;
         float tq[4];
-        [[FFAim shared] quatFromDir:dir pitchSign:pitchSign out:tq];
+        [FFAim quatFromDir:dir pitchSign:pitchSign out:tq];
 
         FFMemory *mem = [FFMemory shared];
         uint64_t aimAddr = lp.address + OFF_PLAYER_AIM_QUAT;
@@ -486,8 +474,7 @@ static NSData *FFSilentWAVData(void) {
         if (dt < 1.f / 240.f) dt = 1.f / 240.f;
         if (dt > 1.f / 20.f) dt = 1.f / 20.f;
 
-        FFAim *aim = [FFAim shared];
-        float err = [aim angleBetween:cur target:tq];
+        float err = [FFAim angleBetween:cur target:tq];
         // "Smooth" = fraction of the remaining angle closed per tick
         // (1/3 with the default 3.0 — same as before the fix).
         float step = err / MAX(cfg.aimSmooth, 1.f);
@@ -500,7 +487,7 @@ static NSData *FFSilentWAVData(void) {
         if (err <= cfg.aimSnapDeg * 3.14159265358979f / 180.f)
             step = err + 0.0005f;
         float q[4];
-        [aim slerpStep:cur target:tq maxStep:step out:q];
+        [FFAim slerpStep:cur target:tq maxStep:step out:q];
 
         // ---- write + verify -------------------------------------------
         static uint64_t sAimAddr = 0;
