@@ -42,6 +42,14 @@
 // gets the aim-type int (0 = none).
 - (BOOL)readFireState:(int *)aimType;
 
+// #129 real bones for the aimbot: Player ITransformNode head@0x6D0 /
+// chest@0x6E0 / neck@0x6D8 → node+0x10 Transform → posExt world pos.
+// refreshBones fills p.bones (5 Hz from the aim tick); boneMapDiag
+// logs all 10 node heights (0x6B0..0x6F8) once/15 s to verify the
+// mapping against the live skeleton.
+- (void)refreshBones:(FFPlayer *)p;
+- (void)boneMapDiag:(FFPlayer *)p;
+
 // Get current match status
 - (int)matchStatus;
 

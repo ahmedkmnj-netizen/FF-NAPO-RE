@@ -59,7 +59,11 @@
     [self addSection:@"AIMBOT" atY:&y];
     [self addToggle:@"Enabled" get:^BOOL{ return cfg.aimEnabled; } set:^(BOOL v){ cfg.aimEnabled = v; } atY:&y];
     [self addToggle:@"Team Check" get:^BOOL{ return cfg.aimTeamCheck; } set:^(BOOL v){ cfg.aimTeamCheck = v; } atY:&y];
-    [self addSlider:@"FOV" min:5 max:60 value:cfg.aimFov onChange:^(float v){ cfg.aimFov = v; } atY:&y];
+    [self addCycle:@"Bone" labels:@[@"Head", @"Neck", @"Chest", @"Body"]
+             values:@[@0, @3, @1, @2]
+                get:^int{ return cfg.aimBone; }
+                set:^(int v){ cfg.aimBone = v; } atY:&y];
+    [self addSlider:@"FOV" min:10 max:60 value:cfg.aimFov onChange:^(float v){ cfg.aimFov = v; } atY:&y];
     [self addSlider:@"Smooth" min:1 max:10 value:cfg.aimSmooth onChange:^(float v){ cfg.aimSmooth = v; } atY:&y];
     
     // MISC section
@@ -117,6 +121,54 @@
     [_buttons addObject:btn];
     
     *y += btnH + spacing;
+}
+
+// #129 exclusive-choice row (bone part): tap cycles through labels
+- (void)addCycle:(NSString *)name labels:(NSArray<NSString *> *)labels
+           values:(NSArray<NSNumber *> *)values
+              get:(int(^)(void))get set:(void(^)(int))set
+             atY:(CGFloat *)y {
+    CGFloat btnH = 36;
+    CGFloat spacing = 6;
+    UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
+    btn.frame = CGRectMake(0, *y, _scrollView.frame.size.width, btnH);
+    int cur = get();
+    NSUInteger idx = 0;
+    for (NSUInteger i = 0; i < values.count; i++)
+        if (values[i].intValue == cur) { idx = i; break; }
+    NSString *title = [NSString stringWithFormat:@"  %@: %@", name, labels[idx]];
+    [btn setTitle:title forState:UIControlStateNormal];
+    btn.backgroundColor = [UIColor colorWithRed:0.25 green:0 blue:0.4 alpha:0.3];
+    [btn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    btn.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+    btn.layer.cornerRadius = 6;
+    objc_setAssociatedObject(btn, "cycName", name, OBJC_ASSOCIATION_COPY);
+    objc_setAssociatedObject(btn, "cycGet", get, OBJC_ASSOCIATION_COPY);
+    objc_setAssociatedObject(btn, "cycSet", set, OBJC_ASSOCIATION_COPY);
+    objc_setAssociatedObject(btn, "cycLabels", labels, OBJC_ASSOCIATION_RETAIN);
+    objc_setAssociatedObject(btn, "cycValues", values, OBJC_ASSOCIATION_RETAIN);
+    [btn addTarget:self action:@selector(cycleClicked:) forControlEvents:UIControlEventTouchUpInside];
+    [_scrollView addSubview:btn];
+    [_buttons addObject:btn];
+    *y += btnH + spacing;
+}
+
+- (void)cycleClicked:(UIButton *)sender {
+    NSString *name = objc_getAssociatedObject(sender, "cycName");
+    int(^get)(void) = objc_getAssociatedObject(sender, "cycGet");
+    void(^set)(int) = objc_getAssociatedObject(sender, "cycSet");
+    NSArray<NSString *> *labels = objc_getAssociatedObject(sender, "cycLabels");
+    NSArray<NSNumber *> *values = objc_getAssociatedObject(sender, "cycValues");
+    if (!get || !set || labels.count == 0 || values.count == 0) return;
+    int cur = get();
+    NSUInteger idx = 0;
+    for (NSUInteger i = 0; i < values.count; i++)
+        if (values[i].intValue == cur) { idx = i; break; }
+    NSUInteger next = (idx + 1) % values.count;
+    set(values[next].intValue);
+    NSString *title = [NSString stringWithFormat:@"  %@: %@",
+                       name ?: @"Option", labels[next]];
+    [sender setTitle:title forState:UIControlStateNormal];
 }
 
 - (void)addSlider:(NSString *)name min:(float)min max:(float)max value:(float)value onChange:(void(^)(float))onChange atY:(CGFloat *)y {

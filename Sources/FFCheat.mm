@@ -8,6 +8,9 @@
 #import <AVFoundation/AVFoundation.h>
 #include <math.h>
 #include <unistd.h>
+#include <stdatomic.h>
+// #129 shared serial ESP/aim queue (defined in FFOverlay.mm)
+dispatch_queue_t FFESPQueue(void);
 
 // Forward
 @interface FFOverlay : NSObject
@@ -167,7 +170,12 @@ static NSData *FFSilentWAVData(void) {
     if (!_running) return;
     FFConfig *cfg = [FFConfig shared];
     if (!cfg.aimEnabled) return;
-
+    // #129 ONE serial thread: aim runs on FFESPQueue alongside the ESP
+    // frame build; the main thread only paints. Drop the tick when the
+    // previous one is still queued — aim @30 Hz never piles up.
+    static atomic_int sAimBusy;
+    if (atomic_exchange(&sAimBusy, 1)) return;
+    dispatch_async(FFESPQueue(), ^{
     @autoreleasepool {
         FFGameReader *reader = [FFGameReader shared];
         NSArray<FFPlayer *> *players = [FFGame shared].players;
@@ -250,10 +258,39 @@ static NSData *FFSilentWAVData(void) {
             return;
         }
 
-        // Aim point: head / chest / body per config
+        // #129 bone mapping probe (rate-limited inside) — verifies the
+        // 0x6D0/0x6E0/0x6D8 head/chest/neck heights on the live body.
+        [reader boneMapDiag:best];
+
+        // #129 REAL BONES: refresh the target's bone cache at 5 Hz
+        // (aimTick 30 Hz / 6) and re-base by the live worldPos delta
+        // every tick — anatomically exact head/neck/chest with no extra
+        // reads per frame. Fallback = the old approx offsets.
+        static uint64_t sBoneAddr = 0;
+        static int sBonePhase = 0;
+        if (best.address != sBoneAddr || (sBonePhase++ % 6) == 0) {
+            [reader refreshBones:best];
+            sBoneAddr = best.address;
+        }
         FFVector3 tgt = best.headPos;
-        if (cfg.aimBone == 1) tgt = best.chestPos;
-        else if (cfg.aimBone == 2) tgt = best.worldPos;
+        int ab = cfg.aimBone;   // 0 head, 1 chest, 2 body, 3 neck
+        if (ab == 2) {
+            tgt = best.worldPos;
+        } else {
+            int bi = (ab == 1) ? 1 : (ab == 3) ? 2 : 0;
+            if (best.bones.ok[bi]) {
+                tgt.x = best.bones.pos[bi].x +
+                        (best.worldPos.x - best.bones.ref.x);
+                tgt.y = best.bones.pos[bi].y +
+                        (best.worldPos.y - best.bones.ref.y);
+                tgt.z = best.bones.pos[bi].z +
+                        (best.worldPos.z - best.bones.ref.z);
+            } else if (bi == 2) {
+                tgt = best.worldPos; tgt.y += 1.42f;   // neck approx
+            } else if (bi == 1) {
+                tgt = best.chestPos;                   // chest approx
+            }
+        }
 
         FFVector3 src = lp.headPos;   // eye level ≈ head
         float f[3] = {tgt.x - src.x, tgt.y - src.y, tgt.z - src.z};
@@ -291,8 +328,9 @@ static NSData *FFSilentWAVData(void) {
             if (tA - sAimLogAt > 2.0) {
                 sAimLogAt = tA;
                 if (h) h([NSString stringWithFormat:
-                    @"Aim lock: %dm off-center %.0fpx fov=%.0fpx yaw=%.0f",
-                    (int)fl, bestDist, fovPx, yaw * 180.f / 3.1415926f]);
+                    @"Aim lock: %dm off-center %.0fpx fov=%.0fpx yaw=%.0f f=%d a=%d",
+                    (int)fl, bestDist, fovPx, yaw * 180.f / 3.1415926f,
+                    trigFire, trigAim]);
             }
         } else {
             static CFAbsoluteTime sAimFailAt = 0;
@@ -305,6 +343,8 @@ static NSData *FFSilentWAVData(void) {
             NSLog(@"[Aim] write FAILED to 0x%llX", aimAddr);
         }
     }
+    atomic_store(&sAimBusy, 0);
+    });
 }
 
 @end

@@ -17,6 +17,19 @@ typedef struct {
     int      off;
 } FFPosCache;
 
+// #129 real bones for the aimbot — Player ITransformNode fields
+// (head@0x6D0, chest@0x6E0, neck@0x6D8) → node+0x10 Transform →
+// posExt world pos. tr: 0=unresolved, 1=resolved-miss, else ptr.
+// pos[] was captured with ref = worldPos at capture time; the aim
+// tick re-bases pos[] by the live worldPos delta every frame (pure
+// math, no reads) so a 5 Hz refresh still tracks strafing targets.
+typedef struct {
+    uint64_t  tr[3];
+    FFVector3 pos[3];
+    FFVector3 ref;
+    uint8_t   ok[3];
+} FFBoneCache;
+
 @interface FFPlayer : NSObject
 @property (nonatomic, assign) uint64_t address;
 @property (nonatomic, assign) int index;
@@ -33,6 +46,7 @@ typedef struct {
 @property (nonatomic, assign) int hpVarIdx;              // #100 PRI var idx of HP
 @property (nonatomic, assign) uint64_t priPool, priItems; // #100 cached for refresh
 @property (nonatomic, assign) FFPosCache posCache;         // #126
+@property (nonatomic, assign) FFBoneCache bones;           // #129 aim bones
 - (void)updateFromAddress:(uint64_t)addr;
 @end
 

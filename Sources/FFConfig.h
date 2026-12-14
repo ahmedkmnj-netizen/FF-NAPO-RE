@@ -24,7 +24,7 @@
 @property (nonatomic) float aimFov;
 @property (nonatomic) float aimSmooth;
 @property (nonatomic) BOOL aimTeamCheck;
-@property (nonatomic) int aimBone; // 0=head, 1=chest, 2=body
+@property (nonatomic) int aimBone; // 0=head, 1=chest, 2=body, 3=neck
 
 // MISC
 @property (nonatomic) BOOL noRecoil;

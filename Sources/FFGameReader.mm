@@ -1971,21 +1971,42 @@ static BOOL FFVPish(const float *m) {
     }
 }
 
-- (CGPoint)w2sX:(float)x y:(float)y z:(float)z {
-    // #109/#110: pose owns projection (incl. the 1.5 s hold) — VP only
-    // runs while the pose is truly unavailable (mirrored m0<0 windows).
-    if (![self poseUsable] && _vpOK && !_vpStale) {
-        float *m = _vpCur;
-        float w = m[3] * x + m[7] * y + m[11] * z + m[15];
-        if (w < 0.5f) { _projWhy = 5; return CGPointMake(-9999, -9999); }
-        float sx = _screenW * 0.5f +
-                   (m[0] * x + m[4] * y + m[8] * z + m[12]) / w * (_screenW * 0.5f);
-        float sy = _screenH * 0.5f -
-                   (m[1] * x + m[5] * y + m[9] * z + m[13]) / w * (_screenH * 0.5f);
-        return CGPointMake(sx, sy);
+// #129 VP projection extracted so w2sX can try BOTH sources per point.
+- (CGPoint)vpProjectX:(float)x y:(float)y z:(float)z {
+    if (!_vpOK || _vpStale) return CGPointMake(-9999, -9999);
+    float *m = _vpCur;
+    float w = m[3] * x + m[7] * y + m[11] * z + m[15];
+    if (w < 0.5f) { _projWhy = 5; return CGPointMake(-9999, -9999); }
+    float sx = _screenW * 0.5f +
+               (m[0] * x + m[4] * y + m[8] * z + m[12]) / w * (_screenW * 0.5f);
+    float sy = _screenH * 0.5f -
+               (m[1] * x + m[5] * y + m[9] * z + m[13]) / w * (_screenH * 0.5f);
+    if (!isfinite(sx) || !isfinite(sy)) {
+        _projWhy = 6;
+        return CGPointMake(-9999, -9999);
     }
+    return CGPointMake(sx, sy);
+}
+
+- (CGPoint)w2sX:(float)x y:(float)y z:(float)z {
+    // #129 DUAL-SOURCE (ADS-freeze fix): pose/lookAt and the VP matrix
+    // fail in different windows — scoped camera swap → pose z<0.5
+    // (why=2), probe gaps → VP stale — and the old single-source
+    // switch returned -9999 → blank frames → held boxes = "ESP đứng
+    // yên khi ngắm". Try the primary, then RESCUE with the other.
     FFVector3 p = {x, y, z};
-    return [self project:p];
+    if ([self poseUsable]) {
+        CGPoint r = [self project:p];
+        if (r.x > -9990.f) return r;
+        CGPoint v = [self vpProjectX:x y:y z:z];
+        if (v.x > -9990.f) return v;
+        return r;   // both dead — project's why code stays
+    }
+    if (_vpOK && !_vpStale) {
+        CGPoint v = [self vpProjectX:x y:y z:z];
+        if (v.x > -9990.f) return v;
+    }
+    return [self project:p];   // lookAt fallback (sets why on fail)
 }
 
 // ============================================================
@@ -2020,17 +2041,96 @@ static BOOL FFVPish(const float *m) {
     }
     if (!sFbKlass) return NO;
     FFMemory *mem = [FFMemory shared];
-    uint64_t sf = 0, scene = 0, cross = 0;
+    uint64_t sf = 0, scene = 0;
     [mem read:sFbKlass + OFF_KLASS_STATIC_FIELDS to:&sf size:8];
     if (sf < 0x100000000ULL || sf >= 0x800000000ULL) return NO;
     [mem read:sf + 0x10 to:&scene size:8];
     if (scene < 0x100000000ULL || scene >= 0x800000000ULL) return NO;
+    // #129 EXACT trigger buttons (the #128 m_CurAimType@0x15C read -1
+    // constantly — wrong field): UIInGameScene.m_FireController@0x758
+    // → UIHudButtonBaseController.IsButtonDown@0xA2 (fire held) and
+    // m_SightCtrl@0x8D8 → UIHudSightController.m_bSighting@0xB8 (ADS,
+    // scope open) + its IsButtonDown (aim button held pre-scope).
+    // Crosshair m_IsFiring@0x18A stays as a backup fire signal.
+    uint64_t fire = 0, sight = 0, cross = 0;
+    uint8_t fb = 0, sb = 0, sab = 0, cb = 0;
+    [mem read:scene + 0x758 to:&fire size:8];
+    if (fire > 0x100000000ULL && fire < 0x800000000ULL)
+        [mem readU8:fire + 0xA2 to:&fb];
+    [mem read:scene + 0x8D8 to:&sight size:8];
+    if (sight > 0x100000000ULL && sight < 0x800000000ULL) {
+        [mem readU8:sight + 0xB8 to:&sb];    // m_bSighting = ADS active
+        [mem readU8:sight + 0xA2 to:&sab];   // aim button held
+    }
     [mem read:scene + 0x740 to:&cross size:8];
-    if (cross < 0x100000000ULL || cross >= 0x800000000ULL) return NO;
-    uint8_t firing = 0;
-    [mem readU8:cross + 0x18A to:&firing];
-    if (aimType) [mem read:cross + 0x15C to:aimType size:4];
-    return firing != 0;
+    if (cross > 0x100000000ULL && cross < 0x800000000ULL)
+        [mem readU8:cross + 0x18A to:&cb];   // m_IsFiring backup
+    if (aimType) *aimType = (sb || sab) ? 1 : 0;
+    return (fb || cb) ? YES : NO;
+}
+
+// #129 resolve + refresh the aim target's bone cache. Transform ptrs
+// are cached on FFPlayer (tr: 0=unresolved, 1=miss); world pos is
+// re-read per call (5 Hz from the aim tick) with a sanity gate so a
+// bad node can never feed the aimbot garbage.
+- (void)refreshBones:(FFPlayer *)p {
+    if (!p.address) return;
+    static const uint64_t kBoneField[3] = {0x6D0, 0x6E0, 0x6D8}; // head, chest, neck
+    FFMemory *mem = [FFMemory shared];
+    // struct property returns a COPY — mutate a local, write back once
+    FFBoneCache bc = p.bones;
+    for (int i = 0; i < 3; i++) {
+        if (bc.tr[i] == 1) { bc.ok[i] = 0; continue; }  // known miss
+        if (bc.tr[i] == 0) {
+            uint64_t node = 0, tr = 0;
+            if (![mem read:p.address + kBoneField[i] to:&node size:8] ||
+                node < 0x100000000ULL || node >= 0x800000000ULL ||
+                ![mem read:node + 0x10 to:&tr size:8] ||
+                tr < 0x100000000ULL || tr >= 0x800000000ULL) {
+                bc.tr[i] = 1; bc.ok[i] = 0; continue;
+            }
+            bc.tr[i] = tr;
+        }
+        FFVector3 w = {0, 0, 0};
+        if ([self posExtFull:bc.tr[i] pos:&w rot:NULL] &&
+            isfinite(w.x) && isfinite(w.y) && isfinite(w.z) &&
+            fabsf(w.y - p.worldPos.y) < 3.0f) {   // bone near the body
+            bc.pos[i] = w;
+            bc.ok[i] = 1;
+        } else {
+            bc.ok[i] = 0;
+        }
+    }
+    bc.ref = p.worldPos;
+    p.bones = bc;
+}
+
+// #129 bone mapping probe — heights of ALL 10 ITransformNode fields
+// (0x6B0..0x6F8) relative to the feet, once per 15 s while locking.
+// head must read ≈+1.6, neck ≈+1.4, chest ≈+1.15; anything else
+// means the guessed chest/neck fields move in the next batch.
+- (void)boneMapDiag:(FFPlayer *)p {
+    static CFAbsoluteTime sBmAt = 0;
+    CFAbsoluteTime t = CFAbsoluteTimeGetCurrent();
+    if (t - sBmAt < 15.0) return;
+    sBmAt = t;
+    if (!p.address) return;
+    FFMemory *mem = [FFMemory shared];
+    NSMutableString *s = [NSMutableString stringWithString:@"boneMap:"];
+    for (uint64_t off = 0x6B0; off <= 0x6F8; off += 8) {
+        uint64_t node = 0, tr = 0;
+        float h = 999.f;
+        if ([mem read:p.address + off to:&node size:8] &&
+            node > 0x100000000ULL && node < 0x800000000ULL &&
+            [mem read:node + 0x10 to:&tr size:8] &&
+            tr > 0x100000000ULL && tr < 0x800000000ULL) {
+            FFVector3 w = {0, 0, 0};
+            if ([self posExtFull:tr pos:&w rot:NULL] && isfinite(w.y))
+                h = w.y - p.worldPos.y;
+        }
+        [s appendFormat:@" %llX=%.2f", (unsigned long long)off, h];
+    }
+    [self log:s];
 }
 
 - (void)refreshCamPos {

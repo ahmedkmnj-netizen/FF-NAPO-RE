@@ -21,6 +21,19 @@ static void FFOLog(NSString *msg) {
     else NSLog(@"%@", msg);
 }
 
+// #129 ONE serial thread: update_data (ALL memory reads + w2s math)
+// and the aim tick share this queue; the main thread only paints the
+// swapped snapshot. Timer-on-serial-queue coalesces missed ticks
+// naturally — the pump can never pile up.
+dispatch_queue_t FFESPQueue(void) {
+    static dispatch_queue_t q;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        q = dispatch_queue_create("napo.esp.frame", DISPATCH_QUEUE_SERIAL);
+    });
+    return q;
+}
+
 // ============================================================
 // Fl0rk ESP structure (esp/drawing_view/esp.mm):
 //   ESPBox → NSValue array → CALayer pool, dual CADisplayLink
@@ -55,7 +68,7 @@ typedef struct {
         // #97 single 60 Hz pump (CADisplayLink throttles when the app is
         // backgrounded → choppy ESP; GCD timers keep firing with audio bg).
         _pump = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
-                                        dispatch_get_main_queue());
+                                        FFESPQueue());   // #129 off main
         dispatch_source_set_timer(_pump, dispatch_time(DISPATCH_TIME_NOW, 0),
                                   NSEC_PER_SEC / 60, NSEC_PER_SEC / 240);
         __weak FFESPView *wself = self;
@@ -81,6 +94,16 @@ typedef struct {
 - (void)setBoxes:(NSArray<NSValue *> *)boxes {
     _boxesData = [boxes copy];
     [self setNeedsDisplay];   // #99 single drawRect pass (no layer pools)
+}
+
+// #129 called on MAIN from FFESPQueue: swap the built snapshot, then
+// repaint. drawRect keeps reading main-thread-owned ivars only — the
+// bg queue never touches UIKit beyond this handoff.
+- (void)applyFramePlayers:(NSArray<FFPlayer *> *)players
+                   boxes:(NSArray<NSValue *> *)boxes {
+    _boxPlayers = players;
+    _boxesData = [boxes copy];
+    [self setNeedsDisplay];
 }
 
 // ---- #99 SINGLE-STREAM RENDER: box + snapline + HP + name + FOV in ONE
@@ -234,10 +257,11 @@ typedef struct {
         [reader refreshFrame:players];   // #98 positions/HP/death @60Hz
         for (FFPlayer *p in players) {
             if (!p.alive) continue;
-            // #128: teammates are DRAWN (blue box) — the outright skip
-            // above left users with "ESP lỗi cả đồng đội". Flags now
-            // decode correctly (UTF-16 TeamColorStr); allMateFrame still
-            // guards FFA/training where everyone shares one color.
+            // #129 NO teammate ESP (user: "xoá esp đồng đội, ko esp
+            // đồng đội"). Flags decode correctly (UTF-16 TeamColorStr)
+            // so this hides exactly the squad; allMateFrame still shows
+            // everyone when colors are indistinguishable (FFA/training).
+            if (p.isTeammate && !allMateFrame) continue;
             // W2S: Fl0rk VP matrix when available, else our lookAt project:
             CGPoint h = [reader w2sX:p.headPos.x y:p.headPos.y z:p.headPos.z];
             CGPoint f = [reader w2sX:p.worldPos.x y:p.worldPos.y z:p.worldPos.z];
@@ -386,8 +410,14 @@ typedef struct {
         sPerfRc = rc;
     }
 
-    _boxPlayers = renderPlayers;
-    [self setBoxes:renderBoxes];
+    // #129 hand the snapshot to the MAIN thread for painting only —
+    // this whole method now runs on FFESPQueue (reads never touch main).
+    NSArray<FFPlayer *> *rp = renderPlayers;
+    NSArray<NSValue *>  *rb = renderBoxes;
+    __weak FFESPView *ws = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [ws applyFramePlayers:rp boxes:rb];
+    });
 }
 
 - (void)dealloc {

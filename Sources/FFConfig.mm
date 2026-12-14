@@ -34,7 +34,9 @@
     
     // AIM defaults
     _aimEnabled = NO;
-    _aimFov = 15.0f;
+    _aimFov = 25.0f;   // #129 wider assist cone — 15° (or an old 5°
+                       // save = 23px circle) only locked when the
+                       // crosshair was already on target = "aimlock"
     _aimSmooth = 3.0f;
     _aimTeamCheck = YES;
     _aimBone = 0; // head
@@ -93,6 +95,7 @@
     // AIM
     if ([ud objectForKey:@"aimEnabled"]) _aimEnabled = [ud boolForKey:@"aimEnabled"];
     if ([ud objectForKey:@"aimFov"]) _aimFov = [ud floatForKey:@"aimFov"];
+    if (_aimFov < 10.f) _aimFov = 25.f;   // #129 migrate too-tight saves
     if ([ud objectForKey:@"aimSmooth"]) _aimSmooth = [ud floatForKey:@"aimSmooth"];
     if ([ud objectForKey:@"aimTeamCheck"]) _aimTeamCheck = [ud boolForKey:@"aimTeamCheck"];
     if ([ud objectForKey:@"aimBone"]) _aimBone = [ud integerForKey:@"aimBone"];
