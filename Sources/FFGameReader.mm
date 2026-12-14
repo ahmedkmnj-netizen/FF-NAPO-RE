@@ -93,6 +93,7 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
     BOOL     _adsActive;          // ADS/scope state (beginFrameVP)
     float    _adsZ;               // scope zoom factor for project()
     float    _vpHipM5;            // hip-fire row-1-norm (focal) baseline
+    float    _tanH;               // #133 live tanHalf for project()
 }
 
 + (instancetype)shared {
@@ -1605,6 +1606,16 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
         // a matrix). Wrong pose → aim-quat fallback below THIS frame
         // instead of mass-failing w2s for every player (blank
         // w2s=15 off=0 — near players "not drawn").
+        // #133 div guard (viewDiag): the 16:52 log showed pose/quat
+        // divergence spikes to 73° right when blanks (why=2) hit —
+        // the crosshair (aim quat) is the truth; a pose that far off
+        // must not project this frame.
+        if (_eyeFwdOK) {
+            float d2 = f.x * _eyeFwd[0] + f.y * _eyeFwd[1] + f.z * _eyeFwd[2];
+            if (d2 > 1.f) d2 = 1.f;
+            if (d2 < -1.f) d2 = -1.f;
+            if (acosf(d2) * 57.2958f > 25.f) { usePose = NO; _projWhy = 7; }
+        }
         BOOL centerOK = NO;
         {
             float lz = (_localPos[0] - eye.x) * f.x +
@@ -1695,8 +1706,10 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     float z = vx * f.x + vy * f.y + vz * f.z;   // depth (must be > 0)
     if (z < 0.5f) { _projWhy = 2; return out; }  // behind / too close
 
-    const float fovYDeg = 65.f;
-    float tanHalf = tanf(fovYDeg * 3.14159265f / 360.f);
+    // #133 live focal from the accepted matrix (beginFrameVP);
+    // the fixed 65° guess only until the first good matrix.
+    float tanHalf = (_tanH > 0.35f && _tanH < 0.85f) ? _tanH
+                    : tanf(65.f * 3.14159265f / 360.f);
     float aspect = _screenW / _screenH;
     float ndcX = (x / z) / (tanHalf * aspect);
     float ndcY = (y / z) / tanHalf;
@@ -1925,6 +1938,7 @@ static BOOL FFVPish(const float *m) {
     if ((adsNow ? YES : NO) != _adsActive) {
         _adsActive = adsNow ? YES : NO;
         _vpHipM5 = 0; _vpStaleAt = 0; _vpNextProbe = 0;
+        _tanH = 0;   // #133 re-adopt focal immediately next frame
     }
     if (!_adsActive) _adsZ = 1.f;
     else if (!_vpOK) _adsZ = 1.5f;
@@ -1955,9 +1969,25 @@ static BOOL FFVPish(const float *m) {
         if (_adsActive) {
             float base = (_vpHipM5 > 0.3f) ? _vpHipM5 : 1.73f;
             float zm = r1 / base;
-            _adsZ = (zm > 1.12f && zm < 3.5f) ? zm : 1.5f;
+            // #133 lookAt now tracks the matrix focal live (below) —
+            // a matrix WITH zoom is already applied via _tanH
+            // (zs stays 1, no double zoom); matrix WITHOUT zoom →
+            // 1.5x screen guess.
+            _adsZ = (zm > 1.08f && zm < 3.5f) ? 1.f : 1.5f;
         } else if (r1 > 0.3f && r1 < 6.f) {
             _vpHipM5 = r1;
+        }
+        // #133 live focal → project() tanHalf (was a fixed 65° guess;
+        // the 16:52 log showed m5=1.50..2.14 — a fixed tanHalf is a
+        // radial box error AND breaks matrix-vs-lookAt agreement →
+        // the 7x "VP dropped" cycle). Clamp = fov 40..77°, EMA 0.25
+        // rejects single-frame transients.
+        if (r1 > 1.25f && r1 < 2.9f) {
+            float th = 1.f / r1;
+            if (th < 0.36f) th = 0.36f;
+            if (th > 0.78f) th = 0.78f;
+            if (_tanH <= 0.f) _tanH = th;
+            else _tanH += (th - _tanH) * 0.25f;
         }
     }
     // #103: VALIDATE EVERY FRAME, not just at accept — the game slot can
@@ -2117,7 +2147,20 @@ static BOOL FFVPish(const float *m) {
     if (cross > 0x100000000ULL && cross < 0x800000000ULL)
         [mem readU8:cross + 0x18A to:&cb];   // m_IsFiring backup
     if (aimType) *aimType = (sb || sab) ? 1 : 0;
-    return (fb || cb) ? YES : NO;
+    BOOL fired = (fb || cb) ? YES : NO;
+    // #133 raw trigger sources (5 s) — the 16:52 log had ZERO aim
+    // lock / adsEdge lines for 3.5 min; next log must show whether
+    // the game reports ANY button state when the user actually
+    // shoots (distinguishes "never fired" from "detection dead").
+    static CFAbsoluteTime sFdAt = 0;
+    CFAbsoluteTime tFd = CFAbsoluteTimeGetCurrent();
+    if (tFd - sFdAt > 5.0) {
+        sFdAt = tFd;
+        [self log:[NSString stringWithFormat:
+            @"fireDiag: fb=%d sb=%d sab=%d cb=%d → fire=%d ads=%d",
+            fb, sb, sab, cb, fired ? 1 : 0, (sb || sab) ? 1 : 0]];
+    }
+    return fired;
 }
 
 // #131 ADS/scope edge — the game can swap the CAMERA TRANSFORM when
@@ -2439,8 +2482,8 @@ int FFRosterDeadForEntity(uint64_t addr);
             div = acosf(d) * 57.2958f;
         }
         [self log:[NSString stringWithFormat:
-            @"viewDiag: ads=%d Z=%.2f div=%.0f pose=%d quat=%d eye=(%.0f,%.0f,%.0f)",
-            _adsActive ? 1 : 0, _adsZ, div,
+            @"viewDiag: ads=%d Z=%.2f th=%.2f div=%.0f pose=%d quat=%d eye=(%.0f,%.0f,%.0f)",
+            _adsActive ? 1 : 0, _adsZ, _tanH, div,
             _camPoseOK ? 1 : 0, _eyeFwdOK ? 1 : 0,
             _camPos.x, _camPos.y, _camPos.z]];
     }
