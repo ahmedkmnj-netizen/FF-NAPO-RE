@@ -6,6 +6,18 @@
 #import "FFConfig.h"
 #import "FFOffsets.h"
 #import "FFAim.h"
+
+// The quaternion helpers live in FFAim.h. The CI toolchain has been observed
+// to import that header (the FFAimVec3 typedef and the @interface FFAim are
+// visible) yet report these four selectors as undeclared, so repeat them here
+// in a class extension. Redeclaring an existing method is legal and the
+// implementations stay in FFAim.mm.
+@interface FFAim (FFCheatQuaternionAPI)
++ (float)angleBetween:(const float *)a target:(const float *)b;
++ (void)quatFromDir:(FFAimVec3)dir pitchSign:(int)pitchSign out:(float *)out;
++ (FFAimVec3)forwardFromQuat:(const float *)q;
++ (void)slerpStep:(const float *)cur target:(float *)tgt maxStep:(float)maxStep out:(float *)out;
+@end
 #import <AVFoundation/AVFoundation.h>
 #include <math.h>
 #include <unistd.h>
@@ -450,7 +462,7 @@ static NSData *FFSilentWAVData(void) {
         if (fl < 0.5f) return;
         dir.x /= fl; dir.y /= fl; dir.z /= fl;
         float tq[4];
-        [FFAim shared].quatFromDir:dir pitchSign:pitchSign out:tq];
+        [[FFAim shared] quatFromDir:dir pitchSign:pitchSign out:tq];
 
         FFMemory *mem = [FFMemory shared];
         uint64_t aimAddr = lp.address + OFF_PLAYER_AIM_QUAT;

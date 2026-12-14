@@ -246,19 +246,19 @@ static uint64_t FFESPBoxHash(FFESPFrame *f, NSArray<FFPlayer *> *players) {
 
     if (_frontCount == 0) return;
 
-    CGPathRef red  = CGPathCreateMutable();   // enemy boxes + snaplines
-    CGPathRef blue = CGPathCreateMutable();   // teammate boxes
-    CGPathRef hpBg = CGPathCreateMutable();
-    CGPathRef hpG  = CGPathCreateMutable();
-    CGPathRef hpY  = CGPathCreateMutable();
-    CGPathRef hpR  = CGPathCreateMutable();
+    CGMutablePathRef red  = CGPathCreateMutable();   // enemy boxes + snaplines
+    CGMutablePathRef blue = CGPathCreateMutable();   // teammate boxes
+    CGMutablePathRef hpBg = CGPathCreateMutable();
+    CGMutablePathRef hpG  = CGPathCreateMutable();
+    CGMutablePathRef hpY  = CGPathCreateMutable();
+    CGMutablePathRef hpR  = CGPathCreateMutable();
 
     for (NSUInteger i = 0; i < _frontCount; i++) {
         FFESPBox b = _frontBoxes[i];
         if (b.width < 0.5f || b.height < 0.5f) continue;
         FFPlayer *p = (i < _frontPlayers.count) ? _frontPlayers[i] : nil;
 
-        CGPathRef body = b.mate ? blue : red;
+        CGMutablePathRef body = b.mate ? blue : red;
         CGPathAddRoundedRect(body, NULL,
             CGRectMake(b.x, b.y, b.width, b.height), 3.f, 3.f);
 
@@ -274,22 +274,33 @@ static uint64_t FFESPBoxHash(FFESPFrame *f, NSArray<FFPlayer *> *players) {
             CGPathAddRect(hpBg, NULL, CGRectMake(bx, b.y, bw, b.height));
             CGFloat fh = b.height * b.hpPct;
             if (fh < 0.5f) fh = 0.5f;
-            CGPathRef fill = (b.hpPct > 0.5f) ? hpG : ((b.hpPct > 0.25f) ? hpY : hpR);
+            CGMutablePathRef fill = (b.hpPct > 0.5f) ? hpG : ((b.hpPct > 0.25f) ? hpY : hpR);
             CGPathAddRect(fill, NULL, CGRectMake(bx, b.y + b.height - fh, bw, fh));
         }
     }
 
+    // CGContextFillPath/StrokePath act on the *current* path: each CGPath
+    // has to be added before it is painted (there is no (ctx, path) variant).
     [[UIColor colorWithWhite:0 alpha:0.5] setFill];
-    CGContextFillPath(ctx, hpBg);
-    [[UIColor greenColor] setFill];   CGContextFillPath(ctx, hpG);
-    [[UIColor yellowColor] setFill];  CGContextFillPath(ctx, hpY);
-    [[UIColor redColor] setFill];     CGContextFillPath(ctx, hpR);
+    CGContextAddPath(ctx, hpBg);
+    CGContextFillPath(ctx);
+    [[UIColor greenColor] setFill];
+    CGContextAddPath(ctx, hpG);
+    CGContextFillPath(ctx);
+    [[UIColor yellowColor] setFill];
+    CGContextAddPath(ctx, hpY);
+    CGContextFillPath(ctx);
+    [[UIColor redColor] setFill];
+    CGContextAddPath(ctx, hpR);
+    CGContextFillPath(ctx);
 
     [[UIColor colorWithRed:1 green:0 blue:0 alpha:0.85] setStroke];
     CGContextSetLineWidth(ctx, 2.0);
-    CGContextStrokePath(ctx, red);
+    CGContextAddPath(ctx, red);
+    CGContextStrokePath(ctx);
     [[UIColor colorWithRed:0 green:0.45 blue:1 alpha:0.85] setStroke];
-    CGContextStrokePath(ctx, blue);
+    CGContextAddPath(ctx, blue);
+    CGContextStrokePath(ctx);
 
     CGPathRelease(red);
     CGPathRelease(blue);
