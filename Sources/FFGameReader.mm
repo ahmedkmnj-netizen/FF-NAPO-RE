@@ -88,6 +88,11 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
     int      _vpBlN;
     int      _vpProbeN;           // #102 pass2 full-scan throttle
     float    _vpCur[16];          // per-frame refresh (beginFrameVP)
+    // #132 ADS/scope view self-adjustment ("xem local đang nhìn về
+    // đâu từ đó tự điều chỉnh vẽ esp")
+    BOOL     _adsActive;          // ADS/scope state (beginFrameVP)
+    float    _adsZ;               // scope zoom factor for project()
+    float    _vpHipM5;            // hip-fire row-1-norm (focal) baseline
 }
 
 + (instancetype)shared {
@@ -1574,7 +1579,10 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     if (!_camCalibrated || _posOffset <= 0) { _projWhy = 1; return out; }
     FFVector3 eye = _camPos;
     FFVector3 f = {0, 0, 0}, sv = {0, 0, 0}, u = {0, 0, 0};
-    BOOL usePose = [self poseUsable];
+    // #132 while ADS/scope the LOCAL AIM QUAT is the true look dir —
+    // rotating inside the scope must track the scope, not a stale
+    // pre-scope pose ("xoay tầm nhìn trong scope bị lệch").
+    BOOL usePose = [self poseUsable] && !(_adsActive && _eyeFwdOK);
     if (usePose) {
         // #107 PRIMARY: full camera pose — basis from the camera
         // transform's world rotation composed up its hierarchy (the
@@ -1624,9 +1632,16 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     // player → blank w2s=15 off=0 with near players "missing". The
     // aim quat IS the camera/crosshair direction — use it directly.
     if (_eyeFwdOK) {
+        if (_adsActive &&
+            (fabsf(_camPos.x) > 0.01f || fabsf(_camPos.z) > 0.01f)) {
+            // #132 scope: live camera eye + aim-quat fwd = exact
+            // "local đang nhìn về đâu" projection.
+            eye = _camPos;
+        } else {
         eye.x = _localPos[0] - _eyeFwd[0] * 8.f;
         eye.y = _localPos[1] + 1.6f - _eyeFwd[1] * 8.f;
         eye.z = _localPos[2] - _eyeFwd[2] * 8.f;
+        }
         static BOOL sFwdLog = NO;
         if (!sFwdLog) {
             sFwdLog = YES;
@@ -1689,8 +1704,11 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
         _projWhy = 8;
         return out;
     }
-    out.x = (ndcX + 1.f) * 0.5f * _screenW;
-    out.y = (1.f - ndcY) * 0.5f * _screenH;
+    // #132 scope zoom: scale offset-from-center by _adsZ (exact for
+    // a focal change; the center stays put). Hip fire = 1.
+    float zs = _adsActive ? _adsZ : 1.f;
+    out.x = (ndcX * zs + 1.f) * 0.5f * _screenW;
+    out.y = (1.f - ndcY * zs) * 0.5f * _screenH;
     return out;
 }
 
@@ -1900,6 +1918,16 @@ static BOOL FFVPish(const float *m) {
 }
 
 - (void)beginFrameVP {
+    // #132 ADS edge + scope zoom (aim-tick rate: idle ≥1 Hz, active
+    // 30 Hz) — projection needs the state BEFORE any w2s this tick.
+    int adsNow = 0;
+    [self readFireState:&adsNow];
+    if ((adsNow ? YES : NO) != _adsActive) {
+        _adsActive = adsNow ? YES : NO;
+        _vpHipM5 = 0; _vpStaleAt = 0; _vpNextProbe = 0;
+    }
+    if (!_adsActive) _adsZ = 1.f;
+    else if (!_vpOK) _adsZ = 1.5f;
     if (!_vpOK) {
         // Lazy probe: needs a resolved local pos for the center-check;
         // #130 retry every 0.5 s (was 5 s — the gap after dropVP WAS
@@ -1919,6 +1947,19 @@ static BOOL FFVPish(const float *m) {
         if (![mem readFloat:_vpNat + _vpOff + (uint64_t)i * 4 to:&m[i]]) { ok = NO; break; }
     }
     if (!ok) return;   // transient read fail → keep last matrix (old behavior)
+    // #132 zoom: row-1 norm ≈ y-focal (all focal rows scale with FOV).
+    // Hip baseline captured live; scoped ratio → _adsZ. A matrix that
+    // does NOT carry the zoom (ratio≈1) →1.5× FF-scope guess.
+    {
+        float r1 = sqrtf(m[1] * m[1] + m[5] * m[5] + m[9] * m[9]);
+        if (_adsActive) {
+            float base = (_vpHipM5 > 0.3f) ? _vpHipM5 : 1.73f;
+            float zm = r1 / base;
+            _adsZ = (zm > 1.12f && zm < 3.5f) ? zm : 1.5f;
+        } else if (r1 > 0.3f && r1 < 6.f) {
+            _vpHipM5 = r1;
+        }
+    }
     // #103: VALIDATE EVERY FRAME, not just at accept — the game slot can
     // turn into scratch data mid-match (log: accepted m15=27.9 → all
     // boxes blanked 1 s later). Garbage → lookAt this frame; if it never
@@ -1972,7 +2013,10 @@ static BOOL FFVPish(const float *m) {
     }
     _vpStale = YES;
     if (_vpStaleAt == 0) _vpStaleAt = now;
-    else if (now - _vpStaleAt > 2.0) {
+    // #132 never blacklist mid-scope — matrix-vs-lookAt agreement
+    // legitimately fails while FOV changes; keep the (zoom-corrected)
+    // lookAt path — the ADS edge resets staleness for re-validation.
+    else if (now - _vpStaleAt > 2.0 && !_adsActive) {
         _vpStaleAt = 0;
         [self dropVP];
     }
@@ -2197,14 +2241,50 @@ static BOOL FFVPish(const float *m) {
         }
         [s appendFormat:@" %llX=%.2f", (unsigned long long)off, h];
     }
-    // #131 node+tr ptrs: heights alone can't tell a bad
-    // node ptr from a root-walk — print the 0x6D0 chain.
+    // #131/#132 node ptrs + chain dump: identical node ptrs across
+    // 0x6B0-0x6F8 → the fields wrap ONE transform (not per-bone) →
+    // bone approach via +0x10 is dead; chain dump shows WHERE the
+    // posExt walk lands (entry/parent local pos).
+    NSMutableString *ns = [NSMutableString stringWithString:@"boneN:"];
+    for (uint64_t off = 0x6B0; off <= 0x6F8; off += 8) {
+        uint64_t nd = 0;
+        [mem read:p.address + off to:&nd size:8];
+        [ns appendFormat:@" %llX=%llX", (unsigned long long)off, nd];
+    }
     uint64_t n6 = 0, t6 = 0;
     [mem read:p.address + 0x6D0 to:&n6 size:8];
     if (n6 > 0x100000000ULL && n6 < 0x800000000ULL)
         [mem read:n6 + 0x10 to:&t6 size:8];
     [self log:[NSString stringWithFormat:
         @"%@[6D0 n=0x%llX tr=0x%llX]", s, n6, t6]];
+    [self log:ns];
+    uint64_t nat6 = 0, mtx6 = 0, lst6 = 0, ids6 = 0;
+    uint32_t idx6 = 0;
+    int32_t par6 = -1;
+    float e0[4] = {0, 0, 0, 0}, pe[4] = {0, 0, 0, 0};
+    if (t6 > 0x100000000ULL && t6 < 0x800000000ULL) {
+        [mem read:t6 + OFF_MANAGED_CACHED_PTR to:&nat6 size:8];
+        if (nat6 > 0x100000000ULL && nat6 < 0x800000000ULL) {
+            [mem read:nat6 + 0x38 to:&mtx6 size:8];
+            [mem read:nat6 + 0x40 to:&idx6 size:4];
+            if (mtx6 > 0x100000000ULL && mtx6 < 0x800000000ULL) {
+                [mem read:mtx6 + 0x18 to:&lst6 size:8];
+                [mem read:mtx6 + 0x20 to:&ids6 size:8];
+                if (lst6 > 0x100000000ULL && ids6 > 0x100000000ULL &&
+                    idx6 < 100000) {
+                    [mem read:lst6 + 48ULL * idx6 to:e0 size:16];
+                    [mem read:ids6 + 4ULL * idx6 to:&par6 size:4];
+                    if (par6 >= 0 && par6 < 100000)
+                        [mem read:lst6 + 48ULL * par6 to:pe size:16];
+                }
+            }
+        }
+    }
+    [self log:[NSString stringWithFormat:
+        @"boneCh: nat=0x%llX mtx=0x%llX idx=%u e0=(%.2f,%.2f,%.2f) "
+        @"par=%d pe=(%.2f,%.2f,%.2f)",
+        nat6, mtx6, idx6, e0[0], e0[1], e0[2],
+        par6, pe[0], pe[1], pe[2]]];
 }
 
 - (void)refreshCamPos {
@@ -2340,6 +2420,30 @@ int FFRosterDeadForEntity(uint64_t addr);
         }
     }
     [self refreshCamPos];
+
+    // #132 view source diag (2 s): where local is looking + zoom.
+    // div = angle between camera pose fwd and aim-quat fwd.
+    static CFAbsoluteTime sVdAt = 0;
+    CFAbsoluteTime tVd = CFAbsoluteTimeGetCurrent();
+    if (tVd - sVdAt > 2.0) {
+        sVdAt = tVd;
+        float div = -1.f;
+        if (_camPoseOK && _eyeFwdOK) {
+            float qx = _camQ[0], qy = _camQ[1], qz = _camQ[2], qw = _camQ[3];
+            float pf0 = 2.f * (qw * qy + qx * qz);
+            float pf1 = 2.f * (qy * qz - qw * qx);
+            float pf2 = 1.f - 2.f * (qx * qx + qy * qy);
+            float d = pf0 * _eyeFwd[0] + pf1 * _eyeFwd[1] + pf2 * _eyeFwd[2];
+            if (d > 1.f) d = 1.f;
+            if (d < -1.f) d = -1.f;
+            div = acosf(d) * 57.2958f;
+        }
+        [self log:[NSString stringWithFormat:
+            @"viewDiag: ads=%d Z=%.2f div=%.0f pose=%d quat=%d eye=(%.0f,%.0f,%.0f)",
+            _adsActive ? 1 : 0, _adsZ, div,
+            _camPoseOK ? 1 : 0, _eyeFwdOK ? 1 : 0,
+            _camPos.x, _camPos.y, _camPos.z]];
+    }
 
     // #126: remote positions refresh at 30 Hz (every other frame) —
     // camera eye/quat stay at 60 Hz so projection tracks the view.

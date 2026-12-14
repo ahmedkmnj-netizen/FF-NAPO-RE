@@ -227,6 +227,11 @@ static NSData *FFSilentWAVData(void) {
 
         FFPlayer *best = nil;
         float bestDist = 1e9f;
+        float bestWorld = 1e9f;
+        // #132 sticky near-first lock (applied after the loop)
+        static uint64_t sAimLockAd = 0;
+        FFPlayer *lockP = nil;
+        float lockDist = 1e9f, lockWorld = 1e9f;
         // #100 SAME formula as the on-screen FOV circle ((aimFov/90)*short
         // side): the old H/2-based radius was HALF the drawn circle → the
         // user aimed inside the circle and still got no lock ("aimbot
@@ -252,8 +257,27 @@ static NSData *FFSilentWAVData(void) {
             float dy = (float)hs.y - (float)screenCenter.y;
             float dist = sqrtf(dx * dx + dy * dy);
             if (dist > fovPx) continue;
-            if (dist < bestDist) { bestDist = dist; best = p; }
+            // #132 NEAR-FIRST (user: "ưu tiên aim enemy ở gần trước
+            // xa sau"): WORLD distance decides, screen distance only
+            // breaks ties. Old screen-nearest flickered between close
+            // enemies under recoil → aim fought itself ("lúc bắn súng
+            // aim ko hoạt động" — punch = manual aim = stable lock).
+            if (!best || p.distance < bestWorld ||
+                (p.distance == bestWorld && dist < bestDist)) {
+                best = p; bestWorld = p.distance; bestDist = dist;
+            }
+            if (p.address == sAimLockAd) {
+                lockP = p; lockDist = dist; lockWorld = p.distance;
+            }
         }
+        // #132 sticky: keep the previous target while it stays within
+        // 15% of the nearest candidate (anti-flicker); a clearly
+        // closer enemy takes over.
+        if (lockP && best && lockP != best &&
+            lockWorld <= bestWorld * 1.15f) {
+            best = lockP; bestDist = lockDist; bestWorld = lockWorld;
+        }
+        sAimLockAd = best ? best.address : 0;
         if (!best) {
             // #100 visible diagnosis: why nothing locked (rate-limited)
             static CFAbsoluteTime sAimScanAt = 0;
@@ -333,6 +357,9 @@ static NSData *FFSilentWAVData(void) {
         float dot = cur[0]*tq[0] + cur[1]*tq[1] + cur[2]*tq[2] + cur[3]*tq[3];
         if (dot < 0) { for (int i = 0; i < 4; i++) tq[i] = -tq[i]; }
         float t = 1.0f / MAX(cfg.aimSmooth, 1.0f);
+        // #132 final-approach snap — under ~24 px stop easing and
+        // close hard ("aim vẫn chưa đủ chặt").
+        if (bestDist < 24.f) t = MAX(t, 0.55f);
         float q[4];
         for (int i = 0; i < 4; i++) q[i] = cur[i] + (tq[i] - cur[i]) * t;
         float ql = sqrtf(q[0]*q[0] + q[1]*q[1] + q[2]*q[2] + q[3]*q[3]);
