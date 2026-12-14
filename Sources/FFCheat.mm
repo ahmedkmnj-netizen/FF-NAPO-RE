@@ -170,12 +170,22 @@ static NSData *FFSilentWAVData(void) {
     if (!_running) return;
     FFConfig *cfg = [FFConfig shared];
     if (!cfg.aimEnabled) return;
-    // #129 ONE serial thread: aim runs on FFESPQueue alongside the ESP
-    // frame build; the main thread only paints. Drop the tick when the
-    // previous one is still queued — aim @30 Hz never piles up.
+    // #130 FIXED deadlock: #129 put atomic_store AFTER the body inside
+    // the block, but any early `return` in the body exits the BLOCK and
+    // skips it — the first pre-match tick (players.count==0) latched
+    // sAimBusy=1 forever → ZERO aimTrig/Aim scan/Aim lock lines for
+    // the whole 11:34 session. The body now lives in its own method:
+    // returns only leave that method, and the store always runs.
     static atomic_int sAimBusy;
     if (atomic_exchange(&sAimBusy, 1)) return;
     dispatch_async(FFESPQueue(), ^{
+        [self aimTickWork];
+        atomic_store(&sAimBusy, 0);
+    });
+}
+
+- (void)aimTickWork {
+    FFConfig *cfg = [FFConfig shared];
     @autoreleasepool {
         FFGameReader *reader = [FFGameReader shared];
         NSArray<FFPlayer *> *players = [FFGame shared].players;
@@ -343,8 +353,6 @@ static NSData *FFSilentWAVData(void) {
             NSLog(@"[Aim] write FAILED to 0x%llX", aimAddr);
         }
     }
-    atomic_store(&sAimBusy, 0);
-    });
 }
 
 @end

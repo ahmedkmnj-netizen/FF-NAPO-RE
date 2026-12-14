@@ -1896,10 +1896,11 @@ static BOOL FFVPish(const float *m) {
 - (void)beginFrameVP {
     if (!_vpOK) {
         // Lazy probe: needs a resolved local pos for the center-check;
-        // retry every 5 s until a real VP matrix appears.
+        // #130 retry every 0.5 s (was 5 s — the gap after dropVP WAS
+        // the multi-second blank/held burst in the 11:34 log).
         CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
         if (now >= _vpNextProbe) {
-            _vpNextProbe = now + 5.0;
+            _vpNextProbe = now + 0.5;
             if (fabsf(_localPos[0]) > 0.01f || fabsf(_localPos[2]) > 0.01f)
                 [self probeVP];
         }

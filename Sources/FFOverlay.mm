@@ -373,7 +373,11 @@ typedef struct {
     static CFAbsoluteTime sAllBlanked = 0;
     if (cfg.espEnabled && computedBlank) {
         if (sAllBlanked == 0) sAllBlanked = tNow;
-        else if (tNow - sAllBlanked > 2.0) {
+        else if (tNow - sAllBlanked > 2.0 && oN == 0) {
+            // #130 drop ONLY on true projection failure (nobody merely
+            // off-screen): the 11:34 log dropped good matrices right
+            // after off=1..4 blanks (fast pan) → reprobe gap →
+            // cascading "VP dropped / held last N boxes" bursts.
             sAllBlanked = 0;
             [reader dropVP];   // logs itself only when a VP was active
         }
