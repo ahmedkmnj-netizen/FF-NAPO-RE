@@ -1580,10 +1580,11 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     if (!_camCalibrated || _posOffset <= 0) { _projWhy = 1; return out; }
     FFVector3 eye = _camPos;
     FFVector3 f = {0, 0, 0}, sv = {0, 0, 0}, u = {0, 0, 0};
-    // #132 while ADS/scope the LOCAL AIM QUAT is the true look dir —
-    // rotating inside the scope must track the scope, not a stale
-    // pre-scope pose ("xoay tầm nhìn trong scope bị lệch").
-    BOOL usePose = [self poseUsable] && !(_adsActive && _eyeFwdOK);
+    // #134 REVERT #132 — scope must draw exactly like hip (user:
+    // "bật scope giữ nguyên kiểu vẽ như lúc chưa bật scope").
+    // adsEdge logs showed the camera transform UNCHANGED while
+    // scoping → the hip pose path is valid throughout.
+    BOOL usePose = [self poseUsable];
     if (usePose) {
         // #107 PRIMARY: full camera pose — basis from the camera
         // transform's world rotation composed up its hierarchy (the
@@ -1643,16 +1644,9 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     // player → blank w2s=15 off=0 with near players "missing". The
     // aim quat IS the camera/crosshair direction — use it directly.
     if (_eyeFwdOK) {
-        if (_adsActive &&
-            (fabsf(_camPos.x) > 0.01f || fabsf(_camPos.z) > 0.01f)) {
-            // #132 scope: live camera eye + aim-quat fwd = exact
-            // "local đang nhìn về đâu" projection.
-            eye = _camPos;
-        } else {
         eye.x = _localPos[0] - _eyeFwd[0] * 8.f;
         eye.y = _localPos[1] + 1.6f - _eyeFwd[1] * 8.f;
         eye.z = _localPos[2] - _eyeFwd[2] * 8.f;
-        }
         static BOOL sFwdLog = NO;
         if (!sFwdLog) {
             sFwdLog = YES;
@@ -1938,10 +1932,10 @@ static BOOL FFVPish(const float *m) {
     if ((adsNow ? YES : NO) != _adsActive) {
         _adsActive = adsNow ? YES : NO;
         _vpHipM5 = 0; _vpStaleAt = 0; _vpNextProbe = 0;
-        _tanH = 0;   // #133 re-adopt focal immediately next frame
+        // #134 do NOT clear _tanH — scope must keep the hip focal
+        // (out-of-band r1 would never re-adopt → 65° fallback).
     }
-    if (!_adsActive) _adsZ = 1.f;
-    else if (!_vpOK) _adsZ = 1.5f;
+    _adsZ = 1.f;   // #134 scope draws exactly like hip — no zoom
     if (!_vpOK) {
         // Lazy probe: needs a resolved local pos for the center-check;
         // #130 retry every 0.5 s (was 5 s — the gap after dropVP WAS
@@ -1966,25 +1960,19 @@ static BOOL FFVPish(const float *m) {
     // does NOT carry the zoom (ratio≈1) →1.5× FF-scope guess.
     {
         float r1 = sqrtf(m[1] * m[1] + m[5] * m[5] + m[9] * m[9]);
-        if (_adsActive) {
-            float base = (_vpHipM5 > 0.3f) ? _vpHipM5 : 1.73f;
-            float zm = r1 / base;
-            // #133 lookAt now tracks the matrix focal live (below) —
-            // a matrix WITH zoom is already applied via _tanH
-            // (zs stays 1, no double zoom); matrix WITHOUT zoom →
-            // 1.5x screen guess.
-            _adsZ = (zm > 1.08f && zm < 3.5f) ? 1.f : 1.5f;
-        } else if (r1 > 0.3f && r1 < 6.f) {
-            _vpHipM5 = r1;
-        }
-        // #133 live focal → project() tanHalf (was a fixed 65° guess;
-        // the 16:52 log showed m5=1.50..2.14 — a fixed tanHalf is a
-        // radial box error AND breaks matrix-vs-lookAt agreement →
-        // the 7x "VP dropped" cycle). Clamp = fov 40..77°, EMA 0.25
-        // rejects single-frame transients.
-        if (r1 > 1.25f && r1 < 2.9f) {
+        // #134 user directive: scope draws EXACTLY like hip — no
+        // screen zoom, ever (the #133 zm-guess + scoped focal made
+        // boxes shrink: "bật scope esp bị thu nhỏ ... lệch nặng").
+        _adsZ = 1.f;
+        if (r1 > 1.35f && r1 < 1.90f) {
+            _vpHipM5 = r1;   // hip band only — scoped matrices
+        }                    // (m5=2.14/2.78) must not poison it
+        // #134 HIP-BAND ONLY focal adopt: the 17:45 log showed th
+        // following a scoped matrix to 0.36 (m5≈2.78) → projection
+        // reshaped mid-scope. Outside 1.35-1.90 → keep last hip th.
+        if (r1 > 1.35f && r1 < 1.90f) {
             float th = 1.f / r1;
-            if (th < 0.36f) th = 0.36f;
+            if (th < 0.45f) th = 0.45f;
             if (th > 0.78f) th = 0.78f;
             if (_tanH <= 0.f) _tanH = th;
             else _tanH += (th - _tanH) * 0.25f;
@@ -2111,22 +2099,62 @@ static BOOL FFVPish(const float *m) {
 // roster), then m_CrossHairCtrl@0x740 -> m_IsFiring@0x18A (bool, set
 // while the fire button drives the crosshair spread) and m_CurAimType
 // @0x15C (int, HUD aim state). Resolved once, 3 reads per call.
+// #134 shared UIBaseScene klass — rosterEnsure resolves it via
+// classScan (proven: rosterDiag k/sf/sc valid every match);
+// readFireState must use the SAME pointer, not a private copy.
+static uint64_t sUIBKlass = 0;
+
 - (BOOL)readFireState:(int *)aimType {
     if (aimType) *aimType = 0;
     static uint64_t sFbKlass = 0;
-    static int sFbTry = 0;
-    if (!sFbKlass && sFbTry < 3) {
-        sFbTry++;
-        uint64_t api = (uint64_t)FFClassByName("UIBaseScene");
-        sFbKlass = api ? api : [self classScan:"UIBaseScene" ns:"GCommon"];
+    static CFAbsoluteTime sFbLast = 0;
+    // #134 share the roster-proven klass + UNLIMITED 2 s classScan
+    // retry. The old 3-strike cap + FFClassByName (dead end — can
+    // return non-null garbage) latched a bad/zero klass at startup
+    // → return NO forever → NO fireDiag, NO adsEdge, aimbot dead the
+    // whole match ("aim bot ko có tác dụng").
+    if (!sFbKlass) sFbKlass = sUIBKlass;
+    if (!sFbKlass) {
+        CFAbsoluteTime tN = CFAbsoluteTimeGetCurrent();
+        if (tN - sFbLast > 2.0) {
+            sFbLast = tN;
+            sFbKlass = [self classScan:"UIBaseScene" ns:"GCommon"];
+            if (sFbKlass) sUIBKlass = sFbKlass;
+        }
     }
-    if (!sFbKlass) return NO;
+    if (!sFbKlass) {
+        static CFAbsoluteTime sFdK = 0;
+        CFAbsoluteTime tK = CFAbsoluteTimeGetCurrent();
+        if (tK - sFdK > 5.0) {
+            sFdK = tK;
+            [self log:@"fireDiag: klass=0 (classScan retrying 2s)"];
+        }
+        return NO;
+    }
     FFMemory *mem = [FFMemory shared];
     uint64_t sf = 0, scene = 0;
     [mem read:sFbKlass + OFF_KLASS_STATIC_FIELDS to:&sf size:8];
-    if (sf < 0x100000000ULL || sf >= 0x800000000ULL) return NO;
+    if (sf < 0x100000000ULL || sf >= 0x800000000ULL) {
+        static CFAbsoluteTime sFdS = 0;
+        CFAbsoluteTime tS = CFAbsoluteTimeGetCurrent();
+        if (tS - sFdS > 5.0) {
+            sFdS = tS;
+            [self log:[NSString stringWithFormat:
+                @"fireDiag: sf=0x%llX bad (klass=0x%llX)", sf, sFbKlass]];
+        }
+        return NO;
+    }
     [mem read:sf + 0x10 to:&scene size:8];
-    if (scene < 0x100000000ULL || scene >= 0x800000000ULL) return NO;
+    if (scene < 0x100000000ULL || scene >= 0x800000000ULL) {
+        static CFAbsoluteTime sFdC = 0;
+        CFAbsoluteTime tC = CFAbsoluteTimeGetCurrent();
+        if (tC - sFdC > 5.0) {
+            sFdC = tC;
+            [self log:[NSString stringWithFormat:
+                @"fireDiag: scene=0x%llX bad (sf=0x%llX)", scene, sf]];
+        }
+        return NO;
+    }
     // #129 EXACT trigger buttons (the #128 m_CurAimType@0x15C read -1
     // constantly — wrong field): UIInGameScene.m_FireController@0x758
     // → UIHudButtonBaseController.IsButtonDown@0xA2 (fire held) and
@@ -2729,6 +2757,7 @@ static uint64_t sRosterScene = 0;
         uint64_t sc = api ? 0 :
             [self classScan:"UIBaseScene" ns:"GCommon"];
         sKb = api ? api : sc;
+        sUIBKlass = sKb;   // #134 shared with readFireState
         [self log:[NSString stringWithFormat:
             @"klass UIBaseScene try%d: api=0x%llX scan=0x%llX",
             sKbTry, api, sc]];
