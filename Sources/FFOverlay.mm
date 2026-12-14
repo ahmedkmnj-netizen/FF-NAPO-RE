@@ -34,6 +34,19 @@ dispatch_queue_t FFESPQueue(void) {
     return q;
 }
 
+// #131: bone resolution runs OFF the frame queue — refreshBones walks
+// 3 bones (≈6-15 ms) inline and the boneMap diag (10 walks ≈10-20 ms)
+// hitched ESP frames on the shared serial queue. Side queue; the aim
+// tick re-reads the struct next cycle (worst case one stale frame).
+dispatch_queue_t FFESPBoneQueue(void) {
+    static dispatch_queue_t q;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        q = dispatch_queue_create("napo.esp.bone", DISPATCH_QUEUE_SERIAL);
+    });
+    return q;
+}
+
 // ============================================================
 // Fl0rk ESP structure (esp/drawing_view/esp.mm):
 //   ESPBox → NSValue array → CALayer pool, dual CADisplayLink
@@ -252,6 +265,13 @@ typedef struct {
     BOOL allMateFrame = (players.count > 1);
     if (allMateFrame) {
         for (FFPlayer *ap in players) if (!ap.isTeammate) { allMateFrame = NO; break; }
+    }
+    // #131: ESP OFF + aim ON → 10 Hz warm refresh (caches stay hot:
+    // no cold-scan spike when ESP is re-enabled; aim-only also gets
+    // fresh positions instead of the 0.5 s scan cadence).
+    if (!cfg.espEnabled && players.count && cfg.aimEnabled) {
+        static int sWarmTick = 0;
+        if ((sWarmTick++ % 6) == 0) [reader refreshFrame:players];
     }
     if (cfg.espEnabled && players.count) {
         [reader refreshFrame:players];   // #98 positions/HP/death @60Hz

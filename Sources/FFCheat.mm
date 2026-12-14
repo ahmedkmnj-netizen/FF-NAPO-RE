@@ -11,6 +11,7 @@
 #include <stdatomic.h>
 // #129 shared serial ESP/aim queue (defined in FFOverlay.mm)
 dispatch_queue_t FFESPQueue(void);
+dispatch_queue_t FFESPBoneQueue(void);
 
 // Forward
 @interface FFOverlay : NSObject
@@ -279,13 +280,22 @@ static NSData *FFSilentWAVData(void) {
         static uint64_t sBoneAddr = 0;
         static int sBonePhase = 0;
         if (best.address != sBoneAddr || (sBonePhase++ % 6) == 0) {
-            [reader refreshBones:best];
+            // #131 bones OFF the esp queue — inline refreshBones
+            // (3 posExt walks ≈6-15 ms) + boneMap (10 walks ≈10-20 ms)
+            // were hitching ESP frames on the shared serial queue.
+            // Parallel serial queue; struct re-read next tick (worst
+            // case one stale frame — delta rebase fixes translation).
+            FFPlayer *bp = best;
+            dispatch_async(FFESPBoneQueue(), ^{
+                [reader refreshBones:bp];
+            });
             sBoneAddr = best.address;
         }
         FFVector3 tgt = best.headPos;
         int ab = cfg.aimBone;   // 0 head, 1 chest, 2 body, 3 neck
         if (ab == 2) {
             tgt = best.worldPos;
+            tgt.y += 0.9f;   // #131 body = torso height, not the feet
         } else {
             int bi = (ab == 1) ? 1 : (ab == 3) ? 2 : 0;
             if (best.bones.ok[bi]) {

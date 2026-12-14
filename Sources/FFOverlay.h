@@ -5,6 +5,7 @@
 // #129 ONE serial thread for the whole ESP pipeline (frame build +
 // aim compute share this queue); the main thread only paints drawRect.
 dispatch_queue_t FFESPQueue(void);
+dispatch_queue_t FFESPBoneQueue(void);
 
 @interface FFOverlay : NSObject
 + (instancetype)shared;

@@ -1717,6 +1717,12 @@ static BOOL FFVPish(const float *m) {
     if (!(fabsf(m[0]) > 0.05f && fabsf(m[0]) < 10.f &&
           fabsf(m[5]) > 0.05f && fabsf(m[5]) < 10.f)) return NO;
     if (!(fabsf(m[5]) > 1.05f || fabsf(m[0]) > 1.05f)) return NO;  // focal proof
+    // #131: y-focal must be POSITIVE and |x-focal| sane — the 12:06:15
+    // log saw a TRANSPOSED slot read (m0=1.73 m5=-1.00) pass fabs and
+    // feed vertically-flipped/misaligned boxes during scope. Real
+    // camera matrices in the log all had m5=1.4..1.7, |m0|≤1.0.
+    if (m[5] < 0.35f) return NO;
+    if (fabsf(m[0]) > 1.5f) return NO;
     return YES;
 }
 
@@ -2070,6 +2076,56 @@ static BOOL FFVPish(const float *m) {
     return (fb || cb) ? YES : NO;
 }
 
+// #131 ADS/scope edge — the game can swap the CAMERA TRANSFORM when
+// the scope opens; the ESP then projected with the PRE-scope camera
+// ("bật scope esp bị lock ở lúc chưa bật scope ... xoay tầm nhìn trong
+// scope bị lệch"). Re-walk mgr→controllers→transform on every
+// aim/ADS edge; on change, reset VP so the matrix re-probes (0.5 s).
+- (void)adsEdgeTick {
+    static int sLastAds = -1;
+    int ads = 0;
+    [self readFireState:&ads];
+    if (ads == sLastAds) return;
+    BOOL first = (sLastAds < 0);
+    sLastAds = ads;
+    if (first) return;
+    FFMemory *mem = [FFMemory shared];
+    uint64_t newTr = 0, newNat = 0;
+    if (_camMgr > 0x100000000ULL && _camMgr < 0x800000000ULL) {
+        uint64_t arr = 0;
+        [mem read:_camMgr + OFF_CAMMGR_CONTROLLERS to:&arr size:8];
+        if (arr > 0x100000000ULL && arr < 0x800000000ULL) {
+            const int dataOffs[5] = {0x10, 0x18, 0x20, 0x28, 0x30};
+            for (int d = 0; d < 5 && !newTr; d++) {
+                uint64_t base0 = 0;
+                [mem read:arr + dataOffs[d] to:&base0 size:8];
+                if (base0 < 0x100000000ULL || base0 > 0x800000000ULL) continue;
+                uint64_t cTr = 0;
+                [mem read:base0 + OFF_CCB_CAMERA_TRANSFORM to:&cTr size:8];
+                if (cTr < 0x100000000ULL || cTr > 0x800000000ULL) continue;
+                if (cTr == _camTrM) continue;   // same cam — no swap
+                uint64_t nat = 0;
+                [mem read:cTr + OFF_MANAGED_CACHED_PTR to:&nat size:8];
+                if (nat > 0x100000000ULL && nat < 0x800000000ULL) {
+                    newTr = cTr; newNat = nat;
+                }
+            }
+        }
+    }
+    if (!newTr) {
+        [self log:[NSString stringWithFormat:
+            @"adsEdge: ads=%d trM=0x%llX unchanged", ads, _camTrM]];
+        return;
+    }
+    _camTrM = newTr;
+    _camNat = newNat;
+    _vpOK = NO; _vpNat = 0;         // re-probe VP on the new camera
+    _vpStale = NO; _vpStaleAt = 0;
+    [self log:[NSString stringWithFormat:
+        @"adsEdge: ads=%d trM→0x%llX nat=0x%llX vp reset",
+        ads, newTr, newNat]];
+}
+
 // #129 resolve + refresh the aim target's bone cache. Transform ptrs
 // are cached on FFPlayer (tr: 0=unresolved, 1=miss); world pos is
 // re-read per call (5 Hz from the aim tick) with a sanity gate so a
@@ -2094,10 +2150,20 @@ static BOOL FFVPish(const float *m) {
         }
         FFVector3 w = {0, 0, 0};
         if ([self posExtFull:bc.tr[i] pos:&w rot:NULL] &&
-            isfinite(w.x) && isfinite(w.y) && isfinite(w.z) &&
-            fabsf(w.y - p.worldPos.y) < 3.0f) {   // bone near the body
-            bc.pos[i] = w;
-            bc.ok[i] = 1;
+            isfinite(w.x) && isfinite(w.y) && isfinite(w.z)) {
+            // #131 UPPER-BODY height ONLY: the 12:04 log showed every
+            // node resolving to dy≈0.00 — the node chain walked to the
+            // ROOT/feet and the old |dy|<3 sanity let dy≈0 PASS, so
+            // aimBone head aimed at the feet ("aim bị lệch không vào
+            // cơ thể địch"). dy must be 0.8-2.2 (crouch..standing
+            // head) or the approx offsets take over.
+            float dy = w.y - p.worldPos.y;
+            if (dy > 0.8f && dy < 2.2f) {
+                bc.pos[i] = w;
+                bc.ok[i] = 1;
+            } else {
+                bc.ok[i] = 0;
+            }
         } else {
             bc.ok[i] = 0;
         }
@@ -2131,7 +2197,14 @@ static BOOL FFVPish(const float *m) {
         }
         [s appendFormat:@" %llX=%.2f", (unsigned long long)off, h];
     }
-    [self log:s];
+    // #131 node+tr ptrs: heights alone can't tell a bad
+    // node ptr from a root-walk — print the 0x6D0 chain.
+    uint64_t n6 = 0, t6 = 0;
+    [mem read:p.address + 0x6D0 to:&n6 size:8];
+    if (n6 > 0x100000000ULL && n6 < 0x800000000ULL)
+        [mem read:n6 + 0x10 to:&t6 size:8];
+    [self log:[NSString stringWithFormat:
+        @"%@[6D0 n=0x%llX tr=0x%llX]", s, n6, t6]];
 }
 
 - (void)refreshCamPos {
@@ -2239,6 +2312,10 @@ int FFRosterDeadForEntity(uint64_t addr);
 
 - (void)refreshFrame:(NSArray<FFPlayer *> *)players {
     FFMemory *mem = [FFMemory shared];
+
+    // #131 ADS/scope edge check at ~4 Hz (refreshFrame = 60 Hz).
+    static int sAdsTick = 0;
+    if ((sAdsTick++ % 15) == 0) [self adsEdgeTick];
 
     // #105: live local pos + camera eye at RENDER rate. (#103 once
     // moved localPos to scan-only — movement went janky: lookAt's
