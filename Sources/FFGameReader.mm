@@ -7,6 +7,13 @@
 #import <UIKit/UIKit.h>
 #include <math.h>
 #include <string.h>
+#include <stdlib.h>
+#ifndef MIN
+#define MIN(a,b) ((a)<(b)?(a):(b))
+#endif
+#ifndef MAX
+#define MAX(a,b) ((a)>(b)?(a):(b))
+#endif
 #ifndef memmem
 extern "C" void *memmem(const void *haystack, size_t haystackLen,
                         const void *needle, size_t needleLen);
@@ -92,8 +99,10 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
     // đâu từ đó tự điều chỉnh vẽ esp")
     BOOL     _adsActive;          // ADS/scope state (beginFrameVP)
     float    _adsZ;               // scope zoom factor for project()
+    BOOL     _scopeFocalLive;     // this frame's matrix carried the scoped focal
+    float    _tanH;               // #133 live tan-half (hip-fire) for project()
+    float    _tanHScope;          // #135 scoped tan-half (measured, not guessed)
     float    _vpHipM5;            // hip-fire row-1-norm (focal) baseline
-    float    _tanH;               // #133 live tanHalf for project()
 }
 
 + (instancetype)shared {
@@ -110,6 +119,7 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
         inst->_posOffset = 0;   // stale persisted offsets were lobby garbage
         inst->_posOffZ = 0;
         inst->_posOffY = 0;
+        inst->_adsZ = 1.f;       // #135 start hip-fire, never 0
     });
     return inst;
 }
@@ -1580,10 +1590,11 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     if (!_camCalibrated || _posOffset <= 0) { _projWhy = 1; return out; }
     FFVector3 eye = _camPos;
     FFVector3 f = {0, 0, 0}, sv = {0, 0, 0}, u = {0, 0, 0};
-    // #134 REVERT #132 — scope must draw exactly like hip (user:
-    // "bật scope giữ nguyên kiểu vẽ như lúc chưa bật scope").
-    // adsEdge logs showed the camera transform UNCHANGED while
-    // scoping → the hip pose path is valid throughout.
+    // The hip pose path stays valid while scoping (the camera
+    // transform itself is not replaced); the SCOPE ZOOM is applied
+    // afterwards via _adsZ, which project() derives from the measured
+    // scoped focal. Falling back to the hip pose while scoped keeps
+    // the boxes glued to the aim-quat direction instead of freezing.
     BOOL usePose = [self poseUsable];
     if (usePose) {
         // #107 PRIMARY: full camera pose — basis from the camera
@@ -1707,15 +1718,20 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     float aspect = _screenW / _screenH;
     float ndcX = (x / z) / (tanHalf * aspect);
     float ndcY = (y / z) / tanHalf;
-    if (ndcX < -3 || ndcX > 3 || ndcY < -3 || ndcY > 3) {
+    // #135: the scope magnifies the projection. Scaling the offset from
+    // the screen centre by zs reproduces the zoom EXACTLY (a pure focal
+    // change keeps the centre fixed); zs==1 keeps the hip-fire path
+    // bit-identical to before.
+    float zs = _adsZ;
+    if (zs < 1.f) zs = 1.f;
+    if (zs > 4.f) zs = 4.f;
+    float ndcXs = ndcX * zs, ndcYs = ndcY * zs;
+    if (ndcXs < -3.f || ndcXs > 3.f || ndcYs < -3.f || ndcYs > 3.f) {
         _projWhy = 8;
         return out;
     }
-    // #132 scope zoom: scale offset-from-center by _adsZ (exact for
-    // a focal change; the center stays put). Hip fire = 1.
-    float zs = _adsActive ? _adsZ : 1.f;
-    out.x = (ndcX * zs + 1.f) * 0.5f * _screenW;
-    out.y = (1.f - ndcY * zs) * 0.5f * _screenH;
+    out.x = (ndcXs + 1.f) * 0.5f * _screenW;
+    out.y = (1.f - ndcYs) * 0.5f * _screenH;
     return out;
 }
 
@@ -1925,17 +1941,25 @@ static BOOL FFVPish(const float *m) {
 }
 
 - (void)beginFrameVP {
+    // #135: "this frame carried a scoped focal" is a per-frame fact —
+    // clear it first so a matrix that stops being read cannot keep the
+    // zoom latched on.
+    _scopeFocalLive = NO;
     // #132 ADS edge + scope zoom (aim-tick rate: idle ≥1 Hz, active
     // 30 Hz) — projection needs the state BEFORE any w2s this tick.
-    int adsNow = 0;
-    [self readFireState:&adsNow];
+    // #136: readFireState costs ~5 vm_reads; it only feeds the
+    // telemetry edge flag now (zoom comes from the matrix), so sample it
+    // at ~10 Hz instead of once per projection frame.
+    int adsNow = _adsActive ? 1 : 0;
+    static int sAdsTick = 0;
+    if ((sAdsTick++ % 6) == 0) [self readFireState:&adsNow];
     if ((adsNow ? YES : NO) != _adsActive) {
         _adsActive = adsNow ? YES : NO;
         _vpHipM5 = 0; _vpStaleAt = 0; _vpNextProbe = 0;
-        // #134 do NOT clear _tanH — scope must keep the hip focal
-        // (out-of-band r1 would never re-adopt → 65° fallback).
+        // The hip focal (_tanH) is deliberately NOT cleared here: it is
+        // only re-measured from the hip band, so keeping the last good
+        // value avoids the 65° fallback during a probe gap.
     }
-    _adsZ = 1.f;   // #134 scope draws exactly like hip — no zoom
     if (!_vpOK) {
         // Lazy probe: needs a resolved local pos for the center-check;
         // #130 retry every 0.5 s (was 5 s — the gap after dropVP WAS
@@ -1955,29 +1979,46 @@ static BOOL FFVPish(const float *m) {
         if (![mem readFloat:_vpNat + _vpOff + (uint64_t)i * 4 to:&m[i]]) { ok = NO; break; }
     }
     if (!ok) return;   // transient read fail → keep last matrix (old behavior)
-    // #132 zoom: row-1 norm ≈ y-focal (all focal rows scale with FOV).
-    // Hip baseline captured live; scoped ratio → _adsZ. A matrix that
-    // does NOT carry the zoom (ratio≈1) →1.5× FF-scope guess.
-    {
-        float r1 = sqrtf(m[1] * m[1] + m[5] * m[5] + m[9] * m[9]);
-        // #134 user directive: scope draws EXACTLY like hip — no
-        // screen zoom, ever (the #133 zm-guess + scoped focal made
-        // boxes shrink: "bật scope esp bị thu nhỏ ... lệch nặng").
-        _adsZ = 1.f;
-        if (r1 > 1.35f && r1 < 1.90f) {
-            _vpHipM5 = r1;   // hip band only — scoped matrices
-        }                    // (m5=2.14/2.78) must not poison it
-        // #134 HIP-BAND ONLY focal adopt: the 17:45 log showed th
-        // following a scoped matrix to 0.36 (m5≈2.78) → projection
-        // reshaped mid-scope. Outside 1.35-1.90 → keep last hip th.
-        if (r1 > 1.35f && r1 < 1.90f) {
-            float th = 1.f / r1;
-            if (th < 0.45f) th = 0.45f;
-            if (th > 0.78f) th = 0.78f;
-            if (_tanH <= 0.f) _tanH = th;
-            else _tanH += (th - _tanH) * 0.25f;
-        }
+    // ---- #135 focal tracking -------------------------------------------
+    // The projection row-1 norm is ≈ y-focal, and every focal row scales
+    // with the FOV. Two distinct bands are measured separately:
+    //   hip  : 1.35 .. 1.95  (tan-half 0.42 .. 0.80)
+    //   scope: 1.95 .. 4.50  (tan-half 0.18 .. 0.45 — roughly 2× zoom)
+    // Keeping them in separate slots is what stops the scoped matrix from
+    // poisoning the hip focal (the old code let the hip value drift to
+    // 0.36 mid-scope, which squeezed every box toward the centre).
+    float r1 = sqrtf(m[1] * m[1] + m[5] * m[5] + m[9] * m[9]);
+    _scopeFocalLive = NO;
+    if (r1 > 1.35f && r1 < 1.95f) {
+        _vpHipM5 = r1;
+        float th = 1.f / r1;
+        if (th < 0.42f) th = 0.42f;
+        if (th > 0.80f) th = 0.80f;
+        if (_tanH <= 0.f) _tanH = th;
+        else _tanH += (th - _tanH) * 0.25f;
+    } else if (r1 > 1.95f && r1 < 4.5f) {
+        float th = 1.f / r1;
+        if (th < 0.18f) th = 0.18f;
+        if (th > 0.45f) th = 0.45f;
+        if (_tanHScope <= 0.f) _tanHScope = th;
+        else _tanHScope += (th - _tanHScope) * 0.25f;
+        _scopeFocalLive = YES;
     }
+    // Zoom whenever the live matrix itself carries the scoped focal.
+    // Deliberately NOT gated on _adsActive: the fire/ADS probe depends
+    // on a class scan that is routinely unavailable (that was why the
+    // scope path never zoomed at all). The matrix is the ground truth
+    // — a 2× focal row can only come from the scope/ADS render.
+    float wantZ = 1.f;
+    if (_scopeFocalLive && _tanHScope > 0.f && _tanH > 0.f)
+        wantZ = _tanH / _tanHScope;
+    if (wantZ < 1.f) wantZ = 1.f;
+    if (wantZ > 4.f) wantZ = 4.f;
+    // Ease both ways to avoid a hard pop on the ADS edge; a snap is
+    // acceptable only on the very first scoped frame.
+    float k = (wantZ > _adsZ) ? 0.45f : 0.22f;
+    _adsZ += (wantZ - _adsZ) * k;
+    if (fabsf(_adsZ - 1.f) < 0.004f) _adsZ = 1.f;
     // #103: VALIDATE EVERY FRAME, not just at accept — the game slot can
     // turn into scratch data mid-match (log: accepted m15=27.9 → all
     // boxes blanked 1 s later). Garbage → lookAt this frame; if it never
@@ -2058,17 +2099,28 @@ static BOOL FFVPish(const float *m) {
 }
 
 - (CGPoint)w2sX:(float)x y:(float)y z:(float)z {
-    // #129 DUAL-SOURCE (ADS-freeze fix): pose/lookAt and the VP matrix
-    // fail in different windows — scoped camera swap → pose z<0.5
-    // (why=2), probe gaps → VP stale — and the old single-source
-    // switch returned -9999 → blank frames → held boxes = "ESP đứng
-    // yên khi ngắm". Try the primary, then RESCUE with the other.
+    // #129 DUAL-SOURCE: pose/lookAt and the VP matrix fail in different
+    // windows — scoped camera swap → pose z<0.5 (why=2), probe gaps →
+    // VP stale. Try the primary, then RESCUE with the other.
+    //
+    // #135: while zoomed the VP matrix is authoritative (it already
+    // bakes the scope camera, its offset and the magnified focal), so it
+    // goes FIRST; the hip lookAt path would double-apply the zoom and
+    // shift boxes. Hip-fire keeps lookAt first (it survives the lobby /
+    // camera-swap windows where VP is garbage).
     FFVector3 p = {x, y, z};
+    BOOL zoomed = (_adsZ > 1.02f);
+    if (zoomed && _vpOK && !_vpStale) {
+        CGPoint v = [self vpProjectX:x y:y z:z];
+        if (v.x > -9990.f) return v;
+    }
     if ([self poseUsable]) {
         CGPoint r = [self project:p];
         if (r.x > -9990.f) return r;
-        CGPoint v = [self vpProjectX:x y:y z:z];
-        if (v.x > -9990.f) return v;
+        if (_vpOK && !_vpStale) {
+            CGPoint v = [self vpProjectX:x y:y z:z];
+            if (v.x > -9990.f) return v;
+        }
         return r;   // both dead — project's why code stays
     }
     if (_vpOK && !_vpStale) {
@@ -2076,6 +2128,40 @@ static BOOL FFVPish(const float *m) {
         if (v.x > -9990.f) return v;
     }
     return [self project:p];   // lookAt fallback (sets why on fail)
+}
+
+// ---- #135 scoped-view helpers --------------------------------------
+- (float)effectiveZoom { return _adsZ; }
+
+- (BOOL)scopedViewActive {
+    return (_adsZ > 1.02f);
+}
+
+- (BOOL)viewForward:(float *)out {
+    if (!out) return NO;
+    if (!_vpOK || _vpStale) return NO;
+    // Row 3 of a view-projection matrix is the view-space BACKWARD
+    // vector (the code's FFVPish check verifies it is unit-length), so
+    // the world look direction is its negation.
+    float fx = -_vpCur[3], fy = -_vpCur[7], fz = -_vpCur[11];
+    float l = sqrtf(fx * fx + fy * fy + fz * fz);
+    if (!(l > 1e-3f) || !isfinite(l)) return NO;
+    out[0] = fx / l; out[1] = fy / l; out[2] = fz / l;
+    return YES;
+}
+
+// Aim cone radius in screen pixels. The cone is an ANGLE, so when the
+// view is magnified by zs the same angle covers zs× more pixels — the
+// circle drawn on the overlay and the lock test must use the same
+// number or the aimbot fires outside the drawn circle.
+- (float)aimRadiusPxForFov:(float)fovDeg width:(float)w height:(float)h {
+    float shortSide = MIN(w, h);
+    float r = MAX(fovDeg, 1.f) * shortSide / 90.f;
+    float zs = _adsZ;
+    if (zs > 1.f) r *= zs;
+    float cap = shortSide * 0.48f;
+    if (r > cap) r = cap;
+    return r;
 }
 
 // ============================================================
@@ -2468,13 +2554,27 @@ int FFRosterDeadForEntity(uint64_t addr);
     static int sAdsTick = 0;
     if ((sAdsTick++ % 15) == 0) [self adsEdgeTick];
 
-    // #105: live local pos + camera eye at RENDER rate. (#103 once
-    // moved localPos to scan-only — movement went janky: lookAt's
-    // target updated at 2 Hz while boxes drew at 60 Hz. Both writers
-    // only store validated non-zero values → concurrent writes safe.)
-    FFVector3 lp = [self readWorldPos:_localPlayer];
-    if (lp.x != 0 || lp.y != 0 || lp.z != 0) {
-        _localPos[0] = lp.x; _localPos[1] = lp.y; _localPos[2] = lp.z;
+    // #135/#126: refresh cadence adapts to the roster. Every position
+    // read is a vm_read_overwrite INTO the game process; at 60 players
+    // a flat 30 Hz cadence is ~1800 matrix-walk reads/s — the single
+    // biggest CPU cost in the ESP path. Scaling the divisor keeps the
+    // overlay tracking while the load stays flat.
+    int nPlayers = (int)players.count;
+    int posDiv = 1;
+    if (nPlayers > 20) posDiv = 4;
+    else if (nPlayers > 12) posDiv = 3;
+    else if (nPlayers > 7) posDiv = 2;
+    static int sPosTick = 0;
+    BOOL posPhase = ((sPosTick++ % posDiv) == 0);
+
+    // #105: live local pos — same cadence as the remote positions so
+    // the projection centre and the boxes move together (a 2 Hz centre
+    // against 60 Hz boxes is what made panning feel "lệch").
+    if (posPhase) {
+        FFVector3 lp = [self readWorldPos:_localPlayer];
+        if (lp.x != 0 || lp.y != 0 || lp.z != 0) {
+            _localPos[0] = lp.x; _localPos[1] = lp.y; _localPos[2] = lp.z;
+        }
     }
     // camera forward from the local aim rotation — feeds the derived
     // eye when the camera transform's world position is frozen.
@@ -2516,10 +2616,7 @@ int FFRosterDeadForEntity(uint64_t addr);
             _camPos.x, _camPos.y, _camPos.z]];
     }
 
-    // #126: remote positions refresh at 30 Hz (every other frame) —
-    // camera eye/quat stay at 60 Hz so projection tracks the view.
-    static int sPosTick = 0;
-    BOOL posPhase = ((sPosTick++ & 1) == 0);
+    // Remote positions ride the same adaptive phase computed above.
 
     for (FFPlayer *p in players) {
         if (!p.address || p.address == _localPlayer) continue;
@@ -3290,6 +3387,9 @@ NSString *FFRosterKeyDiag(uint64_t addr) {   // #120 one-shot key compare
             _vpD8Logged = NO;
             _camPoseOK = NO;
             _camQTime = 0;      // #110 no pose-hold across matches
+            _tanHScope = 0.f;   // #135 new match → re-measure both focals
+            _adsZ = 1.f;
+            _scopeFocalLive = NO;
             _posOffset = 0;
             _posOffY = 0;
             _posOffZ = 0;

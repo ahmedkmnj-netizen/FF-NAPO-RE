@@ -8,6 +8,9 @@
 #endif
 #import <objc/message.h>
 #import <dlfcn.h>
+#import <stdlib.h>
+#import <math.h>
+#import <string.h>
 #import <QuartzCore/QuartzCore.h>
 #import "FFGame.h"
 #import "FFGameReader.h"
@@ -21,10 +24,11 @@ static void FFOLog(NSString *msg) {
     else NSLog(@"%@", msg);
 }
 
+// ============================================================
+// QUEUES
+// ============================================================
 // #129 ONE serial thread: update_data (ALL memory reads + w2s math)
-// and the aim tick share this queue; the main thread only paints the
-// swapped snapshot. Timer-on-serial-queue coalesces missed ticks
-// naturally — the pump can never pile up.
+// and the aim tick share this queue; the main thread only paints drawRect.
 dispatch_queue_t FFESPQueue(void) {
     static dispatch_queue_t q;
     static dispatch_once_t once;
@@ -47,12 +51,23 @@ dispatch_queue_t FFESPBoneQueue(void) {
     return q;
 }
 
+// #136: aim gets its own serial queue. Previously aimTickWork was
+// dispatched onto the ESP frame queue, so a slow frame (many players /
+// bone refresh) delayed the aim write by tens of ms — visible as
+// "aim giật, lúc ăn lúc không".
+dispatch_queue_t FFAimQueue(void) {
+    static dispatch_queue_t q;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        q = dispatch_queue_create("napo.aim.tick", DISPATCH_QUEUE_SERIAL);
+    });
+    return q;
+}
+
 // ============================================================
-// Fl0rk ESP structure (esp/drawing_view/esp.mm):
-//   ESPBox → NSValue array → CALayer pool, dual CADisplayLink
-//   (update_data builds boxes @60fps, ONE drawRect applies — #99).
-// Data pipeline stays ours (resolve/scan/projection fallback).
+// FRAME BUFFER
 // ============================================================
+
 typedef struct {
     float x, y, width, height;
     uint8_t mate;      // 1 = teammate (blue), 0 = enemy (red)
@@ -60,15 +75,103 @@ typedef struct {
     float hpPct;
 } FFESPBox;
 
+// One contiguous array of FFESPBox instead of a NSArray<NSValue> of
+// per-player boxed values: removes N allocations + N memcpys per frame
+// on the render thread (the dominant per-frame CPU cost at high player
+// counts).
+@interface FFESPFrame : NSObject
+- (void)reset;
+- (void)ensureCapacity:(NSUInteger)n;
+- (void)append:(FFESPBox)b;
+@property (nonatomic, readonly) FFESPBox *boxes;
+@property (nonatomic, readonly) NSUInteger count;
+@end
+
+@implementation FFESPFrame {
+    FFESPBox *_boxes;
+    NSUInteger _count;
+    NSUInteger _cap;
+}
+
+- (void)reset { _count = 0; }
+
+- (void)ensureCapacity:(NSUInteger)n {
+    if (n <= _cap) return;
+    NSUInteger newCap = _cap ? _cap : 16;
+    while (newCap < n) newCap *= 2;
+    FFESPBox *nb = (FFESPBox *)realloc(_boxes, newCap * sizeof(FFESPBox));
+    if (!nb) return;
+    _boxes = nb;
+    _cap = newCap;
+}
+
+- (void)append:(FFESPBox)b {
+    [self ensureCapacity:_count + 1];
+    if (_boxes) _boxes[_count++] = b;
+}
+
+- (FFESPBox *)boxes { return _boxes; }
+- (NSUInteger)count { return _count; }
+
+@end
+
+// Cheap geometry fingerprint: lets the view skip a full repaint when
+// nothing moved (static aim / menu open). Quantized to 0.5 px so a
+// sub-pixel jitter does not force a repaint.
+static uint64_t FFESPBoxHash(FFESPFrame *f, NSArray<FFPlayer *> *players) {
+    uint64_t h = 1469598103934665603ULL;
+    for (NSUInteger i = 0; i < f.count; i++) {
+        FFESPBox b = f.boxes[i];
+        int32_t q[4] = {
+            (int32_t)lrintf(b.x * 2.f),
+            (int32_t)lrintf(b.y * 2.f),
+            (int32_t)lrintf(b.width * 2.f),
+            (int32_t)lrintf(b.height * 2.f)
+        };
+        for (int k = 0; k < 4; k++) {
+            uint32_t v = (uint32_t)q[k];
+            for (int j = 0; j < 4; j++) {
+                h ^= (v >> (j * 8)) & 0xFFu;
+                h *= 1099511628211ULL;
+            }
+        }
+        h = (h ^ (uint64_t)b.mate) * 1099511628211ULL;
+        h = (h ^ (uint64_t)b.hasHp) * 1099511628211ULL;
+        int bucket = (int)(b.hpPct * 16.f);
+        h = (h ^ (uint32_t)bucket) * 1099511628211ULL;
+        if (i < players.count) {
+            NSString *nm = players[i].name;
+            if (nm.length) {
+                uint64_t nh = 2166136261ULL;
+                const char *s = nm.UTF8String;
+                for (size_t k = 0; s && s[k]; k++) {
+                    nh ^= (unsigned char)s[k];
+                    nh *= 1099511628211ULL;
+                }
+                h = (h ^ nh) * 1099511628211ULL;
+            }
+        }
+    }
+    return h;
+}
+
+// ============================================================
+// ESP VIEW — single drawRect pass, CGPath based
+// ============================================================
 @interface FFESPView : UIView
-- (void)setBoxes:(NSArray<NSValue *> *)boxes;
 - (void)update_data;
 @end
 
 @implementation FFESPView {
-    dispatch_source_t            _pump;        // #97 single 60 Hz GCD timer
-    NSArray<NSValue *>          *_boxesData;
-    NSArray<FFPlayer *>         *_boxPlayers;  // parallel snapshot for HP/name
+    dispatch_source_t        _pump;        // #97 single 60 Hz GCD timer
+    FFESPFrame              *_scratch;     // built on FFESPQueue
+    FFESPBox                *_frontBoxes;  // main-thread copy (paint source)
+    NSUInteger               _frontCap;
+    NSUInteger               _frontCount;
+    NSArray<FFPlayer *>     *_frontPlayers;
+    uint64_t                 _frontHash;
+    uint64_t                 _cfgStamp;
+    int                      _paintTick;
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -77,6 +180,9 @@ typedef struct {
         self.backgroundColor = [UIColor clearColor];
         self.opaque = NO;
         self.contentMode = UIViewContentModeRedraw;
+
+        _scratch = [FFESPFrame new];
+        _paintTick = 0;
 
         // #97 single 60 Hz pump (CADisplayLink throttles when the app is
         // backgrounded → choppy ESP; GCD timers keep firing with audio bg).
@@ -90,7 +196,7 @@ typedef struct {
             if (!s) return;
             if (!s.window) return;
             @autoreleasepool {   // #126 NSValue/NSString churn per frame
-                [s update_data]; // builds boxes → setNeedsDisplay → drawRect
+                [s update_data];
             }
         });
         dispatch_resume(_pump);
@@ -104,94 +210,105 @@ typedef struct {
     [self setNeedsDisplay];
 }
 
-- (void)setBoxes:(NSArray<NSValue *> *)boxes {
-    _boxesData = [boxes copy];
-    [self setNeedsDisplay];   // #99 single drawRect pass (no layer pools)
-}
-
-// #129 called on MAIN from FFESPQueue: swap the built snapshot, then
-// repaint. drawRect keeps reading main-thread-owned ivars only — the
-// bg queue never touches UIKit beyond this handoff.
-- (void)applyFramePlayers:(NSArray<FFPlayer *> *)players
-                   boxes:(NSArray<NSValue *> *)boxes {
-    _boxPlayers = players;
-    _boxesData = [boxes copy];
-    [self setNeedsDisplay];
-}
-
-// ---- #99 SINGLE-STREAM RENDER: box + snapline + HP + name + FOV in ONE
-// drawRect pass. The old code kept 4 CALayer pools + CATextLayers and
-// committed dozens of layer changes per frame (the ESP weight). Each
-// frame repaints ONLY the current player list, so name/HP/box disappear
-// the instant a target dies or vanishes — auto-clear by construction.
+// ---- #136/#126 SINGLE-STREAM RENDER -------------------------------------
+// box + snapline + HP + name + FOV in ONE pass. No CALayer pools, no
+// CATextLayers, no per-player path objects: one CGPath per colour and a
+// single stroke/fill commit each.
 - (void)drawRect:(CGRect)rect {
     [super drawRect:rect];
-    FFConfig *cfg = [FFConfig shared];
-    if (!cfg.espEnabled) return;
     CGContextRef ctx = UIGraphicsGetCurrentContext();
     CGFloat VW = self.bounds.size.width, VH = self.bounds.size.height;
     if (VW < 1 || VH < 1) return;
 
-    // FOV circle (was _fovLayer) — radius = aimFov° fraction of short side
-    CGFloat r = (cfg.aimFov / 90.f) * MIN(VW, VH);
+    // Redraw content mode already clears the layer; clear explicitly so
+    // a partial repaint can never leave a trail.
+    CGContextClearRect(ctx, CGRectMake(0, 0, VW, VH));
+
+    FFConfig *cfg = [FFConfig shared];
+    if (!cfg.espEnabled) {
+        _frontCount = 0;
+        return;
+    }
+
+    FFGameReader *reader = [FFGameReader shared];
+    float zs = [reader effectiveZoom];
+    if (zs < 1.f) zs = 1.f;
+
+    // FOV circle — radius is an ANGLE, so scope zoom magnifies it too.
+    CGFloat r = (cfg.aimFov / 90.f) * MIN(VW, VH) * (CGFloat)zs;
     if (r > MIN(VW, VH) * 0.48f) r = MIN(VW, VH) * 0.48f;
-    CGRect fc = CGRectMake(VW * 0.5 - r, VH * 0.5 - r, r * 2, r * 2);
-    CGContextSetStrokeColorWithColor(ctx,
-        [UIColor colorWithRed:0 green:0.85 blue:1 alpha:0.75].CGColor);
-    CGContextSetLineWidth(ctx, 1.5);
-    CGContextStrokeEllipseInRect(ctx, fc);
+    if (r > 1.f) {
+        CGContextSetStrokeColorWithColor(ctx,
+            [UIColor colorWithRed:0 green:0.85 blue:1 alpha:0.75].CGColor);
+        CGContextSetLineWidth(ctx, 1.5);
+        CGContextStrokeEllipseInRect(ctx, CGRectMake(VW * 0.5 - r, VH * 0.5 - r, r * 2, r * 2));
+    }
 
-    NSUInteger count = _boxesData.count;
-    if (count == 0) return;
+    if (_frontCount == 0) return;
 
-    // Grouped paths by color — one stroke/fill commit per color
-    UIBezierPath *red  = [UIBezierPath bezierPath];  // enemy boxes + snaplines
-    UIBezierPath *blue = [UIBezierPath bezierPath];  // teammate boxes
-    UIBezierPath *hpBg = [UIBezierPath bezierPath];
-    UIBezierPath *hpG  = [UIBezierPath bezierPath];
-    UIBezierPath *hpY  = [UIBezierPath bezierPath];
-    UIBezierPath *hpR  = [UIBezierPath bezierPath];
-    red.lineWidth = 2.0;
-    blue.lineWidth = 2.0;
+    CGPathRef red  = CGPathCreateMutable();   // enemy boxes + snaplines
+    CGPathRef blue = CGPathCreateMutable();   // teammate boxes
+    CGPathRef hpBg = CGPathCreateMutable();
+    CGPathRef hpG  = CGPathCreateMutable();
+    CGPathRef hpY  = CGPathCreateMutable();
+    CGPathRef hpR  = CGPathCreateMutable();
 
-    for (NSUInteger i = 0; i < count; i++) {
-        FFESPBox b;
-        [_boxesData[i] getValue:&b];
-        FFPlayer *p = (i < _boxPlayers.count) ? _boxPlayers[i] : nil;
+    for (NSUInteger i = 0; i < _frontCount; i++) {
+        FFESPBox b = _frontBoxes[i];
+        if (b.width < 0.5f || b.height < 0.5f) continue;
+        FFPlayer *p = (i < _frontPlayers.count) ? _frontPlayers[i] : nil;
 
-        UIBezierPath *bp = b.mate ? blue : red;
-        [bp appendPath:[UIBezierPath bezierPathWithRoundedRect:
-            CGRectMake(b.x, b.y, b.width, b.height) cornerRadius:3]];
+        CGPathRef body = b.mate ? blue : red;
+        CGPathAddRoundedRect(body, NULL,
+            CGRectMake(b.x, b.y, b.width, b.height), 3.f, 3.f);
 
-        // snapline: screen bottom-center → box bottom-center (same red pass)
+        // snapline: screen bottom-centre → box bottom-centre (same red pass)
         if (cfg.espSnapline) {
-            [red moveToPoint:CGPointMake(VW / 2, VH)];
-            [red addLineToPoint:CGPointMake(b.x + b.width / 2,
-                                            b.y + b.height)];
+            CGPathMoveToPoint(red, NULL, VW * 0.5f, VH);
+            CGPathAddLineToPoint(red, NULL, b.x + b.width * 0.5f, b.y + b.height);
         }
 
-        // health bar (left of box): bg + ratio-colored fill
-        FFPlayer *pp = p;
-        if (cfg.espHealth && pp && b.hasHp) {
-            CGFloat bx = b.x - 8, bw = 4;
-            [hpBg appendPath:[UIBezierPath bezierPathWithRect:
-                CGRectMake(bx, b.y, bw, b.height)]];
+        // health bar (left of box): background + ratio-coloured fill
+        if (cfg.espHealth && p && b.hasHp && b.hpPct > 0.f) {
+            CGFloat bx = b.x - 8.f, bw = 4.f;
+            CGPathAddRect(hpBg, NULL, CGRectMake(bx, b.y, bw, b.height));
             CGFloat fh = b.height * b.hpPct;
-            UIBezierPath *fill = [UIBezierPath bezierPathWithRect:
-                CGRectMake(bx, b.y + b.height - fh, bw, fh)];
-            if (b.hpPct > 0.5f)      [hpG appendPath:fill];
-            else if (b.hpPct > 0.25f) [hpY appendPath:fill];
-            else                     [hpR appendPath:fill];
+            if (fh < 0.5f) fh = 0.5f;
+            CGPathRef fill = (b.hpPct > 0.5f) ? hpG : ((b.hpPct > 0.25f) ? hpY : hpR);
+            CGPathAddRect(fill, NULL, CGRectMake(bx, b.y + b.height - fh, bw, fh));
         }
+    }
 
-        // name above box — drawn straight into this pass (was CATextLayer)
-        if (cfg.espName && pp.name.length > 0) {
-            // #102: cache a shaped CTLine per name — laying out text with
-            // NSString drawAtPoint every frame was the render hot path.
-            static NSMutableDictionary *lc = nil;
-            static dispatch_once_t once;
-            dispatch_once(&once, ^{ lc = [NSMutableDictionary dictionary]; });
-            CTLineRef line = (__bridge CTLineRef)lc[pp.name];
+    [[UIColor colorWithWhite:0 alpha:0.5] setFill];
+    CGContextFillPath(ctx, hpBg);
+    [[UIColor greenColor] setFill];   CGContextFillPath(ctx, hpG);
+    [[UIColor yellowColor] setFill];  CGContextFillPath(ctx, hpY);
+    [[UIColor redColor] setFill];     CGContextFillPath(ctx, hpR);
+
+    [[UIColor colorWithRed:1 green:0 blue:0 alpha:0.85] setStroke];
+    CGContextSetLineWidth(ctx, 2.0);
+    CGContextStrokePath(ctx, red);
+    [[UIColor colorWithRed:0 green:0.45 blue:1 alpha:0.85] setStroke];
+    CGContextStrokePath(ctx, blue);
+
+    CGPathRelease(red);
+    CGPathRelease(blue);
+    CGPathRelease(hpBg);
+    CGPathRelease(hpG);
+    CGPathRelease(hpY);
+    CGPathRelease(hpR);
+
+    // name above box — shaped CTLine cached per name (text layout was
+    // the render hot path before the cache).
+    if (cfg.espName) {
+        static NSMutableDictionary *lc = nil;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{ lc = [NSMutableDictionary dictionary]; });
+        for (NSUInteger i = 0; i < _frontCount; i++) {
+            FFPlayer *p = (i < _frontPlayers.count) ? _frontPlayers[i] : nil;
+            if (!p || !p.name.length) continue;
+            FFESPBox b = _frontBoxes[i];
+            CTLineRef line = (__bridge CTLineRef)lc[p.name];
             if (!line) {
                 if (lc.count > 64) [lc removeAllObjects];
                 NSDictionary *attr = @{
@@ -204,220 +321,159 @@ typedef struct {
                         [UIColor blackColor]
                 };
                 NSAttributedString *as = [[NSAttributedString alloc]
-                    initWithString:pp.name attributes:attr];
-                line = CTLineCreateWithAttributedString(
-                    (__bridge CFAttributedStringRef)as);
+                    initWithString:p.name attributes:attr];
+                line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)as);
                 if (line) {
-                    lc[pp.name] = (__bridge id)line;
+                    lc[p.name] = (__bridge id)line;
                     CFRelease(line);
                 }
             }
-            if (line) {
-                CGFloat ascent = 0, descent = 0, leading = 0;
-                double tw = CTLineGetTypographicBounds(line, &ascent,
-                                                        &descent, &leading);
-                CGFloat nx = b.x + b.width / 2 - (CGFloat)tw / 2;
-                if (nx < 2) nx = 2;
-                if (nx + tw > VW - 2) nx = VW - 2 - tw;
-                CGFloat ny = b.y - 15;
-                if (ny < 0) ny = 0;
-                // #125: UIKit's context has a y-flipped CTM — CTLineDraw
-                // renders glyphs upside-down without a flipped text matrix.
-                // scale(1,-1) turns glyphs y-down so the CTM flips them
-                // upright; baseline stays at ny+ascent so the line occupies
-                // [ny, ny+ascent] above the box.
-                CGContextSetTextMatrix(ctx, CGAffineTransformMakeScale(1.0, -1.0));
-                CGContextSetTextPosition(ctx, nx, ny + ascent);
-                CTLineDraw(line, ctx);
-            }
+            if (!line) continue;
+            CGFloat ascent = 0, descent = 0, leading = 0;
+            double tw = CTLineGetTypographicBounds(line, &ascent, &descent, &leading);
+            CGFloat nx = b.x + b.width * 0.5f - (CGFloat)tw * 0.5f;
+            if (nx < 2) nx = 2;
+            if (nx + tw > VW - 2) nx = VW - 2 - tw;
+            CGFloat ny = b.y - 15;
+            if (ny < 0) ny = 0;
+            // UIKit's context has a y-flipped CTM — CTLineDraw renders
+            // glyphs upside-down without a flipped text matrix.
+            CGContextSetTextMatrix(ctx, CGAffineTransformMakeScale(1.0, -1.0));
+            CGContextSetTextPosition(ctx, nx, ny + ascent);
+            CTLineDraw(line, ctx);
         }
     }
-
-    // One stroke/fill per color — four commits total for the whole frame
-    [[UIColor colorWithRed:1 green:0 blue:0 alpha:0.85] setStroke];
-    [red stroke];
-    [[UIColor colorWithRed:0 green:0.45 blue:1 alpha:0.85] setStroke];
-    [blue stroke];
-    [[UIColor colorWithWhite:0 alpha:0.5] setFill];
-    [hpBg fill];
-    [[UIColor greenColor] setFill];   [hpG fill];
-    [[UIColor yellowColor] setFill];  [hpY fill];
-    [[UIColor redColor] setFill];     [hpR fill];
 }
 
-// ---- Fl0rk update_data: build box array every frame ----
+// ---- update_data: build the frame on FFESPQueue, paint on main --------
 - (void)update_data {
     CFAbsoluteTime tUp0 = CFAbsoluteTimeGetCurrent();   // #126 perf
     FFConfig *cfg = [FFConfig shared];
     NSArray<FFPlayer *> *players = [FFGame shared].players;
     FFGameReader *reader = [FFGameReader shared];
-    [reader beginFrameVP];                       // refresh VP matrix (if probed)
-
-    NSMutableArray<NSValue *> *boxes = [NSMutableArray arrayWithCapacity:16];
-    NSMutableArray<FFPlayer *> *boxP  = [NSMutableArray arrayWithCapacity:16];
 
     CGFloat VW = self.bounds.size.width, VH = self.bounds.size.height;
     // #95: W2S target = LIVE view bounds (portrait over our app,
     // landscape over FF) — init-time max/min was always-landscape.
     if (VW > 1 && VH > 1) [reader setScreenW:(float)VW h:(float)VH];
+    // Validate the VP matrix against the CURRENT screen size, not the
+    // previous frame's.
+    [reader beginFrameVP];
+
     // #104 draw-time all-mate guard: if EVERYONE is flagged mate the
     // flags are wrong (FFA/training share TeamColorStr) — draw them all.
     BOOL allMateFrame = (players.count > 1);
     if (allMateFrame) {
         for (FFPlayer *ap in players) if (!ap.isTeammate) { allMateFrame = NO; break; }
     }
-    // #131: ESP OFF + aim ON → 10 Hz warm refresh (caches stay hot:
-    // no cold-scan spike when ESP is re-enabled; aim-only also gets
-    // fresh positions instead of the 0.5 s scan cadence).
+
+    [_scratch reset];
+    NSMutableArray<FFPlayer *> *boxP = [NSMutableArray arrayWithCapacity:16];
+
+    // #131: ESP OFF + aim ON → 30 Hz warm refresh (caches stay hot: no
+    // cold-scan spike when ESP is re-enabled). Aim needs fresh positions
+    // far faster than the 0.5 s scan cadence — 10 Hz made the lead visibly
+    // lag behind strafing targets, 30 Hz keeps lead error < ~2 m at
+    // typical closing speeds without doubling the read cost.
     if (!cfg.espEnabled && players.count && cfg.aimEnabled) {
         static int sWarmTick = 0;
-        if ((sWarmTick++ % 6) == 0) [reader refreshFrame:players];
+        if ((sWarmTick++ % 2) == 0) [reader refreshFrame:players];
     }
+
     if (cfg.espEnabled && players.count) {
-        [reader refreshFrame:players];   // #98 positions/HP/death @60Hz
+        [reader refreshFrame:players];   // #98 positions/HP/death
         for (FFPlayer *p in players) {
             if (!p.alive) continue;
-            // #129 NO teammate ESP (user: "xoá esp đồng đội, ko esp
-            // đồng đội"). Flags decode correctly (UTF-16 TeamColorStr)
-            // so this hides exactly the squad; allMateFrame still shows
-            // everyone when colors are indistinguishable (FFA/training).
+            // #129 no teammate ESP (flags decode correctly now).
             if (p.isTeammate && !allMateFrame) continue;
-            // W2S: Fl0rk VP matrix when available, else our lookAt project:
             CGPoint h = [reader w2sX:p.headPos.x y:p.headPos.y z:p.headPos.z];
             CGPoint f = [reader w2sX:p.worldPos.x y:p.worldPos.y z:p.worldPos.z];
             if (!isfinite(h.x) || !isfinite(h.y) || !isfinite(f.x) || !isfinite(f.y)) continue;
             if (h.x < -100 || h.x > VW + 100 || h.y < -100 || h.y > VH + 100) continue;
 
-            // Fl0rk has NO minimums: focal≈318px makes a1.6m player only
-            // ~4px tall at140m / ~10px at50m — the old bh<10 gate culled
-            // everyone beyond50m (#93). width = height/2 like Fl0rk.
+            // Fl0rk has no minimums: focal≈318px makes a 1.6m player only
+            // ~4px tall at 140m — the old bh<10 gate culled everyone
+            // beyond 50m. width = height/2 like Fl0rk.
             float bh = fabsf((float)(f.y - h.y));
-            if (bh < 2) continue;   // #127 reverted — real cause was the
-            float bw = bh * 0.5f;   // projection (see projWhy), not range
+            if (bh < 2) continue;
+            float bw = bh * 0.5f;
             if (bw > 300) bw = 300;
 
-            // #99: refresh aim target screen coords at render rate — they
-            // were only set by the 0.5s scan → aimbot chased stale pixels.
+            // #99: refresh aim target screen coords at render rate.
             p.headScreenX = (float)h.x;
             p.headScreenY = (float)h.y;
 
             FFESPBox b;
-            b.x = (float)(h.x - bw / 2);
+            b.x = (float)h.x - bw * 0.5f;
             b.y = (float)h.y;
             b.width = bw;
             b.height = bh;
             b.mate = (p.isTeammate && !allMateFrame) ? 1 : 0;
             b.hasHp = (p.maxHp > 0) ? 1 : 0;
-            b.hpPct = p.maxHp > 0 ? MIN(1.f, (float)p.hp / (float)p.maxHp) : 0.f;
+            b.hpPct = (p.maxHp > 0) ? MIN(1.f, (float)p.hp / (float)p.maxHp) : 0.f;
 
-            [boxes addObject:[NSValue valueWithBytes:&b objCType:@encode(FFESPBox)]];
+            [_scratch append:b];
             [boxP addObject:p];
         }
     }
-    // #99 log smoothing: boxes= change-only + ≥2s gap (the0/1 flapping
+
+    // ---- frame hash + handoff -----------------------------------------
+    uint64_t h = FFESPBoxHash(_scratch, boxP);
+    uint64_t cfgStamp = ((uint64_t)(cfg.espEnabled ? 1 : 0) << 1) |
+                        ((uint64_t)(cfg.espHealth ? 1 : 0) << 2) |
+                        ((uint64_t)(cfg.espName ? 1 : 0) << 3) |
+                        ((uint64_t)(cfg.espSnapline ? 1 : 0) << 4) |
+                        ((uint64_t)lrintf(cfg.aimFov * 4.f) << 5);
+    BOOL cfgChanged = (cfgStamp != _cfgStamp);
+    _cfgStamp = cfgStamp;
+
+    if (h == _frontHash && !cfgChanged && _scratch.count == _frontCount) {
+        // Nothing moved: skip the repaint entirely (static scene).
+    } else if (_scratch.count > 0 || _frontCount > 0) {
+        // An empty frame is dispatched too: it is what clears the last
+        // boxes when ESP is switched off (or every target dies).
+        NSUInteger n = _scratch.count;
+        FFESPBox *tmp = NULL;
+        if (n > 0) {
+            tmp = (FFESPBox *)malloc(n * sizeof(FFESPBox));
+            if (!tmp) return;
+            memcpy(tmp, _scratch.boxes, n * sizeof(FFESPBox));
+        }
+        NSArray<FFPlayer *> *snap = [boxP copy];
+        uint64_t th = h;
+        __weak FFESPView *ws = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            FFESPView *s = ws;
+            if (!s) { free(tmp); return; }
+            [s applyFrame:tmp count:n hash:th players:snap];
+        });
+    }
+
+    // #99 log smoothing: boxes= change-only + ≥2s gap (the 0/1 flapping
     // near screen edges spammed ~10 lines/s and lagged the log panel)
     static NSInteger sLastN = -1, sLastP = -1;
     static CFAbsoluteTime sBoxesLogAt = 0;
     CFAbsoluteTime tNow = CFAbsoluteTimeGetCurrent();
-    if (((NSInteger)boxes.count != sLastN || (NSInteger)players.count != sLastP)
+    if (((NSInteger)_scratch.count != sLastN || (NSInteger)players.count != sLastP)
         && tNow - sBoxesLogAt > 2.0) {
         sBoxesLogAt = tNow;
-        sLastN = (NSInteger)boxes.count;
+        sLastN = (NSInteger)_scratch.count;
         sLastP = (NSInteger)players.count;
         FFOLog([NSString stringWithFormat:@"ESP boxes=%lu players=%lu",
-                (unsigned long)boxes.count, (unsigned long)players.count]);
+                (unsigned long)_scratch.count, (unsigned long)players.count]);
     }
 
-    // #103: WHY blank? one line per ≥5 s with per-gate counts — nails
-    // any remaining lookAt-phase blanks in the next user log.
-    BOOL computedBlank = (cfg.espEnabled && boxes.count == 0 && players.count > 2);
-    // #126: gate counts computed on EVERY blank frame (the log stays
-    // 5 s throttled) — the hold rule needs oN/wN live to kill ghosts.
-    int dN = 0, mN = 0, wN = 0, oN = 0, bN = 0;
-    if (computedBlank) {
-        for (FFPlayer *p in players) {
-            if (!p.alive) { dN++; continue; }
-            if (p.isTeammate && !allMateFrame) { mN++; continue; }
-            CGPoint hh = [reader w2sX:p.headPos.x y:p.headPos.y z:p.headPos.z];
-            CGPoint ff = [reader w2sX:p.worldPos.x y:p.worldPos.y z:p.worldPos.z];
-            if (!isfinite(hh.x) || !isfinite(hh.y) || hh.x < -9990) { wN++; continue; }
-            if (hh.x < -100 || hh.x > VW + 100 || hh.y < -100 || hh.y > VH + 100) { oN++; continue; }
-            if (fabsf((float)(ff.y - hh.y)) < 2) bN++;
-        }
-    }
+    // #103: WHY blank? one line per ≥5 s with per-gate counts.
+    BOOL computedBlank = (cfg.espEnabled && _scratch.count == 0 && players.count > 2);
     static CFAbsoluteTime sBlankLogAt = 0;
     if (computedBlank && tNow - sBlankLogAt > 5.0) {
         sBlankLogAt = tNow;
         float eye3[3] = {0, 0, 0};
         [reader camEye:eye3];
         FFOLog([NSString stringWithFormat:
-            @"ESP blank: dead=%d mate=%d w2s=%d off=%d bh=%d vpStale=%d why=%d eye=(%.0f,%.0f,%.0f)",
-            dN, mN, wN, oN, bN, [reader vpIsStale], [reader projWhy],
-            eye3[0], eye3[1], eye3[2]]);
-    }
-
-    // #103 keep-last: a transient blank frame reuses the previous boxes
-    // so the ESP NEVER visibly disappears. #126 anti-ghost: NO hold when
-    // players merely left the screen (fast pan, oN>0) or the camera eye
-    // jumped >3 m; window shortened 1.2 → 0.6 s.
-    static NSArray<NSValue *>  *sHoldBoxes = nil;
-    static NSArray<FFPlayer *> *sHoldPlayers = nil;
-    static CFAbsoluteTime sHoldAt = 0;
-    static float sHoldCam[3] = {0, 0, 0};
-    NSArray<NSValue *>  *renderBoxes  = boxes;
-    NSArray<FFPlayer *> *renderPlayers = boxP;
-    float ce[3] = {0, 0, 0};
-    [reader camEye:ce];
-    BOOL camJump = (fabsf(ce[0] - sHoldCam[0]) + fabsf(ce[1] - sHoldCam[1]) +
-                    fabsf(ce[2] - sHoldCam[2])) > 3.0f;
-    if (computedBlank && sHoldBoxes.count > 0 && tNow - sHoldAt < 0.6 &&
-        oN == 0 && dN < (int)players.count && !camJump) {
-        renderBoxes = sHoldBoxes;
-        renderPlayers = sHoldPlayers;
-        static CFAbsoluteTime sHoldLogAt = 0;
-        if (tNow - sHoldLogAt > 5.0) {
-            sHoldLogAt = tNow;
-            FFOLog([NSString stringWithFormat:@"ESP held last %lu boxes (blank frame)",
-                    (unsigned long)sHoldBoxes.count]);
-        }
-    } else if (boxes.count > 0) {
-        sHoldBoxes = boxes;
-        sHoldPlayers = boxP;
-        sHoldAt = tNow;
-        sHoldCam[0] = ce[0]; sHoldCam[1] = ce[1]; sHoldCam[2] = ce[2];
-    }
-
-    // #100 VP self-heal: a bad probed matrix blanks EVERY box while
-    // players exist (log saw: VP accepted → boxes=0 players=7). If that
-    // persists >2 s, drop the matrix → lookAt fallback + reprobe.
-    static CFAbsoluteTime sAllBlanked = 0;
-    if (cfg.espEnabled && computedBlank) {
-        if (sAllBlanked == 0) sAllBlanked = tNow;
-        else if (tNow - sAllBlanked > 2.0 && oN == 0) {
-            // #130 drop ONLY on true projection failure (nobody merely
-            // off-screen): the 11:34 log dropped good matrices right
-            // after off=1..4 blanks (fast pan) → reprobe gap →
-            // cascading "VP dropped / held last N boxes" bursts.
-            sAllBlanked = 0;
-            [reader dropVP];   // logs itself only when a VP was active
-        }
-    } else {
-        sAllBlanked = 0;
-    }
-
-    // #94 box coordinate diagnostic (1 per 15 s while boxes exist)
-    if (boxes.count > 0) {
-        static CFAbsoluteTime sBox0At = 0;
-        if (tNow - sBox0At > 15.0) {
-            sBox0At = tNow;
-            FFESPBox b0;
-            [boxes[0] getValue:&b0];
-            FFOLog([NSString stringWithFormat:
-                @"box0=(%.0f,%.0f,%.0f,%.0f) view=%.0fx%.0f n=%lu",
-                b0.x, b0.y, b0.width, b0.height,
-                self.bounds.size.width, self.bounds.size.height,
-                (unsigned long)boxes.count]);
-        }
+            @"ESP blank: players=%lu vpStale=%d why=%d z=%.2f",
+            (unsigned long)players.count, [reader vpIsStale],
+            [reader projWhy], (double)[reader effectiveZoom]]);
     }
 
     // #126 perf: update_data duration + vm_read rate (1 line / 10 s)
@@ -429,23 +485,49 @@ typedef struct {
             @"perf: up=%.2fms reads=%llu/s boxes=%lu",
             (tNow - tUp0) * 1000.0,
             (unsigned long long)((rc - sPerfRc) / 10),
-            (unsigned long)boxes.count]);
+            (unsigned long)_scratch.count]);
         sPerfAt = tNow;
         sPerfRc = rc;
     }
+}
 
-    // #129 hand the snapshot to the MAIN thread for painting only —
-    // this whole method now runs on FFESPQueue (reads never touch main).
-    NSArray<FFPlayer *> *rp = renderPlayers;
-    NSArray<NSValue *>  *rb = renderBoxes;
-    __weak FFESPView *ws = self;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [ws applyFramePlayers:rp boxes:rb];
-    });
+// Main-thread apply: memcpy the snapshot, then repaint only if the
+// geometry actually changed (setNeedsDisplay is coalesced by UIKit, so
+// a single call per changed frame is enough).
+- (void)applyFrame:(FFESPBox *)tmp
+             count:(NSUInteger)n
+             hash:(uint64_t)h
+           players:(NSArray<FFPlayer *> *)players {
+    if (n == 0) {
+        free(tmp);
+        _frontCount = 0;
+        _frontPlayers = nil;
+        _frontHash = h;
+        [self setNeedsDisplay];
+        return;
+    }
+    if (_frontCap < n) {
+        FFESPBox *nb = (FFESPBox *)realloc(_frontBoxes, n * sizeof(FFESPBox));
+        if (!nb) { free(tmp); return; }
+        _frontBoxes = nb;
+        _frontCap = n;
+    }
+    memcpy(_frontBoxes, tmp, n * sizeof(FFESPBox));
+    free(tmp);
+    _frontCount = n;
+    _frontPlayers = players;
+    _frontHash = h;
+    // #135: with many targets, paint every other frame — the overlay is
+    // still 30 Hz (imperceptible for boxes) while the render thread gets
+    // an idle slot for memory reads.
+    _paintTick++;
+    if (n > 14 && (_paintTick & 1)) return;
+    [self setNeedsDisplay];
 }
 
 - (void)dealloc {
     if (_pump) dispatch_source_cancel(_pump);
+    free(_frontBoxes);
 }
 
 @end
@@ -633,8 +715,9 @@ typedef struct {
 
 - (void)drawPlayers:(NSArray *)players {
     // Fl0rk structure: update_data (@60fps) pulls [FFGame shared].players
-    // itself; this method stays for API compat only. Clearing when ESP is
-    // OFF is handled by the cfg.espEnabled gate inside update_data.
+    // itself; this method stays for API compat only. Switching ESP off (or
+    // losing every target) clears the boxes via the empty-frame handoff in
+    // update_data, not here.
     (void)players;
 }
 

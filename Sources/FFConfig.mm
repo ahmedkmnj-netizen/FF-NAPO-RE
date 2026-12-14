@@ -40,6 +40,13 @@
     _aimSmooth = 3.0f;
     _aimTeamCheck = YES;
     _aimBone = 0; // head
+    // #136
+    _aimAlwaysOn = YES;
+    _aimBumpCount = YES;
+    _aimRotateDirFallback = YES;
+    _aimMaxTurnRate = 900.0f;
+    _aimSnapDeg = 0.6f;
+    _aimPitchSign = 0;   // 0 = tự dò, ±1 = ép cố định
     
     // MISC defaults
     _noRecoil = NO;
@@ -70,6 +77,13 @@
     [ud setFloat:_aimSmooth forKey:@"aimSmooth"];
     [ud setBool:_aimTeamCheck forKey:@"aimTeamCheck"];
     [ud setInteger:_aimBone forKey:@"aimBone"];
+    // #136
+    [ud setBool:_aimAlwaysOn forKey:@"aimAlwaysOn"];
+    [ud setBool:_aimBumpCount forKey:@"aimBumpCount"];
+    [ud setBool:_aimRotateDirFallback forKey:@"aimRotateDirFallback"];
+    [ud setFloat:_aimMaxTurnRate forKey:@"aimMaxTurnRate"];
+    [ud setFloat:_aimSnapDeg forKey:@"aimSnapDeg"];
+    [ud setInteger:_aimPitchSign forKey:@"aimPitchSign"];
     
     // MISC
     [ud setBool:_noRecoil forKey:@"noRecoil"];
@@ -99,6 +113,14 @@
     if ([ud objectForKey:@"aimSmooth"]) _aimSmooth = [ud floatForKey:@"aimSmooth"];
     if ([ud objectForKey:@"aimTeamCheck"]) _aimTeamCheck = [ud boolForKey:@"aimTeamCheck"];
     if ([ud objectForKey:@"aimBone"]) _aimBone = [ud integerForKey:@"aimBone"];
+    // #136
+    if ([ud objectForKey:@"aimAlwaysOn"]) _aimAlwaysOn = [ud boolForKey:@"aimAlwaysOn"];
+    if ([ud objectForKey:@"aimBumpCount"]) _aimBumpCount = [ud boolForKey:@"aimBumpCount"];
+    if ([ud objectForKey:@"aimRotateDirFallback"])
+        _aimRotateDirFallback = [ud boolForKey:@"aimRotateDirFallback"];
+    if ([ud objectForKey:@"aimMaxTurnRate"]) _aimMaxTurnRate = [ud floatForKey:@"aimMaxTurnRate"];
+    if ([ud objectForKey:@"aimSnapDeg"]) _aimSnapDeg = [ud floatForKey:@"aimSnapDeg"];
+    if ([ud objectForKey:@"aimPitchSign"]) _aimPitchSign = [ud integerForKey:@"aimPitchSign"];
     
     // MISC
     if ([ud objectForKey:@"noRecoil"]) _noRecoil = [ud boolForKey:@"noRecoil"];

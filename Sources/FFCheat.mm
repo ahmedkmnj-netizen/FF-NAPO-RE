@@ -5,13 +5,21 @@
 #import "FFMemory.h"
 #import "FFConfig.h"
 #import "FFOffsets.h"
+#import "FFAim.h"
 #import <AVFoundation/AVFoundation.h>
 #include <math.h>
 #include <unistd.h>
 #include <stdatomic.h>
+#ifndef MIN
+#define MIN(a,b) ((a)<(b)?(a):(b))
+#endif
+#ifndef MAX
+#define MAX(a,b) ((a)>(b)?(a):(b))
+#endif
 // #129 shared serial ESP/aim queue (defined in FFOverlay.mm)
 dispatch_queue_t FFESPQueue(void);
 dispatch_queue_t FFESPBoneQueue(void);
+dispatch_queue_t FFAimQueue(void);
 
 // Forward
 @interface FFOverlay : NSObject
@@ -123,7 +131,10 @@ static NSData *FFSilentWAVData(void) {
     // Start tick timers
     _tickTimer = [NSTimer scheduledTimerWithTimeInterval:0.033
         target:self selector:@selector(tick) userInfo:nil repeats:YES];
-    _aimTimer = [NSTimer scheduledTimerWithTimeInterval:0.033
+    // #136: aim at 60 Hz (was 30 Hz) — a 33 ms write interval is
+    // half the frame budget and reads as "aim giật"; the tick is cheap
+    // (1-3 reads + 1 write) and runs on its own queue.
+    _aimTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 / 60.0
         target:self selector:@selector(aimTick) userInfo:nil repeats:YES];
 
     // NOTE: parent-death monitor REMOVED — standalone iOS apps always have
@@ -162,24 +173,31 @@ static NSData *FFSilentWAVData(void) {
 }
 
 // ============================================================
-// AIM TICK (6r): pick target on screen, then MEMORY-WRITE the
-// local player's aim quaternion (Player.m_CurrentAimRotation @0x1A8C).
-// Touch injection from an external app never reaches another app
-// on iOS — writing the game's own aim state is the working path.
+// AIM TICK — chọn mục tiêu trên màn hình rồi GHI bộ nhớ trạng thái
+// aim của local player. Touch injection từ app ngoài không tới được
+// process khác trên iOS, nên đường ghi state của chính game là đường
+// duy nhất (đây là lý do aim "không ăn" với kiểu inject cấy).
+//
+// #136 — 5 thay đổi cốt lõi:
+//  1) tick 60 Hz trên queue RIÊNG (trước đây 30 Hz và xếp sau frame
+//     ESP trên cùng queue → write tới trễ, aim giật/lệch)
+//  2) mặc định aim luôn chạy khi bật, không phụ thuộc hoàn toàn vào
+//     probe fire/ADS (probe dựa vào classScan, hay hỏng → aim câm)
+//  3) slerp có giới hạn tốc độ + deadband snap: không quay vòng quanh
+//     đích, không overshoot khi đến gần
+//  4) ghi 3 kênh: quaternion (chính), rotate-direction (dự phòng khi
+//     game ghi đè), counter (bắt engine nhận rotation mới)
+//  5) đọc ngược ngay sau khi ghi để biết giá trị có "dính" không
 // ============================================================
 - (void)aimTick {
     if (!_running) return;
     FFConfig *cfg = [FFConfig shared];
     if (!cfg.aimEnabled) return;
-    // #130 FIXED deadlock: #129 put atomic_store AFTER the body inside
-    // the block, but any early `return` in the body exits the BLOCK and
-    // skips it — the first pre-match tick (players.count==0) latched
-    // sAimBusy=1 forever → ZERO aimTrig/Aim scan/Aim lock lines for
-    // the whole 11:34 session. The body now lives in its own method:
-    // returns only leave that method, and the store always runs.
+    // #130: single-flight guard — drop the tick if the previous one is
+    // still running instead of queueing a backlog.
     static atomic_int sAimBusy;
     if (atomic_exchange(&sAimBusy, 1)) return;
-    dispatch_async(FFESPQueue(), ^{
+    dispatch_async(FFAimQueue(), ^{
         [self aimTickWork];
         atomic_store(&sAimBusy, 0);
     });
@@ -195,35 +213,136 @@ static NSData *FFSilentWAVData(void) {
         FFPlayer *lp = [reader localPlayer];
         if (!lp || !lp.alive) return;
 
-        // #128: lock ONLY while the trigger is live — fire button held
-        // or HUD aim/ads state ("khoá tâm vào bộ phận cơ thể địch khi
-        // tôi bắn hoặc nhắm"). Idle keeps a 1 Hz aimTrig diag so the
-        // next test log shows exactly what the game reports.
+        CFAbsoluteTime nowT = CFAbsoluteTimeGetCurrent();
+
+        // ---- engagement ------------------------------------------------
+        // #128: fire-button / ADS state is still read (telemetry + the
+        // optional "only while shooting" mode). Default is always-on:
+        // the probe depends on a runtime class scan that is routinely
+        // unavailable, and gating on it alone made the aimbot dead.
+        // #136: fire/ADS only feeds telemetry and the optional gated
+        // mode — sample at 20 Hz instead of every 60 Hz tick (each call
+        // is 5-8 vm_reads).
         int trigAim = 0;
-        BOOL trigFire = [reader readFireState:&trigAim];
-        if (!trigFire && trigAim <= 0) {
-            static CFAbsoluteTime sAimTrgAt = 0;
-            CFAbsoluteTime tG = CFAbsoluteTimeGetCurrent();
-            if (tG - sAimTrgAt > 1.0) {
-                sAimTrgAt = tG;
-                void (^hg)(NSString *) = reader.logHandler;
-                if (hg) hg([NSString stringWithFormat:
-                    @"aimTrig: fire=%d ads=%d (idle — lock gated)", trigFire, trigAim]);
+        BOOL trigFire = NO;
+        static int sTrigTick = 0;
+        static BOOL sTrigFire = NO;
+        static int sTrigAim = 0;
+        if ((sTrigTick++ % 3) == 0) {
+            trigFire = [reader readFireState:&trigAim];
+            sTrigFire = trigFire;
+            sTrigAim = trigAim;
+        } else {
+            trigFire = sTrigFire;
+            trigAim = sTrigAim;
+        }
+        static CFAbsoluteTime sAimStart = 0;
+        static CFAbsoluteTime sAimLast = 0;
+        static BOOL sSawTrigger = NO;
+        static CFAbsoluteTime sAimIdleLog = 0;
+        static CFAbsoluteTime sFallbackLog = 0;
+        if (sAimStart == 0) { sAimStart = nowT; sAimLast = nowT; }
+        if (trigFire || trigAim > 0) sSawTrigger = YES;
+
+        if (!cfg.aimAlwaysOn && !trigFire && trigAim <= 0) {
+            // "Máy chĩa khi tôi bắn": giữ gating, nhưng nếu probe không
+            // báo trigger nào trong 3 giây thì coi là probe hỏng và tự
+            // chuyển always-on — nếu không aim sẽ câm hoàn toàn.
+            if (!sSawTrigger && nowT - sAimStart > 3.0) {
+                if (nowT - sFallbackLog > 5.0) {
+                    sFallbackLog = nowT;
+                    void (^h)(NSString *) = reader.logHandler;
+                    if (h) h(@"aim: trigger probe never fired → always-on fallback");
+                }
+            } else {
+                if (nowT - sAimIdleLog > 1.0) {
+                    sAimIdleLog = nowT;
+                    void (^h)(NSString *) = reader.logHandler;
+                    if (h) h([NSString stringWithFormat:
+                        @"aim idle: fire=%d ads=%d (gated)", trigFire, trigAim]);
+                }
+                return;
             }
-            return;
         }
 
-        // #99: the app UI is portrait → UIScreen bounds = {414,736} →
-        // center was (207,368) while the ESP view is landscape (368,207)
-        // → every target sat OUTSIDE the FOV radius → aimbot never fired
-        // ("aimbot không có tác dụng lúc bật"). Landscape-locked app:
-        // cx = MAX/2, cy = MIN/2 — correct in either bound order.
+        // ---- screen geometry ------------------------------------------
+        // #99: landscape-locked app → centre is (MAX/2, MIN/2). The old
+        // portrait centre (207,368) put every target outside the cone.
         CGRect sb = [UIScreen mainScreen].bounds;
         CGFloat W = MAX(sb.size.width, sb.size.height);
         CGFloat H = MIN(sb.size.width, sb.size.height);
         CGPoint screenCenter = CGPointMake(W / 2, H / 2);
         [reader setScreenW:(float)W h:(float)H];
-        [reader beginFrameVP];   // #100 matrix refresh even if ESP draw off
+        // beginFrameVP re-reads the whole 16-float VP matrix; the ESP
+        // pump already refreshes it at 60 Hz, so sample it at 30 Hz here
+        // (the scoped zoom is eased, 30 Hz is imperceptible).
+        static int sVpTick = 0;
+        if ((sVpTick++ & 1) == 0) [reader beginFrameVP];
+
+        // ---- #136 quaternion convention calibration -------------------
+        // Unity stores pitch positive = looking DOWN, so a target above
+        // the crosshair needs a NEGATIVE pitch. Some builds (or a
+        // re-purposed field) use the opposite sign. Rather than guess,
+        // compare the quaternion the game currently holds with the look
+        // direction taken from the validated VP matrix (fallback:
+        // m_CurrentRotateDirection) and pick the sign that reproduces it.
+        // Runs once per session.
+        static int sPitchSign = 0;
+        static BOOL sPitchCalibTried = NO;
+        // Chỉ dò khi không ngắm: khi scope mở, quaternion aim có thể
+        // lệch khỏi hướng nhìn (ADS offset) → so sánh sẽ sai dấu.
+        if (sPitchSign == 0 && !sPitchCalibTried && cfg.aimPitchSign == 0 &&
+            ![reader scopedViewActive]) {
+            sPitchCalibTried = YES;
+            float vf[3] = {0.f, 0.f, 0.f};
+            BOOL haveV = [reader viewForward:vf];
+            if (!haveV) {
+                FFMemory *cm = [FFMemory shared];
+                float rd[3] = {0.f, 0.f, 0.f};
+                if ([cm read:lp.address + OFF_PLAYER_ROTATE_DIR to:rd size:12] &&
+                    isfinite(rd[0]) && isfinite(rd[1]) && isfinite(rd[2])) {
+                    float rl = sqrtf(rd[0]*rd[0] + rd[1]*rd[1] + rd[2]*rd[2]);
+                    if (rl > 1e-3f) {
+                        vf[0] = rd[0]/rl; vf[1] = rd[1]/rl; vf[2] = rd[2]/rl;
+                        haveV = YES;
+                    }
+                }
+            }
+            if (haveV) {
+                float qc[4] = {0.f, 0.f, 0.f, 1.f};
+                if ([[FFMemory shared] read:lp.address + OFF_PLAYER_AIM_QUAT
+                                        to:qc size:16]) {
+                    float ql = sqrtf(qc[0]*qc[0] + qc[1]*qc[1] + qc[2]*qc[2] + qc[3]*qc[3]);
+                    if (ql > 0.5f && ql < 2.f) {
+                        for (int i = 0; i < 4; i++) qc[i] /= ql;
+                        FFAimVec3 u = [[FFAim shared] forwardFromQuat:qc];
+                        // forwardFromQuat là nghịch đảo của
+                        // quatFromDir(..., -1). Nếu nó trả về đúng hướng
+                        // nhìn hiện tại (u.y cùng dấu vf.y) thì quaternion
+                        // của game dùng convention Unity (pitch dương =
+                        // nhìn xuống) → pitchSign = -1. Ngược dấu → đảo.
+                        if (fabsf(vf[1]) > 0.05f)
+                            sPitchSign = (u.y * vf[1] > 0.f) ? -1 : 1;
+                    }
+                }
+            }
+            if (sPitchSign == 0) sPitchSign = -1;
+            void (^hCal)(NSString *) = reader.logHandler;
+            if (hCal)
+                hCal([NSString stringWithFormat:@"aim: quaternion pitchSign=%d (auto)", sPitchSign]);
+        }
+        int pitchSign = (cfg.aimPitchSign != 0) ? cfg.aimPitchSign : sPitchSign;
+        // #135: while scoped the same ANGLE covers zs× more pixels, so the
+        // lock radius and the circle drawn by FFOverlay must both scale.
+        float fovPx = [reader aimRadiusPxForFov:cfg.aimFov
+                                         width:(float)W
+                                        height:(float)H];
+
+        // #104: all-mate guard (FFA/training share TeamColorStr).
+        BOOL allMateAim = (players.count > 1);
+        if (allMateAim) {
+            for (FFPlayer *ap in players) if (!ap.isTeammate) { allMateAim = NO; break; }
+        }
 
         FFPlayer *best = nil;
         float bestDist = 1e9f;
@@ -232,23 +351,19 @@ static NSData *FFSilentWAVData(void) {
         static uint64_t sAimLockAd = 0;
         FFPlayer *lockP = nil;
         float lockDist = 1e9f, lockWorld = 1e9f;
-        // #100 SAME formula as the on-screen FOV circle ((aimFov/90)*short
-        // side): the old H/2-based radius was HALF the drawn circle → the
-        // user aimed inside the circle and still got no lock ("aimbot
-        // không hoạt động").
-        float fovPx = MAX(cfg.aimFov, 1.f) * (float)MIN(W, H) / 90.0f;
 
-        // #104: same all-mate guard as ESP — wrong YES flags must not
-        // blind the aimbot (FFA/training: everyone shares TeamColorStr).
-        BOOL allMateAim = (players.count > 1);
-        if (allMateAim) {
-            for (FFPlayer *ap in players) if (!ap.isTeammate) { allMateAim = NO; break; }
-        }
         for (FFPlayer *p in players) {
             if (!p.alive) continue;
             if (p.address == lp.address) continue;   // #106 never lock SELF
             if (cfg.aimTeamCheck && p.isTeammate && !allMateAim) continue;
-            if (cfg.espMaxDistance > 0 && p.distance > cfg.espMaxDistance) continue;
+            // Eye→target distance recomputed from live positions (the
+            // cached p.distance is only refreshed by the 2 Hz scan; a
+            // stale value could pick the wrong of two close enemies).
+            float wdx = p.worldPos.x - lp.headPos.x;
+            float wdy = p.worldPos.y - lp.headPos.y;
+            float wdz = p.worldPos.z - lp.headPos.z;
+            float pDist = sqrtf(wdx * wdx + wdy * wdy + wdz * wdz);
+            if (cfg.espMaxDistance > 0 && pDist > cfg.espMaxDistance) continue;
             // Project the head directly at aim rate — stored headScreen
             // coords were scan-rate (0.5 s) and absent with ESP off.
             CGPoint hs = [reader w2sX:p.headPos.x y:p.headPos.y z:p.headPos.z];
@@ -257,13 +372,11 @@ static NSData *FFSilentWAVData(void) {
             float dy = (float)hs.y - (float)screenCenter.y;
             float dist = sqrtf(dx * dx + dy * dy);
             if (dist > fovPx) continue;
-            // #132 NEAR-FIRST (user: "ưu tiên aim enemy ở gần trước
-            // xa sau"): WORLD distance decides, screen distance only
-            // breaks ties. Old screen-nearest flickered between close
-            // enemies under recoil → aim fought itself ("lúc bắn súng
-            // aim ko hoạt động" — punch = manual aim = stable lock).
-            if (!best || p.distance < bestWorld ||
-                (p.distance == bestWorld && dist < bestDist)) {
+            // #132 NEAR-FIRST (world distance decides; screen distance
+            // only breaks ties) — screen-nearest flickered between close
+            // enemies under recoil.
+            if (!best || pDist < bestWorld ||
+                (pDist == bestWorld && dist < bestDist)) {
                 best = p; bestWorld = p.distance; bestDist = dist;
             }
             if (p.address == sAimLockAd) {
@@ -271,8 +384,8 @@ static NSData *FFSilentWAVData(void) {
             }
         }
         // #132 sticky: keep the previous target while it stays within
-        // 15% of the nearest candidate (anti-flicker); a clearly
-        // closer enemy takes over.
+        // 15% of the nearest candidate (anti-flicker); a clearly closer
+        // enemy takes over.
         if (lockP && best && lockP != best &&
             lockWorld <= bestWorld * 1.15f) {
             best = lockP; bestDist = lockDist; bestWorld = lockWorld;
@@ -286,9 +399,9 @@ static NSData *FFSilentWAVData(void) {
                 sAimScanAt = tS;
                 void (^h0)(NSString *) = [FFGameReader shared].logHandler;
                 if (h0) h0([NSString stringWithFormat:
-                    @"Aim scan: n=%lu inFov=0 fov=%.0fpx center=(%.0f,%.0f)",
+                    @"Aim scan: n=%lu inFov=0 fov=%.0fpx center=(%.0f,%.0f) z=%.2f",
                     (unsigned long)players.count, fovPx,
-                    screenCenter.x, screenCenter.y]);
+                    screenCenter.x, screenCenter.y, (double)[reader effectiveZoom]]);
             }
             return;
         }
@@ -298,17 +411,14 @@ static NSData *FFSilentWAVData(void) {
         [reader boneMapDiag:best];
 
         // #129 REAL BONES: refresh the target's bone cache at 5 Hz
-        // (aimTick 30 Hz / 6) and re-base by the live worldPos delta
+        // (aimTick 60 Hz / 12) and re-base by the live worldPos delta
         // every tick — anatomically exact head/neck/chest with no extra
         // reads per frame. Fallback = the old approx offsets.
         static uint64_t sBoneAddr = 0;
         static int sBonePhase = 0;
-        if (best.address != sBoneAddr || (sBonePhase++ % 6) == 0) {
-            // #131 bones OFF the esp queue — inline refreshBones
-            // (3 posExt walks ≈6-15 ms) + boneMap (10 walks ≈10-20 ms)
-            // were hitching ESP frames on the shared serial queue.
-            // Parallel serial queue; struct re-read next tick (worst
-            // case one stale frame — delta rebase fixes translation).
+        if (best.address != sBoneAddr || (sBonePhase++ % 12) == 0) {
+            // #131 bones run OFF the aim queue: refreshBones walks 3
+            // nodes (~6-15 ms) and would otherwise stall aim ticks.
             FFPlayer *bp = best;
             dispatch_async(FFESPBoneQueue(), ^{
                 [reader refreshBones:bp];
@@ -323,12 +433,9 @@ static NSData *FFSilentWAVData(void) {
         } else {
             int bi = (ab == 1) ? 1 : (ab == 3) ? 2 : 0;
             if (best.bones.ok[bi]) {
-                tgt.x = best.bones.pos[bi].x +
-                        (best.worldPos.x - best.bones.ref.x);
-                tgt.y = best.bones.pos[bi].y +
-                        (best.worldPos.y - best.bones.ref.y);
-                tgt.z = best.bones.pos[bi].z +
-                        (best.worldPos.z - best.bones.ref.z);
+                tgt.x = best.bones.pos[bi].x + (best.worldPos.x - best.bones.ref.x);
+                tgt.y = best.bones.pos[bi].y + (best.worldPos.y - best.bones.ref.y);
+                tgt.z = best.bones.pos[bi].z + (best.worldPos.z - best.bones.ref.z);
             } else if (bi == 2) {
                 tgt = best.worldPos; tgt.y += 1.42f;   // neck approx
             } else if (bi == 1) {
@@ -336,58 +443,138 @@ static NSData *FFSilentWAVData(void) {
             }
         }
 
+        // ---- direction + quaternion ------------------------------------
         FFVector3 src = lp.headPos;   // eye level ≈ head
-        float f[3] = {tgt.x - src.x, tgt.y - src.y, tgt.z - src.z};
-        float fl = sqrtf(f[0]*f[0] + f[1]*f[1] + f[2]*f[2]);
+        FFAimVec3 dir = {tgt.x - src.x, tgt.y - src.y, tgt.z - src.z};
+        float fl = sqrtf(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);
         if (fl < 0.5f) return;
-        f[0] /= fl; f[1] /= fl; f[2] /= fl;
+        dir.x /= fl; dir.y /= fl; dir.z /= fl;
+        float tq[4];
+        [FFAim shared].quatFromDir:dir pitchSign:pitchSign out:tq];
 
-        // Unity world direction → quaternion (qY(yaw) ⊗ qX(pitch))
-        float yaw = atan2f(f[0], f[2]);
-        float pitch = asinf(f[1] > 1.f ? 1.f : (f[1] < -1.f ? -1.f : f[1]));
-        float cy = cosf(yaw * 0.5f), sy = sinf(yaw * 0.5f);
-        float cp = cosf(pitch * 0.5f), sp = sinf(pitch * 0.5f);
-        float tq[4] = { cy * sp, sy * cp, -sy * sp, cy * cp };
-
-        // Smooth: nlerp toward target from current aim rotation
-        float cur[4] = {0, 0, 0, 1};
         FFMemory *mem = [FFMemory shared];
         uint64_t aimAddr = lp.address + OFF_PLAYER_AIM_QUAT;
-        [mem read:aimAddr to:cur size:16];
-        float dot = cur[0]*tq[0] + cur[1]*tq[1] + cur[2]*tq[2] + cur[3]*tq[3];
-        if (dot < 0) { for (int i = 0; i < 4; i++) tq[i] = -tq[i]; }
-        float t = 1.0f / MAX(cfg.aimSmooth, 1.0f);
-        // #132 final-approach snap — under ~24 px stop easing and
-        // close hard ("aim vẫn chưa đủ chặt").
-        if (bestDist < 24.f) t = MAX(t, 0.55f);
-        float q[4];
-        for (int i = 0; i < 4; i++) q[i] = cur[i] + (tq[i] - cur[i]) * t;
-        float ql = sqrtf(q[0]*q[0] + q[1]*q[1] + q[2]*q[2] + q[3]*q[3]);
-        if (ql < 1e-6f) return;
-        for (int i = 0; i < 4; i++) q[i] /= ql;
+        float cur[4] = {0.f, 0.f, 0.f, 1.f};
+        if (![mem read:aimAddr to:cur size:16]) {
+            static CFAbsoluteTime sAimRdFail = 0;
+            if (nowT - sAimRdFail > 5.0) {
+                sAimRdFail = nowT;
+                void (^h)(NSString *) = reader.logHandler;
+                if (h) h([NSString stringWithFormat:
+                    @"Aim read FAILED @0x%llX", aimAddr]);
+            }
+            return;
+        }
+        float cn = sqrtf(cur[0]*cur[0] + cur[1]*cur[1] + cur[2]*cur[2] + cur[3]*cur[3]);
+        if (!(cn > 0.5f && cn < 2.f)) { cur[0] = 0.f; cur[1] = 0.f; cur[2] = 0.f; cur[3] = 1.f; }
 
+        // ---- smoothing: slerp, capped turn rate, snap deadband --------
+        float dt = nowT - sAimLast;
+        sAimLast = nowT;
+        if (dt < 1.f / 240.f) dt = 1.f / 240.f;
+        if (dt > 1.f / 20.f) dt = 1.f / 20.f;
+
+        FFAim *aim = [FFAim shared];
+        float err = [aim angleBetween:cur target:tq];
+        // "Smooth" = fraction of the remaining angle closed per tick
+        // (1/3 with the default 3.0 — same as before the fix).
+        float step = err / MAX(cfg.aimSmooth, 1.f);
+        // Hard turn-rate ceiling: a single huge delta is what makes aim
+        // visibly "teleport" and then snap back (game clamps it).
+        float cap = cfg.aimMaxTurnRate * 3.14159265358979f / 180.f * dt;
+        if (step > cap) step = cap;
+        // Deadband: once inside the snap radius, write the target exactly
+        // — this is what stops the aim from orbiting a head.
+        if (err <= cfg.aimSnapDeg * 3.14159265358979f / 180.f)
+            step = err + 0.0005f;
+        float q[4];
+        [aim slerpStep:cur target:tq maxStep:step out:q];
+
+        // ---- write + verify -------------------------------------------
+        static uint64_t sAimAddr = 0;
+        static float sAimLastQ[4] = {0.f, 0.f, 0.f, 0.f};
+        static BOOL sAimStuck = NO;
+        BOOL sameAddr = (sAimAddr == aimAddr);
+        if (!sameAddr) { sAimStuck = NO; sAimAddr = aimAddr; }
+        BOOL identical = sameAddr &&
+            fabsf(sAimLastQ[0] - q[0]) < 1e-5f &&
+            fabsf(sAimLastQ[1] - q[1]) < 1e-5f &&
+            fabsf(sAimLastQ[2] - q[2]) < 1e-5f &&
+            fabsf(sAimLastQ[3] - q[3]) < 1e-5f;
+        // Chỉ được bỏ qua lần ghi khi giá trị vừa ghi vẫn còn nằm
+        // nguyên trong bộ nhớ (game không ghi đè) — nếu game ghi đè mỗi
+        // frame thì phải ghi lại liên tục.
+        BOOL canSkip = NO;
+        if (identical && sAimStuck) {
+            float rbSkip[4] = {0.f, 0.f, 0.f, 0.f};
+            canSkip = [mem read:aimAddr to:rbSkip size:16] &&
+                fabsf(rbSkip[0] - q[0]) < 5e-3f &&
+                fabsf(rbSkip[1] - q[1]) < 5e-3f &&
+                fabsf(rbSkip[2] - q[2]) < 5e-3f &&
+                fabsf(rbSkip[3] - q[3]) < 5e-3f;
+            if (!canSkip) sAimStuck = NO;
+        }
+        if (!canSkip) {
+            if (![mem write:aimAddr from:q size:16]) {
+                static CFAbsoluteTime sAimFailAt = 0;
+                if (nowT - sAimFailAt > 5.0) {
+                    sAimFailAt = nowT;
+                    void (^h)(NSString *) = reader.logHandler;
+                    if (h) h([NSString stringWithFormat:
+                        @"Aim write FAILED @0x%llX", aimAddr]);
+                }
+                NSLog(@"[Aim] write FAILED to 0x%llX", aimAddr);
+            } else {
+            sAimLastQ[0] = q[0]; sAimLastQ[1] = q[1];
+            sAimLastQ[2] = q[2]; sAimLastQ[3] = q[3];
+            sAimStuck = NO;
+            // Read-back: does the game keep what we wrote, or overwrite
+            // it next frame? Overwrite ⇒ fall back to the auxiliary
+            // channels below.
+            float rb[4] = {0.f, 0.f, 0.f, 0.f};
+            BOOL stuck = [mem read:aimAddr to:rb size:16] &&
+                fabsf(rb[0] - q[0]) < 5e-3f &&
+                fabsf(rb[1] - q[1]) < 5e-3f &&
+                fabsf(rb[2] - q[2]) < 5e-3f &&
+                fabsf(rb[3] - q[3]) < 5e-3f;
+            if (stuck) {
+                sAimStuck = YES;
+            } else {
+                // rotate-direction: most turn controllers integrate this
+                // vector every frame, so it keeps working even when the
+                // quaternion slot is rewritten by the game.
+                if (cfg.aimRotateDirFallback) {
+                    uint64_t rdAddr = lp.address + OFF_PLAYER_ROTATE_DIR;
+                    float rd[3] = {dir.x, dir.y, dir.z};
+                    [mem write:rdAddr from:rd size:12];
+                }
+                // bump the "new aim rotation" counter so the engine
+                // re-applies the quaternion instead of ignoring it.
+                if (cfg.aimBumpCount) {
+                    uint64_t cntAddr = lp.address + OFF_PLAYER_SETAIM_COUNT;
+                    uint64_t c = 0;
+                    if ([mem readU64:cntAddr to:&c])
+                        [mem writeU64:cntAddr val:c + 1];
+                }
+                static CFAbsoluteTime sStickLog = 0;
+                if (nowT - sStickLog > 3.0) {
+                    sStickLog = nowT;
+                    void (^h)(NSString *) = reader.logHandler;
+                    if (h) h(@"aim: write overwritten by game → rotate-dir fallback");
+                }
+            }
+        }
+        }   // end if (!canSkip)
+
+        // ---- telemetry -------------------------------------------------
         void (^h)(NSString *) = [FFGameReader shared].logHandler;
-        if ([mem write:aimAddr from:q size:16]) {
-            // #99: visible, rate-limited lock log — NSLog never reaches
-            // the panel, so aim activity was invisible during testing.
-            static CFAbsoluteTime sAimLogAt = 0;
-            CFAbsoluteTime tA = CFAbsoluteTimeGetCurrent();
-            if (tA - sAimLogAt > 2.0) {
-                sAimLogAt = tA;
-                if (h) h([NSString stringWithFormat:
-                    @"Aim lock: %dm off-center %.0fpx fov=%.0fpx yaw=%.0f f=%d a=%d",
-                    (int)fl, bestDist, fovPx, yaw * 180.f / 3.1415926f,
-                    trigFire, trigAim]);
-            }
-        } else {
-            static CFAbsoluteTime sAimFailAt = 0;
-            CFAbsoluteTime tB = CFAbsoluteTimeGetCurrent();
-            if (tB - sAimFailAt > 5.0) {
-                sAimFailAt = tB;
-                if (h) h([NSString stringWithFormat:
-                    @"Aim write FAILED @0x%llX", aimAddr]);
-            }
-            NSLog(@"[Aim] write FAILED to 0x%llX", aimAddr);
+        static CFAbsoluteTime sAimLogAt = 0;
+        if (h && nowT - sAimLogAt > 2.0) {
+            sAimLogAt = nowT;
+            h([NSString stringWithFormat:
+                @"Aim lock: %dm off-center %.0fpx fov=%.0fpx z=%.2f err=%.1fdeg f=%d a=%d",
+                (int)fl, bestDist, fovPx, (double)[reader effectiveZoom],
+                err * 57.2958f, trigFire, trigAim]);
         }
     }
 }

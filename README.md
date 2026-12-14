@@ -68,6 +68,21 @@ cd ff && zip -r ../output.ipa Payload
 python3 auto_offset.py dump.cs -o Sources/FFOffsets.h --version 1.133.0
 ```
 
+## Lỗi đã sửa (bản hiện tại)
+
+`docs/DEEP_ANALYSIS.md` mô tả chi tiết nguyên nhân gốc và cơ chế từng bản sửa.
+
+| Triệu chứng | Nguyên nhân gốc | Bản sửa |
+|---|---|---|
+| ESP nặng CPU/GPU khi đông người | 10–40 `vm_read` cho mỗi người chơi mỗi lần refresh; cấp phát `NSValue` + `UIBezierPath` theo người chơi mỗi frame; vẽ lại toàn màn hình 60 Hz kể cả khi scene tĩnh | Cadence đọc thích ứng theo số người; frame buffer liền mạch; vẽ bằng `CGPath`; băm hình học để bỏ repaint khi tĩnh; giới hạn 30 Hz khi >14 box |
+| ESP thu nhỏ + lệch khi bật scope | Chỉ học focal hip (`r1` 1.35–1.90), ép `_adsZ = 1` khi scope phóng to focal (`m5 ≈ 2.1–2.8`); fallback lookAt còn sai parallax | Hai slot focal riêng (`_tanH` / `_tanHScope`); `zs = tanH_hip / tanH_scope` nhân độ lệch khỏi tâm; VP matrix (đã bake camera scope) được ưu tiên khi zoom |
+| Aim "câm" khi cầm súng | Aim bị chặn bởi `readFireState`, hàm phụ thuộc `classScan` và hay trả `NO` mãi | Mặc định `aimAlwaysOn`; tự chuyển always-on nếu probe không bao giờ báo trigger; probe vẫn dùng cho telemetry |
+| Aim giật / không chặt | 30 Hz trên cùng queue với render; nlerp không có deadband; bước quay tính theo nửa góc (gấp đôi); một kênh ghi bị game ghi đè | Tick 60 Hz trên queue riêng; slerp có trần tốc độ + deadband snap; tự dò quy ước pitch; 3 kênh ghi kèm đọc ngược; bỏ ghi lặp khi giá trị còn nguyên |
+| Aim lệch khi ngắm scope | Bán kính FOV tính bằng pixel cố định trong khi view bị zoom | `aimRadiusPxForFov` nhân `zs`, dùng chung một hằng số cho vòng FOV và điều kiện khóa mục tiêu |
+
+Cài đặt mới (menu **AIMBOT**): `Always On`, `Turn Rate` (900°/s), `Snap`
+(0.6°), `Rotate Dir Fallback`.
+
 ## Credits
 
 - mkiw1464-debug/hshshhzhzhzbz — dylib injection architecture

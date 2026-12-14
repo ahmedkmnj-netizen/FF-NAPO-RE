@@ -26,6 +26,19 @@
 // ones between scans. Cheap: PRI var0/1 + recycle + posExt per player.
 - (void)refreshFrame:(NSArray<FFPlayer *> *)players;
 
+// --- scoped (ADS) view helpers -------------------------------------
+// #135: the projection focal CHANGES when the scope opens. Keeping a
+// separate scoped tan-half-angle lets project() reproduce the zoom
+// instead of squeezing every box toward the screen centre.
+- (float)effectiveZoom;                 // 1 = hip-fire, >1 = scope magnification
+- (BOOL)scopedViewActive;               // scope focal measured this frame
+// World-space look direction derived from the validated VP matrix
+// (negated row 3). Used to self-calibrate the aim-quaternion convention.
+- (BOOL)viewForward:(float *)out;
+- (float)aimRadiusPxForFov:(float)fovDeg
+                       width:(float)w
+                      height:(float)h;
+
 // Get local player
 - (FFPlayer *)localPlayer;
 

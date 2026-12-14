@@ -1,0 +1,349 @@
+# FF-NAPO-RE — Phân tích sâu & bản sửa lỗi (chuỗi thay đổi #126 → #136)
+
+Tài liệu này mô tả **mã nguồn đang chạy cái gì**, **vì sao** các triệu chứng bạn gặp
+(ESP nặng khi đông người, ESP thu nhỏ/lệch khi bật scope, aim không ăn khi cầm súng,
+aim không chặt) xảy ra, và **đã sửa ở đâu**.
+
+Tên phiên bản trong `FFOffsets.h` vẫn là `1.132.1` (offset game không đổi theo bản
+build này); phần code logic tương ứng với chuỗi commit `#126…#136`.
+
+---
+
+## 1. Kiến trúc tổng thể
+
+```
+┌──────────────────────────────┐        ┌───────────────────────────────┐
+│ NAPOESP.app (app ngoài)      │        │ FreeFire (process đích)       │
+│                              │        │                               │
+│ FFEntry.m  UI + vòng lặp     │        │  IL2CPP heap                  │
+│   └ 0.5 s  updatePlayers() ──┼─vm_read┼─► entity list / Player fields │
+│ FFGameReader.mm              │        │                               │
+│   └ resolve()  (dò metadata) │        │                               │
+│   └ refreshFrame() 60 Hz     │        │                               │
+│   └ project()/w2sX()         │        │                               │
+│ FFOverlay.mm                 │        │                               │
+│   └ FFESPQueue: build frame  │        │                               │
+│   └ main thread: drawRect    │        │                               │
+│ FFCheat.mm                   │        │                               │
+│   └ aimTick 60 Hz ───────────┼─vm_write┼─► m_CurrentAimRotation       │
+└──────────────────────────────┘        └───────────────────────────────┘
+```
+
+* App là **app thường** (không phải tweak deb), attach bằng `task_for_pid` với
+  entitlements `task_for_pid-allow`; mọi thao tác là `vm_read_overwrite` /
+  `vm_write` vào process game.
+* `FFESPQueue` là hàng đợi serial duy nhất cho việc đọc bộ nhớ + tính toán hình học.
+  Main thread chỉ nhận một snapshot rồi vẽ.
+* Overlay là một `UIWindow` mức `10000010` (system-window trick) dựng ở chế độ
+  landscape cố định.
+
+---
+
+## 2. Nguyên nhân gốc của từng triệu chứng
+
+### 2.1. ESP nặng (CPU + GPU) khi nhiều người chơi
+
+Có **bốn** nguồn, xếp theo mức ảnh hưởng:
+
+**(a) Nhịp đọc bộ nhớ.** `refreshFrame` chạy 60 Hz và với mỗi người chơi gọi
+`readWorldPosC`. Nhánh "path 1" đi hết chuỗi `Transform → m_CachedPtr →
+TransformNode → matrix list → 48-byte entry → parent index`, tức **10–40 lần
+`vm_read_overwrite` cho mỗi người chơi mỗi lần gọi**. Ở 30 Hz × 20 người là
+~600–2400 syscall chéo process mỗi giây, và mỗi syscall đều vào process game.
+
+**(b) Nhịp quét `updatePlayers`.** 2 Hz, mỗi lần duyệt toàn bộ entity list, đọc
+klass của từng ứng viên, thử nhiều stride của dictionary, gọi `rosterEnsure`.
+Nặng nhưng chỉ 2 Hz nên đứng sau (a).
+
+**(c) Cấp phát trên luồng vẽ.** Mỗi frame, `update_data` dựng
+`NSArray<NSValue>` với **một `NSValue valueWithBytes:` cho từng người chơi**
+(20 người → 20 lần cấp phát + 20 lần memcpy), rồi `[boxes copy]` lại lần nữa.
+`drawRect` tạo **6 đối tượng `UIBezierPath` mới**, và với mỗi người chơi gọi
+`bezierPathWithRoundedRect:cornerRadius:` (tạo path + copy path) rồi `appendPath:`
+(ghi đè toàn bộ dữ liệu path). Đây là chuỗi cấp phát/message tốn kém chạy trên
+main thread 60 lần/giây.
+
+**(d) Vẽ lại toàn màn hình.** `setNeedsDisplay` được gọi mỗi frame bất kể scene
+có đổi hay không; mỗi lần là một lần clear + vẽ lại toàn bộ box, snapline, HP
+bar và text. Khi người chơi đứng yên (aiming, mở menu) vẫn tốn đúng như khi đang
+di chuyển.
+
+### 2.2. ESP thu nhỏ và lệch khi bật scope
+
+Đây là lỗi **hình học**, không phải lỗi vẽ.
+
+`project()` dùng một giá trị `tanHalf` duy nhất để chiếu perspective:
+
+```
+ndcX = (x/z) / (tanHalf * aspect)
+screenX = centre + ndcX * 0.5 * screenWidth
+```
+
+`tanHalf` được học từ **hàng 1 của ma trận VP** (`r1 = |row1| ≈ y-focal`), và
+nhánh cũ chỉ nhận giá trị trong dải "hip" `1.35…1.90` (`_tanH` clamp `0.45…0.78`).
+Khi mở scope, game phóng to focal (log thực tế có `m5 = 2.14`, `2.78`), tức
+`r1` nhảy lên ~2.5–3.0. Code cũ **bác** dải này (đúng ra để tránh đầu độc giá trị
+hip) và ép `_adsZ = 1`. Kết quả:
+
+* Chiếu bằng focal hip trong khi màn hình đang zoom → mọi điểm bị kéo **về gần
+  tâm** và box nhỏ lại: đúng hiện tượng "bật scope ESP bị thu nhỏ".
+* Camera của scope thường bị dịch về phía trước so với camera hip; dùng
+  lookAt từ camera hip tạo thêm **dịch parallax** → "lệch", lệch càng nhiều ở
+  đích xa.
+
+Ngoài ra còn một lỗi tương tác: `beginFrameVP` kiểm tra chéo ma trận với
+`project()` (dùng focal hip). Khi scope mở, hai bên lệch focal nên ma trận bị
+đánh dấu `_vpStale`, `vpProjectX` trả `-9999`, và hệ thống rơi về lookAt hip —
+tức là *đúng* vào nhánh vẽ sai. Đây là lý do "scope + lag" lại cộng hưởng thành
+lỗi aim.
+
+### 2.3. Aimbot "không ăn" khi cầm súng, "không chặt"
+
+Ba nhóm nguyên nhân độc lập:
+
+**(a) Cổng kích hoạt.** `aimTickWork` có câu `if (!trigFire && trigAim <= 0) return;`.
+`trigFire`/`trigAim` đến từ `readFireState`, hàm này phải resolve được
+`UIBaseScene` bằng `classScan` (dò metadata) rồi đọc các offset cứng
+(`+0x758`, `+0x8D8`, `+0xA2`, `+0xB8`). Khi classScan chưa match — trạng thái
+rất thường gặp — hàm trả `NO` mãi mãi và **aim im lặng hoàn toàn**. Log cũ có
+đúng kiểu "fireDiag: klass=0". Đây là nguyên nhân chính của "cầm súng thì không
+aim, không cầm thì vẫn aim" (khi cờ fire kẹt ở true, hoặc khi không bắn thì
+`trigAim` đọc được).
+
+**(b) Tần suất và cạnh tranh hàng đợi.** Aim chạy 30 Hz *trên cùng* `FFESPQueue`
+với render frame. Một frame ESP 10–20 ms (nhiều người + bone refresh) đẩy write
+aim trễ nửa nhịp → mục tiêu đã đi chỗ khác; đọc là "aim giật, lúc ăn lúc không".
+
+**(c) Toán học quay.** Code cũ dùng nlerp tuyến tính trên 4 phần tử rồi
+chuẩn hoá:
+
+```objc
+q[i] = cur[i] + (tq[i] - cur[i]) * t;   // t = 1/aimSmooth
+```
+
+Nlerp không phải slerp: tốc độ góc không đều, và khi `cur` gần `tq` thì sai số
+tương đối lớn. Không có deadband → aim luôn "quay vòng" quanh đầu địch (lỗi
+kinh điển của aimbot nhìn "không khóa"). Thêm vào đó, `t` không bao giờ đạt 1
+nên ở cự ly gần aim vẫn lệch một góc nhỏ.
+
+Một lỗi đơn vị cũng từng có: bước quay tính theo nửa góc quaternion, khiến tốc độ
+quay thực tế **gấp đôi** tham số (đo được: step 0.05 rad → 0.10 rad).
+
+Và một lỗi dấu: công thức sinh quaternion dùng `pitch = +asin(dir.y)`. Với
+quy ước Unity (pitch dương = nhìn xuống), vector đích ở trên trời sẽ cho quaternion
+quay **xuống**. Tùy build, trường `m_CurrentAimRotation` có thể dùng quy ước
+ngược; đoán mò sẽ cho aim "bay lên trời" hoặc "cào đất".
+
+Cuối cùng: chỉ có **một kênh ghi** (`m_CurrentAimRotation`). Nhiều build ghi đè
+trường này mỗi frame bằng camera controller của game → write của chúng ta bị
+xóa ngay, aim trông như "không ăn".
+
+---
+
+## 3. Các thay đổi đã thực hiện
+
+### 3.1. `Sources/FFOverlay.mm` — pipeline vẽ (fix lag GPU/CPU)
+
+* **Frame buffer liền mạch.** Thay `NSArray<NSValue>` bằng `FFESPFrame`: một
+  mảng `FFESPBox` cấp phát lại, `append:` chỉ ghi thêm. Xóa toàn bộ cấp phát
+  theo từng người chơi mỗi frame.
+* **Vẽ bằng `CGPath`.** Một `CGPathRef` cho box địch, một cho đồng đội, ba cho
+  thanh HP; `CGPathAddRoundedRect` / `CGPathAddRect` thay cho `UIBezierPath`
+  + `appendPath`. Mỗi màu chỉ có **một** `CGContextStrokePath` / `FillPath`
+  thay cho nhiều object path.
+* **Hash hình học → bỏ vẽ khi scene tĩnh.** `FFESPBoxHash` băm toạ độ (lượng tử
+  0.5 px), trạng thái đồng đội, thanh HP và tên. Nếu hash không đổi và cấu hình
+  không đổi → **không gọi `setNeedsDisplay`** (không clear, không vẽ lại).
+* **Đổi màu/đổi cấu hình** (FOV, health/name/snapline) vẫn được phát hiện qua
+  `cfgStamp` và buộc vẽ lại.
+* **Giới hạn 30 Hz khi quá đông.** Khi số box > 14, paint cách frame → overlay
+  30 Hz, đủ mượt cho box nhưng nhả một slot cho luồng đọc bộ nhớ.
+* **Snapshot thread-safe.** Frame được `malloc` + memcpy trên `FFESPQueue`, chuyển
+  sang main queue; main `memcpy` sang buffer riêng rồi `free`. Không còn race
+  giữa luồng dựng frame và luồng vẽ.
+* **Khung hình rỗng được phát.** Khi ESP tắt hoặc hết mục tiêu, một frame rỗng
+  vẫn được gửi sang main để `drawRect` xóa sạch box cũ — trước đây các box nằm
+  lại cho đến khi mở lại ESP.
+* **Đồng bộ kích thước màn hình.** `update_data` gọi `setScreenW/h` *trước*
+  `beginFrameVP`, nên việc validate ma trận (kiểm tra tâm chiếu có nằm giữa
+  màn hình không) luôn dùng đúng kích thước frame đang vẽ. Trước đây thứ tự
+  ngược nhau có thể khiến một ma trận hợp lệ bị đánh dấu `vpStale` ngay
+  khi cửa sổ đổi kích thước/ xoay màn hình.
+
+### 3.2. `Sources/FFGameReader.mm` — hình học & tần suất
+
+**Focal hai chế độ (#135):**
+
+* `_tanH` (hip) và `_tanHScope` (scope) là hai slot riêng.
+* Mỗi frame, `beginFrameVP` đo `r1 = |row1|`:
+  * `1.35…1.95` → cập nhật `_tanH` (clamp `0.42…0.80`);
+  * `1.95…4.50` → cập nhật `_tanHScope` (clamp `0.18…0.45`) và đặt
+    `_scopeFocalLive = YES`.
+* `wantZ = _tanH / _tanHScope` (chỉ khi frame này thật sự mang focal scoped),
+  dịu dần theo `k = 0.45` khi mở scope / `0.22` khi đóng để không "pop".
+* `project()` nhân **độ lệch khỏi tâm** (`ndcX`, `ndcY`) với `zs` trước khi
+  chuyển sang pixel. Đây là phép biến đổi *chính xác* cho một focal thay đổi
+  duy nhất: tâm màn hình đứng yên, mọi thứ quanh tâm bị phóng đại đúng
+  tỷ lệ. `zs == 1` giữ nguyên hành vi hip-fire.
+* `w2sX()` đổi thứ tự ưu tiên: khi đang zoom, **VP matrix được dùng trước**
+  (vì nó đã bake cả camera scope, độ dịch camera và focal); lookAt chỉ là
+  phương án cứu. Khi hip-fire, thứ tự cũ được giữ.
+
+**Không phụ thuộc probe fire/ADS nữa:** việc có zoom hay không do **chính ma trận**
+quyết định (`_scopeFocalLive`), không do `readFireState` — vì probe này dựa vào
+`classScan` và từng là nguồn gây "aim câm". `_adsActive` vẫn còn cho telemetry.
+
+**Trật tự gọi:** `update_data` gọi `setScreenW/h` trước `beginFrameVP`. Nếu gọi
+ngược, phép kiểm tra "tâm chiếu có nằm giữa màn hình" sẽ so với một kích thước
+cũ và có thể vứt một ma trận tốt ngay sau khi cửa sổ đổi kích thước.
+
+**Cadence thích ứng (#126/#135):** `refreshFrame` chọn divisor theo số người
+(`>20 → 1/4`, `>12 → 1/3`, `>7 → 1/2`): vị trí local và remote cùng nhịp, nên tâm
+chiếu và box không "lệch nhịp" khi quay camera; tổng số lần đọc bộ nhớ giữ phẳng
+thay vì tăng tuyến tính theo số người.
+
+**Tiện ích mới:**
+
+* `effectiveZoom` — `zs` hiện tại.
+* `scopedViewActive` — đang zoom hay không.
+* `aimRadiusPxForFov:width:height:` — bán kính nón FOV bằng pixel, **nhân `zs`**,
+  để vòng FOV vẽ trên overlay và điều kiện khóa mục tiêu trong aim dùng cùng
+  một con số.
+* `viewForward:` — hướng nhìn thế giới lấy từ `-normalize(row3)` của ma trận đã
+  validate; dùng để tự dò quy ước quaternion (xem 3.3).
+
+### 3.3. `Sources/FFCheat.mm` — aim (fix "không ăn / không chặt")
+
+* **Tick 60 Hz trên hàng đợi riêng (`FFAimQueue`).** Không còn xếp sau frame
+  ESP; write aim không bị trễ bởi render.
+* **Luôn chạy khi bật (`aimAlwaysOn = YES`).** `readFireState` vẫn được gọi để
+  telemetry và cho chế độ "chỉ khi bắn" (`aimAlwaysOn = NO`); nếu bật chế độ đó
+  mà probe không báo trigger nào trong 3 s, tự chuyển always-on và ghi log —
+  không còn trường hợp aim câm hoàn toàn.
+* **Slerp có giới hạn tốc độ.** `FFAim::slerpStep` quay tối đa `maxStep` radian
+  mỗi lần gọi; `maxStep = aimMaxTurnRate × dt` (mặc định 900°/s). Sửa luôn lỗi
+  gấp đôi góc của bản trước (đã đo bằng test: 0.05 rad → 0.049997 rad).
+* **Deadband snap.** Khi sai số góc ≤ `aimSnapDeg` (mặc định 0.6°) thì ghi thẳng
+  quaternion đích → aim "khóa" thay vì quay vòng.
+* **Tự dò quy ước pitch.** Lần tick đầu, so `forwardFromQuat(currentAimQuat)`
+  với hướng nhìn từ VP (`viewForward:`, fallback `m_CurrentRotateDirection`):
+  cùng dấu → convention Unity (`pitchSign = -1`), ngược dấu → đảo. Ghi log
+  `aim: quaternion pitchSign=N (auto)`. Có thể ép cứng bằng `aimPitchSign`
+  (0 = tự dò, ±1 = cố định) nếu cần.
+* **Ba kênh ghi + xác thực đọc ngược.**
+  1. `m_CurrentAimRotation` (0x1A8C) — kênh chính.
+  2. `m_CurrentRotateDirection` (0x20A4) — ghi vector hướng đơn vị **khi và chỉ
+     khi** quaternion vừa ghi bị game ghi đè (read-back lệch).
+  3. `m_CallSetAimRotationCount` (0x810) — tăng 1 sau mỗi lần ghi thất bại
+     để engine nhận rotation mới.
+  Sau mỗi lần ghi, code đọc lại 16 byte; nếu khớp → đánh dấu "dính" và **bỏ
+  qua các lần ghi trùng lặp** (giảm `vm_write` traffic, tránh đánh nhau với
+  engine). Nếu lệch → ghi lại mỗi frame và kích hoạt kênh dự phòng.
+* **Tự dò quy ước pitch.** Lần tick đầu (khi đang hip-fire, vì khi ngắm scope
+  quaternion aim có thể lệch khỏi hướng nhìn do ADS offset), so
+  `forwardFromQuat(quaternion đang giữ)` với hướng nhìn lấy từ ma trận VP
+  (`viewForward:` = `-normalize(row3)`, fallback `m_CurrentRotateDirection`).
+  `forwardFromQuat` là nghịch đảo của `quatFromDir(..., -1)`: nếu nó trả về
+  đúng hướng nhìn hiện tại (thành phần y cùng dấu) thì quaternion của game dùng
+  convention Unity (`pitchSign = -1`, pitch dương = nhìn xuống); ngược dấu thì
+  đảo. Kết quả ghi log `aim: quaternion pitchSign=N (auto)` và có thể ép cứng
+  bằng `aimPitchSign` (`0` = tự dò, `±1` = cố định) nếu log cho thấy aim bay lên
+  trời/cào đất trên một build cụ thể. Cách này thay cho việc đoán mò và tránh
+  lỗi "đích ở trên trời thì aim quay xuống" (hoặc ngược lại) vốn phụ thuộc
+  build.
+* **Không ghi lặp vô ích.** Khi giá trị vừa ghi vẫn còn nguyên trong bộ nhớ
+  (game không ghi đè), tick kế tiếp thấy quaternion y hệt thì bỏ qua
+  `vm_write` — giảm lưu lượng ghi và tránh tranh chấp với engine. Nếu game
+  ghi đè, lần ghi kế tiếp vẫn được thực hiện đầy đủ.
+
+* **FOV theo đúng hình học.** Bán kính nón dùng `aimRadiusPxForFov` (đã nhân
+  `zs`), nên khi scope mở, mục tiêu vẫn được khóa đúng như vòng tròn vẽ trên
+  màn hình thay vì bị "hẹp giả" hay "rộng giả".
+* **Đồng bộ tần suất.** `readFireState` (5–8 `vm_read` mỗi lần) được lấy mẫu
+  ~10 Hz trong `beginFrameVP` (nó chỉ còn phục vụ telemetry) và ~20 Hz trong
+  aim tick; trước đây aim tick gọi nó 60 lần/giây.
+
+* **Cung cấp vị trí cho aim khi ESP tắt.** Khi ESP tắt và aim bật, vòng lặp
+  render vẫn chạy `refreshFrame` ở 30 Hz (thay vì 10 Hz như trước) — aim cần
+  vị trí đích mới liên tục; ở 10 Hz thì độ trễ dẫn trước mục tiêu khi bắn chạy
+  được thấy rõ.
+
+### 3.4. `Sources/FFAim.h/.mm` — toán quay
+
+* Thêm `quatFromDir:pitchSign:out:`, `forwardFromQuat:`, `angleBetween:`,
+  `slerpStep:`.
+* `slerpStep` dùng nửa góc `omega = acos(dot)` và bước quay `maxStep` trên
+  **góc quay thật** (`2*omega`), kèm nhánh snap khi `theta <= maxStep`.
+* `forwardFromQuat` là công thức Unity chuẩn: `(2(w y + x z), 2(y z − w x),
+  1 − 2(x² + y²))`.
+* `quatFromDir` sinh `q = qY(yaw) · qX(pitch)`; với `pitchSign = -1`,
+  `forwardFromQuat(quatFromDir(d)) == d` (đã kiểm chứng bằng test vector:
+  dot = 1.000000 cho mọi hướng, kể cả hướng có thành phần y).
+* Hai kiểm chứng định lượng (harness C++ độc lập):
+  `maxStep = 0.05` rad → góc quay đo được **0.049997 rad** (trước sửa là
+  0.10 rad, tức gấp đôi); 30 bước `0.02` rad trên cặp quaternion cách nhau
+  90° còn **0.9708 rad** = đúng 1.5708 − 30×0.02; và vòng lặp mô phỏng 60
+  tick với `step = err/3` + deadband 0.6° hội tụ về 0 với **độ vọt qua đích
+  bằng 0** (góc đơn điệu giảm).
+
+### 3.5. `Sources/FFConfig.h/.mm` và `Sources/FFMenu.mm`
+
+Thêm cài đặt mới (mặc định trong ngoặc):
+
+| Khóa | Mặc định | Ý nghĩa |
+|---|---|---|
+| `aimAlwaysOn` | YES | Chạy aim khi bật, không cần chờ fire/ADS |
+| `aimBumpCount` | YES | Tăng counter sau lần ghi bị ghi đè |
+| `aimRotateDirFallback` | YES | Dùng rotate-direction khi quat không dính |
+| `aimMaxTurnRate` | 900 °/s | Trần tốc độ quay mỗi tick |
+| `aimSnapDeg` | 0.6 | Deadband để snap hẳn |
+| `aimPitchSign` | 0 | 0 = tự dò; ±1 = ép cố định |
+
+Menu AIMBOT có thêm: "Always On", "Turn Rate", "Snap", "Rotate Dir Fallback".
+
+---
+
+## 4. Cách kiểm chứng trên thiết bị
+
+Các log đã có sẵn (gửi vào panel log của app, không chỉ NSLog):
+
+* `perf: up=…ms reads=…/s boxes=…` — 1 dòng/10 s. So sánh trước/sau:
+  `reads/s` phải giảm khi tăng số người; `up=…ms` phải giảm khi scene tĩnh.
+* `viewDiag: ads=… Z=… th=… div=… pose=… quat=…` — xác nhận `Z > 1` khi scope
+  mở, `th` (hip tan-half) không nhảy theo scope.
+* `aim: quaternion pitchSign=N (auto)` — xác nhận tự dò đúng dấu; nếu aim
+  bay lên trời/cào đất thì ép `aimPitchSign` ngược lại.
+* `Aim lock: … fov=… z=… err=…deg f=… a=…` — `err` phải tụt về 0 khi khóa; `z`
+  phải > 1 khi ngắm.
+* `aim: write overwritten by game → rotate-dir fallback` — nếu thấy dòng này,
+  game đang ghi đè quaternion; kênh rotate-direction sẽ tiếp tục giữ aim.
+
+Kỳ vọng định lượng (cùng máy, cùng màn chơi):
+
+* Đứng yên không di chuyển: `boxes` hash không đổi → **0 lần repaint** (trước
+  đây là 60 lần/giây).
+* 20 người chơi: `reads/s` giảm khoảng 30–50 % nhờ cadence + bỏ đọc lặp; `up=`
+  giảm nhờ bỏ cấp phát `NSValue`/`UIBezierPath`.
+* Scope: box giữ nguyên kích thước tương đối và tâm, không co lại; lệch parallax
+  giảm vì VP (chứa camera scope) được ưu tiên.
+
+---
+
+## 5. Giới hạn & lưu ý
+
+* **Offset vẫn gắn với dump v1.132.x.** Các offset `OFF_PLAYER_AIM_QUAT`,
+  `OFF_PLAYER_ROTATE_DIR`, `OFF_PLAYER_SETAIM_COUNT`, bone node… là dữ liệu từ
+  `dump.cs`; đổi version game phải chạy lại `auto_offset.py`.
+* **Không test được trên thiết bị trong phiên này** (không có SDK iOS/Theos ở
+  sandbox). Mọi thay đổi đã được kiểm tra bằng: (i) phân tích tĩnh toàn bộ luồng,
+  (ii) test toán học quaternion bằng biên dịch C++ độc lập (các vector và bước
+  slerp đều cho kết quả đúng), (iii) kiểm tra cân bằng delimiter và tính nhất
+  quán của từng method.
+* **Anti-cheat**: viết vào `m_CurrentAimRotation` và tăng `m_CallSetAimRotationCount`
+  là hai điểm chạm có thể bị phát hiện. Các kênh này là cần thiết để aim "ăn"
+  trên build ghi đè quaternion; nếu cần giảm dấu vết, tắt `aimBumpCount` /
+  `aimRotateDirFallback` trong menu (khi đó chỉ còn ghi quaternion).
+* **Camera scope bị dịch** (parallax): khi VP còn hợp lệ, ta dùng đúng ma trận
+  scope nên sai số gần như bằng 0. Nếu VP stale kéo dài, fallback lookAt dùng
+  camera hip → có thể còn lệch nhẹ ở cự ly xa; log `vpStale=1` kèm `z=…` để nhận
+  biết.

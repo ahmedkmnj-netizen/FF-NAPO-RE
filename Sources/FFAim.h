@@ -3,7 +3,7 @@
 #include <math.h>
 
 // ============================================================
-// AIMBOT — góc xoay, smoothing, FOV check
+// AIMBOT — góc xoay, smoothing, FOV check, quaternion helpers
 // Dựa trên aim @0x100024280 từ NAPO-ESP-FF binary
 // ============================================================
 
@@ -50,5 +50,30 @@ typedef struct {
           screenH:(float)sh
         outYaw:(float *)outYaw
        outPitch:(float *)outPitch;
+
+// ============================================================
+// QUATERNION HELPERS — Unity order (x, y, z, w)
+// Dùng để thay lerp tuyến tính bằng slerp có giới hạn tốc độ,
+// tránh "quay vòng" quanh đích và tránh giật khi đến gần.
+// ============================================================
+
+// Góc giữa hai quaternion, radian (0 = trùng, pi = ngược)
++ (float)angleBetween:(const float *)a target:(const float *)b;
+
+// Sinh quaternion từ vector hướng (chuẩn hoá trong hàm).
+// pitchSign = -1 → Unity convention (pitch dương = nhìn xuống), nên
+// vector có y dương (đích ở trên) cho quaternion quay lên.
++ (void)quatFromDir:(FFAimVec3)dir out:(float *)out;
++ (void)quatFromDir:(FFAimVec3)dir pitchSign:(int)pitchSign out:(float *)out;
+
+// Vector forward (hướng nhìn) từ quaternion
++ (FFAimVec3)forwardFromQuat:(const float *)q;
+
+// Slerp có giới hạn: chỉ quay tối đa maxStep radian trong một lần gọi.
+// tgt được sign-align với cur; nếu góc <= maxStep thì copy thẳng (snap).
++ (void)slerpStep:(const float *)cur
+           target:(float *)tgt
+           maxStep:(float)maxStep
+               out:(float *)out;
 
 @end

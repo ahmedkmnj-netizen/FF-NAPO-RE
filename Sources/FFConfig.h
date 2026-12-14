@@ -25,6 +25,13 @@
 @property (nonatomic) float aimSmooth;
 @property (nonatomic) BOOL aimTeamCheck;
 @property (nonatomic) int aimBone; // 0=head, 1=chest, 2=body, 3=neck
+// #136
+@property (nonatomic) BOOL aimAlwaysOn;        // chạy khi bật, không cần chờ trigger
+@property (nonatomic) BOOL aimBumpCount;       // tăng CallSetAimRotationCount sau mỗi lần ghi
+@property (nonatomic) BOOL aimRotateDirFallback; // ghi m_CurrentRotateDirection khi quat bị ghi đè
+@property (nonatomic) float aimMaxTurnRate;    // deg/s — trần tốc độ quay mỗi tick
+@property (nonatomic) float aimSnapDeg;        // deadband (deg) để snap hẳn vào đích
+@property (nonatomic) int aimPitchSign;        // 0 = tự dò, 1 / -1 = ép cố định
 
 // MISC
 @property (nonatomic) BOOL noRecoil;
