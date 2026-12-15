@@ -515,3 +515,35 @@ ESP/aim lệch tâm (0–258 px, tới 130°).
   cached `p.distance`; sticky near-first so sánh distance live; pitch-sign self-correction
   giữ gate an toàn `sAimStuck` (chỉ chạy khi game GIỮ quat của ta).
 - Kiểm tra: CI build (run sau push). Cần device-log thực tế để xác nhận trên thiết bị.
+
+### 7.9. ESP lệch ở scope/khi bắn + aim luôn bật — #142
+**Hệ quả:** ESP lệch/lệch tâm ở scope và khi bắn (lúc này vài lúc lệch);
+aim vẫn là aimlock/always-on.
+
+**Gốc (ESP lệch ở scope):**
+- VP probe đọc camera từ `_camMgr + 0x18` (Fl0rk cũ) — dump chứng minh
+  Camera EKIPKGNKILM (game camera) nằm ở `_camMgr + 0x20`. Đọc nhầm → natA
+  là native của GameObject (không phải camera) → pass1 không tìm thấy matrix
+  trong đó → falls to natB (camObj) — trễ hơn và thường hỏng → lookAt fallback
+  → hip boxes → ESP lệch ở scope.
+- Per-frame matrix validation (và probeVP `usable`) dùng center-gate của local
+  head (35% hip / 50% scope). Ở scope, local head bị đẩy ra ngoài frame/behind
+  camera → matrix hợp lệ bị đánh "stale" → lookAt hip → SAO chói ~0.5-1s sau
+  mỗi lần scope swap → "lệch scope".
+- Fix: matrix-validation thôi center-gate ở scope → chấp nhận khi ≥1 enemy
+  project được w>=0.5 (+ structural pass). probeVP chains dùng offset đúng
+  (0x20) — matrix luôn sẵn sàng trong 1-2 frame.
+
+**Gốc (Aim luôn bật):**
+- Fallback "probe never fired" 3 s: empty branch → aim tiếp tục running dù
+  không bắn → always-on mặc định.
+- Fix: fallback log loudly một lần rồi return (strict gate); aim chỉ engage
+  trong firing-hold window (0.75 s) hoặc aimAlwaysOn (menu opt-in, đã relabel
+  "Always On (ignore fire gating)").
+
+**Còn lại (không sửa):**
+- Aim không cần ADS-edge churn (adsEdgeTick chỉ re-probe khi transform swap thực).
+- Aim target selection, sticky lock, recoil-hold, pitch self-corr: giữ nguyên #141.
+
+**Verification:** CI build green (run #160, artifact NAPO-ESP-RE-IPA id
+16878464765, 116659 B). Device-log verify còn pending.
