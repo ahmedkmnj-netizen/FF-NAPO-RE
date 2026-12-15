@@ -216,13 +216,12 @@ static NSData *FFSilentWAVData(void) {
         CFAbsoluteTime nowT = CFAbsoluteTimeGetCurrent();
 
         // ---- engagement ------------------------------------------------
-        // #141: "aimbot là aim khi bắn" — aim is gated on the fire
-        // button (and the ADS/scope flag), NOT on always-on. The old
-        // always-on default made the aimbot grab the view constantly and
-        // then stop dead the instant the gun fired. The gating now uses a
-        // FIRING-HOLD window: once the trigger goes live the aimbot keeps
-        // steering for a short settle window (recoil kick, 1-2 frame
-        // telemetry flap) so firing can never cut aim off mid-burst.
+        // #143: aimbot engages ONLY while SHOOTING — the fire signal
+        // (m_FireController.IsButtonDown + m_CrossHairCtrl.m_IsFiring),
+        // never the ADS/scope flag (scoping alone must not aim), never
+        // always-on. A short firing-hold window keeps it stable across
+        // the recoil/telemetry flap (0.75 s) so a burst is never cut
+        // off mid-way. The old always-on default is gone (#143).
         int trigAim = 0;
         BOOL trigFire = NO;
         static int sTrigTick = 0;
@@ -244,7 +243,7 @@ static NSData *FFSilentWAVData(void) {
         static CFAbsoluteTime sAimIdleLog = 0;
         static CFAbsoluteTime sFallbackLog = 0;
         if (sAimStart == 0) { sAimStart = nowT; }
-        BOOL liveTrigger = (trigFire || trigAim > 0);
+        BOOL liveTrigger = (trigFire);   // firing only — no always-on, no scope-open gate
         if (liveTrigger) {
             sLastTrigger = nowT;
             sSawTrigger = YES;
