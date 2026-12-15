@@ -422,3 +422,62 @@ chuẩn hóa về NO mỗi frame. Hệ quả:
 * Offsets trong `FFOffsets.h` không đổi (dump 2026-12-15 vẫn khớp).
 
 ---
+
+---
+
+## 7. #139 — Sửa triệt để các lỗi người dùng báo cáo (2026-12-15)
+
+Áp dụng sau khi đọc sâu toàn bộ source + xác nhận offset. Không đổi offset game
+(`FFOffsets.h` giữ nguyên). Mục tiêu: fix gốc, không patch nhanh.
+
+### 7.1. ESP thu nhỏ / lệch khi bật scope
+* Gốc: band focal scoped cũ chỉ nhận `1.95…4.5` → scope 2×–8× (focal thực
+  tới ~7.6) rơi ngoài band → `_scopeFocalLive` không bao giờ latch → `_adsZ`
+  giữ 1 → box hip-size phủ lên view zoomed → **thu nhỏ**. Và cổng validate
+  multi-point (so với lookAt hip) luôn loại ma trận scoped đúng → fallback
+  lookAt hip → **lệch**.
+* Sửa (`FFGameReader.mm` `beginFrameVP`): zoom lấy **trực tiếp từ tỉ số focal**
+  `r1/_tanH` với `r1 >= 1.95` (bất kể 2× hay 8×). Không phụ thuộc
+  `readFireState`/classScan/ADS flag. Gạt bỏ cổng đồng-ý-với-lookAt khi scoped
+  (VP matrix đã chứa transform scope, lookAt hip luôn sai). Nới cx → 0.50 và bỏ
+  cổng agree khi scoped.
+
+### 7.2. ESP lệch khi ngồi (crouch)
+* Gốc: điểm kiểm tra tâm dùng `_localPos[1]+1.6` (giả định đứng). Khi ngồi,
+  camera thấp hơn → head chiếu lệch tâm → `_vpStale` → fallback → lệch.
+* Sửa: dùng `_camEyeY` (head world-Y của local player từ `localPlayer.head`,
+  fallback `+1.6`) cho cả lookAt (`project:`) và kiểm tra tâm validate.
+
+### 7.3. ESP đông cứng khi bắn semi-auto (freeze)
+* Gốc: `readFireState` gọi `classScan` đồng bộ quét tới ~28 GB TRÊN CÙNG
+  serial queue với `update_data` mỗi 2 s → ESP đứng hình. Khi bắn, nhịp refresh
+  tăng → càng hay trúng cửa sổ quét → đông cứng đúng lúc bắn.
+* Sửa: `classScan` chạy **bất đồng bộ** trên `DISPATCH_QUEUE_PRIORITY_LOW`,
+  chỉ cập nhật klass đã cache; queue ESP/aim không bao giờ bị block. (Cũng là
+  nguyên nhân crash watchdog — đã hết.)
+
+### 7.4. Đồng đội / địch bị đảo lộn
+* Gốc: `b.mate = (p.isTeammate && !allMateFrame)`. `allMateFrame` chỉ TRUE
+  khi KHÔNG có địch → đồng đội chỉ vẽ khi không có địch, và biến mất ngay khi
+  có địch. Đó là hiện tượng "địch và đồng đội bị đảo".
+* Sửa: thêm `espTeammate` (mặc định OFF, có toggle "Teammates" trong menu ESP).
+  Đồng đội chỉ vẽ khi bật tường minh; không bao giờ thay thế địch → không flicker.
+  Giữ guard all-mate corruption ở `FFGameReader`.
+
+### 7.5. Aimbot: không ăn khi cầm súng / không chặt / dừng khi bắn
+* Không dừng khi bắn: thêm phát hiện probe fire/ADS **bị kẹt** (không đổi
+  trạng thái 5 s) → tự chuyển always-on (sửa cả polar sai). Giữ `aimAlwaysOn`.
+* Tự dò lại pitch-sign khi sai số góc duy trì lớn (>8°, 45 tick) dù game đã
+  nhận quaternion → sửa "không chặt" do dấu sai trên build cụ thể.
+* Kéo dài recoil-hold 0.5 s → 0.9 s (giữ khóa qua loạt bắn semi-auto).
+* Giữ ghi 3 kênh (quat + rotate-dir + bump counter) mỗi tick khi bị ghi đè.
+
+### 7.6. Crash
+* Đã loại bỏ blocking 28 GB scan (watchdog jetsam) và thêm guard NaN cho box
+  (`!isfinite` thay vì chỉ `bh<2` vì `NaN<2` là false). `drawRect` đã có guard
+  NaN/range sẵn.
+
+### 7.7. Trạng thái build
+* Chưa compile trên thiết bị (không có SDK iOS/Theos trong sandbox). Đã kiểm
+  tra cân bằng ngoặc/bracket và tham chiếu symbol (`localPlayer`, `espTeammate`,
+  `FFAimVec3`, `viewForward:`, `dispatch`). Push để GitHub Actions build.

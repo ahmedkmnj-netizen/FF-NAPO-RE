@@ -30,6 +30,7 @@
     _espDistance = YES;
     _espSnapline = NO;
     _espSkeleton = NO;
+    _espTeammate = NO; // #139: hidden by default, prevents teammate/enemy swap flicker
     _espMaxDistance = 300.0f;
     
     // AIM defaults
@@ -69,6 +70,7 @@
     [ud setBool:_espDistance forKey:@"espDistance"];
     [ud setBool:_espSnapline forKey:@"espSnapline"];
     [ud setBool:_espSkeleton forKey:@"espSkeleton"];
+    [ud setBool:_espTeammate forKey:@"espTeammate"]; // #139
     [ud setFloat:_espMaxDistance forKey:@"espMaxDistance"];
     
     // AIM
@@ -104,6 +106,7 @@
     if ([ud objectForKey:@"espDistance"]) _espDistance = [ud boolForKey:@"espDistance"];
     if ([ud objectForKey:@"espSnapline"]) _espSnapline = [ud boolForKey:@"espSnapline"];
     if ([ud objectForKey:@"espSkeleton"]) _espSkeleton = [ud boolForKey:@"espSkeleton"];
+    if ([ud objectForKey:@"espTeammate"]) _espTeammate = [ud boolForKey:@"espTeammate"]; // #139
     if ([ud objectForKey:@"espMaxDistance"]) _espMaxDistance = [ud floatForKey:@"espMaxDistance"];
     
     // AIM

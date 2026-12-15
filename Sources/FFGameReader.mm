@@ -109,6 +109,7 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
     float    _scopeZoomHold;      // last measured scoped zoom (>=1.05)
     CFAbsoluteTime _scopeLatchAt; // when the latch was set
     float    _lastScopedZoom;     // persists across sessions — reopen seed
+    float    _camEyeY;            // #139 crouch-aware eye/head height for projection
     BOOL     _pass2Scheduled;     // async pass-2 scan in flight
 }
 
@@ -130,6 +131,7 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
         inst->_scopeZoomHold = 0.f;
         inst->_scopeLatchAt = 0.f;
         inst->_lastScopedZoom = 0.f;
+        inst->_camEyeY = 0.f;
         inst->_pass2Scheduled = NO;
     });
     return inst;
@@ -1642,7 +1644,7 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
         BOOL centerOK = NO;
         {
             float lz = (_localPos[0] - eye.x) * f.x +
-                       (_localPos[1] + 1.6f - eye.y) * f.y +
+                       (_camEyeY > 0.f ? _camEyeY : (_localPos[1] + 1.6f)) - eye.y * f.y +
                        (_localPos[2] - eye.z) * f.z;
             if (lz >= 0.5f) {
                 float sw = _screenW * 0.5f, sh = _screenH * 0.5f;
@@ -1667,7 +1669,7 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     // aim quat IS the camera/crosshair direction — use it directly.
     if (_eyeFwdOK) {
         eye.x = _localPos[0] - _eyeFwd[0] * 8.f;
-        eye.y = _localPos[1] + 1.6f - _eyeFwd[1] * 8.f;
+        eye.y = (_camEyeY > 0.f ? _camEyeY : (_localPos[1] + 1.6f)) - _eyeFwd[1] * 8.f;
         eye.z = _localPos[2] - _eyeFwd[2] * 8.f;
         static BOOL sFwdLog = NO;
         if (!sFwdLog) {
@@ -1876,6 +1878,7 @@ static BOOL FFVPish(const float *m) {
     };
     auto bl = [&](uint64_t nat, uint32_t off) -> BOOL {
         CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+
         for (int i = 0; i < _vpBlN; i++)
             if (_vpBlNat[i] == nat && _vpBlOff[i] == off &&
                 now - _vpBlAt[i] < 60.0) return YES;
@@ -1917,7 +1920,7 @@ static BOOL FFVPish(const float *m) {
             if (ok && ni == 0 && pref[pi] == 0xD8 && !_vpD8Logged) {
                 _vpD8Logged = YES;
                 BOOL vpish = FFVPish(m);
-                float lx = _localPos[0], ly = _localPos[1] + 1.6f, lz = _localPos[2];
+                float lx = _localPos[0], ly = (_camEyeY > 0.f ? _camEyeY : (_localPos[1] + 1.6f)), lz = _localPos[2];
                 float w8 = m[3]*lx + m[7]*ly + m[11]*lz + m[15];
                 float sx8 = 0, sy8 = 0;
                 if (w8 >= 0.5f) {
@@ -1990,6 +1993,18 @@ static BOOL FFVPish(const float *m) {
     //     waited up to one 0.5 s lazy-probe throttle, leaving a stale
     //     hip matrix (boxes frozen/misaligned) for the whole ADS ramp.
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+
+    // #139: crouch-aware eye height for the center check + lookAt. Use the
+    // local player's head world-Y when known (crouch lowers it) so the head
+    // no longer projects off-centre when sitting ("ngồi bị lệch").
+    {
+        FFPlayer *lp = [self localPlayer];
+        float eyeY = (_localPos[1] + 1.6f);
+        if (lp && isfinite(lp.head.x + lp.head.y + lp.head.z) &&
+            (lp.head.x != 0.f || lp.head.y != 0.f || lp.head.z != 0.f))
+            eyeY = lp.head.y;
+        _camEyeY = eyeY;
+    }
 
     // ---- ADS/edge tracking (cheap: ~10 Hz) ----
     int adsNow = _adsActive ? 1 : 0;
@@ -2067,6 +2082,7 @@ static BOOL FFVPish(const float *m) {
     // ---- focal tracking ----
     float r1 = sqrtf(m[1] * m[1] + m[5] * m[5] + m[9] * m[9]);
     _scopeFocalLive = NO;
+    float wantZ = 1.f;   // Zoom derived from the matrix; latched for gaps.
     if (r1 > 1.35f && r1 < 1.95f) {
         _vpHipM5 = r1;
         float th = 1.f / r1;
@@ -2074,32 +2090,32 @@ static BOOL FFVPish(const float *m) {
         if (th > 0.80f) th = 0.80f;
         if (_tanH <= 0.f) _tanH = th;
         else _tanH += (th - _tanH) * 0.25f;
-        // Hip band re-measured while the scope is clearly CLOSED →
-        // release the latch so the hip re-measures. While ADS is still
-        // flagged, a stray hip matrix (transition window) must NOT
-        // wipe the latch — see the scoped-zoom hold below.
-        if (!_adsActive) {
+        // Hip matrix seen → scope is CLOSED. Release the zoom latch so the
+        // zoom eases back to 1 even if the ADS flag lags the camera.
+        if (r1 < 1.95f) {
             _scopeZoomHold = 0.f;
             _scopeLatchAt = 0.f;
         }
-    } else if (r1 > 1.95f && r1 < 4.5f) {
-        float th = 1.f / r1;
-        if (th < 0.18f) th = 0.18f;
-        if (th > 0.45f) th = 0.45f;
-        if (_tanHScope <= 0.f) _tanHScope = th;
-        else _tanHScope += (th - _tanHScope) * 0.25f;
-        _scopeFocalLive = YES;
+    } else if (r1 >= 1.95f) {
+        // #139: ANY focal above the hip band is a scoped (zoomed) frame.
+        // Derive the zoom DIRECTLY from the focal ratio r1/_tanH so it works
+        // for 2x..8x scopes — real Free Fire scope focal reaches ~7.6 (8x),
+        // far above the old 4.5 cap that silently dropped ADS → ESP shrink
+        // ("bật scope esp bị thu nhỏ"). Purely matrix-derived: no dependency
+        // on readFireState / classScan / the lagging ADS flag.
+        if (_tanH > 0.05f) {
+            float z = r1 / _tanH;
+            if (z < 1.05f) z = 1.05f;
+            if (z > 8.f)   z = 8.f;
+            _tanHScope += (1.f / r1 - _tanHScope) * 0.25f;
+            _scopeFocalLive = YES;
+            wantZ = z;
+            _scopeZoomHold = z;
+            _lastScopedZoom = z;   // survive across sessions (reopen)
+            _scopeLatchAt = now;
+        }
     }
-    // Zoom from the matrix; latch it for the duration of the probe gap.
-    float wantZ = 1.f;
-    if (_scopeFocalLive && _tanHScope > 0.f && _tanH > 0.f) {
-        wantZ = _tanH / _tanHScope;
-        if (wantZ < 1.05f) wantZ = 1.05f;
-        if (wantZ > 4.f) wantZ = 4.f;
-        _scopeZoomHold = wantZ;
-        _lastScopedZoom = wantZ;   // survive across sessions (reopen)
-        _scopeLatchAt = now;
-    } else if (_adsActive || (now - _scopeLatchAt) < 2.5) {
+    if (!_scopeFocalLive && (_adsActive || (now - _scopeLatchAt) < 2.5)) {
         // No scoped focal this frame — keep whatever was measured last
         // (matrix read gap / brief flap) instead of decaying to 1.
         if (_scopeZoomHold > 1.02f) wantZ = _scopeZoomHold;
@@ -2116,24 +2132,33 @@ static BOOL FFVPish(const float *m) {
             zoomed ? "on" : "off", _adsZ, wantZ, _tanH, _tanHScope]];
     }
     // ---- per-frame matrix validation ----
+    // #139: "scoped" is decided from the ACTUAL zoom/focal, not the lagging
+    // ADS flag — so the correct scoped matrix is accepted even before
+    // readFireState reports the edge (this was the root of the scope
+    // misalign: "bật scope esp bị lệch").
+    BOOL scoped = (_adsZ > 1.02f) || _scopeFocalLive;
     BOOL good = NO;
     if (FFVPish(m)) {
-        float lx = _localPos[0], ly = _localPos[1] + 1.6f, lz = _localPos[2];
+        float lx = _localPos[0], ly = (_camEyeY > 0.f ? _camEyeY : (_localPos[1] + 1.6f)), lz = _localPos[2];
         float w = m[3]*lx + m[7]*ly + m[11]*lz + m[15];
         if (w >= 0.5f) {
             float sx = _screenW*0.5f + (m[0]*lx + m[4]*ly + m[8]*lz + m[12])/w*(_screenW*0.5f);
             float sy = _screenH*0.5f - (m[1]*lx + m[5]*ly + m[9]*lz + m[13])/w*(_screenH*0.5f);
-            // #138 — while scoped the projected local head may legitimately
-            // sit 35-50% off centre (scope camera is pushed toward the
-            // chest); the 35% hard gate is a hip-fire rule.
-            float cx = _adsActive ? 0.50f : 0.35f;
+            // While scoped the projected local head sits off-centre (scope
+            // camera pushed toward the chest) — widen the gate; the 35% rule
+            // is hip-fire only.
+            float cx = scoped ? 0.50f : 0.35f;
             good = isfinite(sx) && isfinite(sy) &&
                    fabsf(sx - _screenW*0.5f) < _screenW*cx &&
                    fabsf(sy - _screenH*0.5f) < _screenH*cx;
         }
     }
-    if (good) {
-        // #105: multi-point — must AGREE with the trusted lookAt projection.
+    if (good && !scoped) {
+        // #105: multi-point must AGREE with the trusted lookAt projection.
+        // SKIPPED while scoped: the VP matrix already encodes the scope
+        // camera transform, and any hip-pose lookAt would disagree by design
+        // → testing it would reject the correct scoped matrix and fall back
+        // to the (misaligned) hip lookAt.
         int tot = 0, okPts = 0;
         for (FFPlayer *pp in [FFGame shared].players) {
             if (!pp.alive) continue;
@@ -2151,10 +2176,7 @@ static BOOL FFVPish(const float *m) {
             CGPoint la = [self project:wp];
             if (la.x < -9990.f) continue;
             float ddx = px - (float)la.x, ddy = py - (float)la.y;
-            // #138 — scoped frames legitimately disagree more with a
-            // hip-pose lookAt (the scope camera is pulled toward the
-            // chest); keep the agreement gate but widen it when scoped.
-            float agreeTol = _adsActive ? 220.f : 150.f;
+            float agreeTol = 150.f;
             if (sqrtf(ddx * ddx + ddy * ddy) <= agreeTol) okPts++;
         }
         if (tot >= 1 && okPts * 2 < tot) good = NO;
@@ -2294,12 +2316,21 @@ static uint64_t sUIBKlass = 0;
     // → return NO forever → NO fireDiag, NO adsEdge, aimbot dead the
     // whole match ("aim bot ko có tác dụng").
     if (!sFbKlass) sFbKlass = sUIBKlass;
-    if (!sFbKlass) {
+    static BOOL sScanning = NO;
+    if (!sFbKlass && !sScanning) {
         CFAbsoluteTime tN = CFAbsoluteTimeGetCurrent();
-        if (tN - sFbLast > 2.0) {
+        // #139: scan OFF the ESP/aim serial queue. A synchronous ~28 GB
+        // classScan previously blocked update_data every 2 s, freezing the
+        // ESP ("ESP dừng refresh khi bắn semi-auto"). Run it on a low-priority
+        // background queue and only update the cached klass when it returns.
+        if (tN - sFbLast > 8.0) {
             sFbLast = tN;
-            sFbKlass = [self classScan:"UIBaseScene" ns:"GCommon"];
-            if (sFbKlass) sUIBKlass = sFbKlass;
+            sScanning = YES;
+            dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
+                uint64_t k = [self classScan:"UIBaseScene" ns:"GCommon"];
+                if (k) { sFbKlass = k; sUIBKlass = k; }
+                sScanning = NO;
+            });
         }
     }
     if (!sFbKlass) {

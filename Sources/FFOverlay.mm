@@ -389,12 +389,11 @@ static uint64_t FFESPBoxHash(FFESPFrame *f, NSArray<FFPlayer *> *players) {
     // previous frame's.
     [reader beginFrameVP];
 
-    // #104 draw-time all-mate guard: if EVERYONE is flagged mate the
-    // flags are wrong (FFA/training share TeamColorStr) — draw them all.
-    BOOL allMateFrame = (players.count > 1);
-    if (allMateFrame) {
-        for (FFPlayer *ap in players) if (!ap.isTeammate) { allMateFrame = NO; break; }
-    }
+    // #139: teammate drawing is opt-in (cfg.espTeammate, default OFF). The
+    // old allMateFrame logic drew mates ONLY while no enemy was present and
+    // switched to enemies the instant one appeared — the reported flicker
+    // ("địch và đồng đội bị đảo nhau"). Corruption guard now lives in
+    // FFGameReader (all-flagged-mate → cleared), so we simply gate here.
 
     [_scratch reset];
     NSMutableArray<FFPlayer *> *boxP = [NSMutableArray arrayWithCapacity:16];
@@ -413,8 +412,10 @@ static uint64_t FFESPBoxHash(FFESPFrame *f, NSArray<FFPlayer *> *players) {
         [reader refreshFrame:players];   // #98 positions/HP/death
         for (FFPlayer *p in players) {
             if (!p.alive) continue;
-            // #129 no teammate ESP (flags decode correctly now).
-            if (p.isTeammate && !allMateFrame) continue;
+            // #139: teammates are drawn only when explicitly enabled. They
+            // are never substituted for enemies, so they cannot flicker
+            // in/out as an enemy enters/leaves the draw radius.
+            if (p.isTeammate && !cfg.espTeammate) continue;
             CGPoint h = [reader w2sX:p.headPos.x y:p.headPos.y z:p.headPos.z];
             CGPoint f = [reader w2sX:p.worldPos.x y:p.worldPos.y z:p.worldPos.z];
             if (!isfinite(h.x) || !isfinite(h.y) || !isfinite(f.x) || !isfinite(f.y)) continue;
@@ -424,8 +425,11 @@ static uint64_t FFESPBoxHash(FFESPFrame *f, NSArray<FFPlayer *> *players) {
             // ~4px tall at 140m — the old bh<10 gate culled everyone
             // beyond 50m. width = height/2 like Fl0rk.
             float bh = fabsf((float)(f.y - h.y));
-            if (bh < 2) continue;
             float bw = bh * 0.5f;
+            // #139: NaN/zero guards — a NaN box would hand CGPathAddRoundedRect
+            // a non-finite rect and crash the draw (jetsam). `bh < 2` alone is
+            // NOT enough because NaN < 2 is false.
+            if (!isfinite(bh) || !isfinite(bw) || bh < 2) continue;
             if (bw > 300) bw = 300;
 
             // #99: refresh aim target screen coords at render rate.
@@ -437,7 +441,7 @@ static uint64_t FFESPBoxHash(FFESPFrame *f, NSArray<FFPlayer *> *players) {
             b.y = (float)h.y;
             b.width = bw;
             b.height = bh;
-            b.mate = (p.isTeammate && !allMateFrame) ? 1 : 0;
+            b.mate = (p.isTeammate && cfg.espTeammate) ? 1 : 0;
             b.hasHp = (p.maxHp > 0) ? 1 : 0;
             b.hpPct = (p.maxHp > 0) ? MIN(1.f, (float)p.hp / (float)p.maxHp) : 0.f;
 

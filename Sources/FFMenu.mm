@@ -54,6 +54,9 @@
     [self addToggle:@"Name" get:^BOOL{ return cfg.espName; } set:^(BOOL v){ cfg.espName = v; } atY:&y];
     [self addToggle:@"Distance" get:^BOOL{ return cfg.espDistance; } set:^(BOOL v){ cfg.espDistance = v; } atY:&y];
     [self addToggle:@"Snapline" get:^BOOL{ return cfg.espSnapline; } set:^(BOOL v){ cfg.espSnapline = v; } atY:&y];
+    // #139: explicitly opt-in to see teammates. Default OFF so they never
+    // flip into/out of the draw set when an enemy enters/leaves the radius.
+    [self addToggle:@"Teammates" get:^BOOL{ return cfg.espTeammate; } set:^(BOOL v){ cfg.espTeammate = v; } atY:&y];
     
     // AIM section
     [self addSection:@"AIMBOT" atY:&y];

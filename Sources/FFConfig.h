@@ -17,6 +17,11 @@
 @property (nonatomic) BOOL espDistance;
 @property (nonatomic) BOOL espSnapline;
 @property (nonatomic) BOOL espSkeleton;
+// #139: draw teammates. Default OFF so a teammate never flips into/out of
+// the draw set when an enemy enters/leaves the radius (the old allMateFrame
+// logic drew mates ONLY while no enemy was present, then switched to enemies
+// the moment one appeared — the reported flicker).
+@property (nonatomic) BOOL espTeammate;
 @property (nonatomic) float espMaxDistance;
 
 // AIM

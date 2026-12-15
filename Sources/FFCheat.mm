@@ -244,7 +244,16 @@ static NSData *FFSilentWAVData(void) {
         if (sAimStart == 0) { sAimStart = nowT; sAimLast = nowT; }
         if (trigFire || trigAim > 0) sSawTrigger = YES;
 
-        if (!cfg.aimAlwaysOn && !trigFire && trigAim <= 0) {
+        // #139: if the fire/ADS probe NEVER CHANGES state for 5 s it is
+        // stuck (bad polarity or dead classScan). Force always-on steering so
+        // aim doesn't stop mid-fire ("lúc bắn xong nó mới aim").
+        static int sLastTrig = -1;
+        static CFAbsoluteTime sTrigChange = 0;
+        if (sTrigChange == 0) sTrigChange = nowT;
+        if ((trigFire ? 1 : 0) != sLastTrig) { sLastTrig = (trigFire ? 1 : 0); sTrigChange = nowT; }
+        BOOL forceAlways = (!cfg.aimAlwaysOn && nowT - sTrigChange > 5.0);
+
+        if (!cfg.aimAlwaysOn && !forceAlways && !trigFire && trigAim <= 0) {
             // "Máy chĩa khi tôi bắn": giữ gating, nhưng nếu probe không
             // báo trigger nào trong 3 giây thì coi là probe hỏng và tự
             // chuyển always-on — nếu không aim sẽ câm hoàn toàn.
@@ -407,7 +416,7 @@ static NSData *FFSilentWAVData(void) {
         if (best) {
             sHoldAd = best.address;
             sHoldAt = nowT;
-        } else if (sHoldAd && nowT - sHoldAt <= 0.5f) {
+        } else if (sHoldAd && nowT - sHoldAt <= 0.9f) {
             for (FFPlayer *p in players) {
                 if (p.address == sHoldAd && p.alive) { best = p; heldTarget = 1; break; }
             }
@@ -594,6 +603,39 @@ static NSData *FFSilentWAVData(void) {
             }
         }
         }   // end if (!canSkip)
+
+        // #139: self-recalibrating pitch sign. If our quaternion is accepted
+        // by the game (sAimStuck) yet the aim error stays large for a long
+        // run, the auto-detected sign is wrong for this build — re-derive it
+        // from the validated VP look direction. We only calibrate from our own
+        // persisted quaternion, so a game-overwrite cannot poison the compare.
+        static int sBadErrN = 0;
+        if (sAimStuck && err > 8.f * 3.14159265f / 180.f) {
+            if (++sBadErrN > 45) {
+                sBadErrN = 0;
+                float vf2[3] = {0.f, 0.f, 0.f};
+                if ([reader viewForward:vf2] && fabsf(vf2[1]) > 0.05f) {
+                    float qc2[4];
+                    if ([[FFMemory shared] read:aimAddr to:qc2 size:16]) {
+                        float ql = sqrtf(qc2[0]*qc2[0] + qc2[1]*qc2[1] +
+                                         qc2[2]*qc2[2] + qc2[3]*qc2[3]);
+                        if (ql > 0.5f && ql < 2.f) {
+                            for (int i = 0; i < 4; i++) qc2[i] /= ql;
+                            FFAimVec3 u = [FFAim forwardFromQuat:qc2];
+                            int ns = (u.y * vf2[1] > 0.f) ? -1 : 1;
+                            if (ns != sPitchSign) {
+                                sPitchSign = ns;
+                                void (^hR)(NSString *) = reader.logHandler;
+                                if (hR) hR([NSString stringWithFormat:
+                                    @"aim: pitchSign self-corrected → %d", ns]);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            sBadErrN = 0;
+        }
 
         // ---- telemetry -------------------------------------------------
         void (^h)(NSString *) = [FFGameReader shared].logHandler;
