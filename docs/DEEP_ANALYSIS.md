@@ -347,3 +347,78 @@ Kỳ vọng định lượng (cùng máy, cùng màn chơi):
   scope nên sai số gần như bằng 0. Nếu VP stale kéo dài, fallback lookAt dùng
   camera hip → có thể còn lệch nhẹ ở cự ly xa; log `vpStale=1` kèm `z=…` để nhận
   biết.
+
+---
+
+## 6. #138 — Giữ zoom scope qua khoảng trống dò VP + bỏ trễ hồi refresh ESP (2026-12-15)
+
+Đây là bản sửa thẳng theo đúng triệu chứng "ESP bị thu nhỏ / lệch khi bật scope"
+và "ESP refresh bị kẹt khi dùng súng semi-auto". Không đụng vào offset game.
+
+### 6.1. Vấn đề
+
+**(a) ESP co lại khi bật scope.** Ở `beginFrameVP`, zoom scope `_adsZ` được
+kéo về con số mong muốn từ ma trận scope mỗi frame, và `_scopeFocalLive` bị
+chuẩn hóa về NO mỗi frame. Hệ quả:
+
+* Ngay khi ADS mở, camera scope chưa kịp được walk lại — ESP đang chờ VP
+  probe (vòng lặp giãn nở `_vpNextProbe` 0.5 s) — ma trận không đọc được →
+  `wantZ = 1.0` → toàn bộ hộp co về hip trong vài frame. Đây chính là
+  "bật scope esp bị thu nhỏ".
+* Fallback hip-fire `poseUsable` reuse 1.5 s pose cũ của camera hip — khi
+  camera swap về scope, ESP chiếu bằng hip camera nhưng zoom phóng đại →
+  lệch.
+
+**(b) Semi-auto: ESP refresh stall.** Mỗi phát đạn, flag fire/ADS (`sab`/
+`sb`) flip qua lại. `beginFrameVP` ghi nhận edge và set `_vpNextProbe = 0`
+→ VP **dò lại đồng bộ** (~384 đọc vm) trên main ESP thread sau **mỗi phát
+đạn** (semi-auto ~4–5 phát/s). Đồng thời `_vpHipM5` reset, và toàn bộ `_adsZ`
+đi xuống 1.0 suốt khoảng dò → hộp bị co lại mỗi phát.
+
+**(c) Gọi VP probe toàn tuyến trên main thread.** `probeVP` pass-2 (~8k lần
+`vm_read`) chạy đồng bộ trong `probeVP` — mỗi lần cold probe có thể kẹt ~0.5 s
+→ các box đứng hình đúng lúc camera scope đổi.
+
+### 6.2. Những gì đã sửa (`Sources/FFGameReader.mm`, `Sources/FFCheat.mm`)
+
+1. **Giữ zoom scope qua khoảng trống probe.** Thêm `_scopeZoomHold` (giữ zoom
+   cuối cùng đã đo) + `_scopeLatchAt` + `_lastScopedZoom` (persistent qua
+   session). Ở `beginFrameVP`:
+   * Scope mở (edge): seed `_scopeZoomHold` từ `_lastScopedZoom` nếu đang=0 —
+     zoom không co về 1 trong khe transition;
+   * Không có scoped focal trong frame này: giữ `wantZ = _scopeZoomHold`
+     (kim loại cũ: `_adsZ` về 1.0);
+   * Hip band re-measure: chỉ release latch khi `!_adsActive` (không release
+     suốt transition window khi flag còn ADS).
+2. **Scope edge: chỉ reset VP khi thực sự swap camera.** `adsEdgeTick` giữ
+   đúng: flip flag mà camera không đổi = telemetry, không đụng vào state.
+   Khi swap thật (camera transform đổi): reset pose hold (`_camQTime=0`,
+   `_camPoseOK=NO`, `_eyeFwdOK=NO`), `_vpNextProbe = 0` để probe **ngay**
+   trong vòng edge → matrix scope được xác nhận trong 1–2 frame.
+3. **Semi-auto flap không còn forced probe.** Edge block không còn gọi
+   `_vpNextProbe = 0` khi scope đóng/flap; chỉ release latch zoom nếu `!`
+   `_adsActive`. VP chỉ re-probe trên (i) swap camera thật, (ii) lazy throttle
+   0.25 s, (iii) pass-1 fail.
+4. **Dispatch async pass-2 VP scan.** Pass-2 (~8k reads) chạy trên
+   `DISPATCH_QUEUE_PRIORITY_LOW`; `_pass2Scheduled` guard chống trùng;
+   kết quả ứng dụng qua `_applyAsyncVP` chỉ khi `_vpOK` vẫn NO. Main ESP thread
+   chỉ chạy pass-1 (12 offset × 16 floats ≈ 384 reads).
+5. **Nới ngưỡng validation scope-aware.** Khi scoped: `cx = 0.50` (center
+   check), `agreeTol = 220.f` (multi-point agree) — scope camera bị chệch
+   chest so với hip → 35%/150px là hip rule, không scope rule.
+6. **Sticky aim lock chặt hơn khi scope.** `stickyPct = 1.04` (trước 1.15) —
+   cùng một world distance trong scope chỉ chứa ít pixel hơn → giữ trên target
+   cũ, không drift sang target thứ hai.
+7. **Snap deadband giữ nguyên** `aimSnapDeg` (0.6°) — không đụng vào để tránh
+   quá chỉnh sửa ngoài phạm vi.
+
+### 6.3. Kiểm chứng
+
+* Brace/paren/bracket balance qua Python; tất cả biến mới đã được khởi tạo;
+  không có biến unused.
+* Không có SDK iOS/Theos/Xcode ở sandbox — **chưa compile**. Đây là thay đổi
+  logic runtime; cần test trên thiết bị Free Fire với log `adsEdge:`,
+  `scope zoom on/off`, `VP matrix @… [async pass2]` để xác nhận.
+* Offsets trong `FFOffsets.h` không đổi (dump 2026-12-15 vẫn khớp).
+
+---
