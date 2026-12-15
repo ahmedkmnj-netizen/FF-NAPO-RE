@@ -1604,12 +1604,24 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     if (!_camCalibrated || _posOffset <= 0) { _projWhy = 1; return out; }
     FFVector3 eye = _camPos;
     FFVector3 f = {0, 0, 0}, sv = {0, 0, 0}, u = {0, 0, 0};
+    // #143: the _camPos built by refreshCamPos may still be the frozen
+    // m_LocalPosition of the camera transform (a value frozen across
+    // matches, e.g. (-49.5,18.9,-11.9)) — OR simply a stale eye from a
+    // camera-walk failure. An eye that is far from the local player
+    // produces garbage everywhere (boxes on the wrong spot, why=2
+    // blanks, aim-quats pointing the wrong way). Never trust it: use
+    // the pose path only when the eye is actually consistent with the
+    // local player — otherwise the axis-derived eye takes over below.
+    float lDist = sqrtf(
+        (_localPos[0] - eye.x) * (_localPos[0] - eye.x) +
+        (_localPos[1] - eye.y) * (_localPos[1] - eye.y) +
+        (_localPos[2] - eye.z) * (_localPos[2] - eye.z));
     // The hip pose path stays valid while scoping (the camera
     // transform itself is not replaced); the SCOPE ZOOM is applied
     // afterwards via _adsZ, which project() derives from the measured
     // scoped focal. Falling back to the hip pose while scoped keeps
     // the boxes glued to the aim-quat direction instead of freezing.
-    BOOL usePose = [self poseUsable];
+    BOOL usePose = [self poseUsable] && (lDist <= 15.f);
     if (usePose) {
         // #107 PRIMARY: full camera pose — basis from the camera
         // transform's world rotation composed up its hierarchy (the
@@ -1644,16 +1656,18 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
         }
         BOOL centerOK = NO;
         {
+            float headY = (_camEyeY > 0.f ? _camEyeY : (_localPos[1] + 1.6f));
+            // (head − eye)·f — the local head's depth in camera space.
             float lz = (_localPos[0] - eye.x) * f.x +
-                       (_camEyeY > 0.f ? _camEyeY : (_localPos[1] + 1.6f)) - eye.y * f.y +
+                       (headY - eye.y) * f.y +
                        (_localPos[2] - eye.z) * f.z;
             if (lz >= 0.5f) {
                 float sw = _screenW * 0.5f, sh = _screenH * 0.5f;
                 float sx = sw + ((_localPos[0] - eye.x) * sv.x +
-                    (_localPos[1] + 1.6f - eye.y) * sv.y +
+                    (headY - eye.y) * sv.y +
                     (_localPos[2] - eye.z) * sv.z) / lz * sw;
                 float sy = sh - ((_localPos[0] - eye.x) * u.x +
-                    (_localPos[1] + 1.6f - eye.y) * u.y +
+                    (headY - eye.y) * u.y +
                     (_localPos[2] - eye.z) * u.z) / lz * sh;
                 centerOK = isfinite(sx) && isfinite(sy) &&
                     fabsf(sx - sw) < sw * 0.35f &&
@@ -2792,17 +2806,40 @@ static _Atomic(uint64_t) sUIBKlass = 0;
     BOOL ok = isfinite(w.x) && isfinite(w.y) && isfinite(w.z) &&
               w.y >= 1.f && w.y <= 2000.f &&
               fabsf(w.x) <= 5000.f && fabsf(w.z) <= 5000.f;
+    // #143: reject an eye that is inconsistent with the local player —
+    // NEVER trust the frozen-transform fallback (m_LocalPosition is
+    // frozen across matches and sits at that one frozen point forever,
+    // e.g. (-49.5,18.9,-11.9)) when the live walk failed. Keep the last
+    // good _camPos; if none exists, leave _camPos untouched (the
+    // axis-derived eye in project() takes over).
+    if (ok) {
+        float lx = _localPos[0], ly = _localPos[1], lz = _localPos[2];
+        bool hasLocal = (fabsf(lx) > 0.01f || fabsf(lz) > 0.01f || fabsf(ly) > 0.01f);
+        if (hasLocal) {
+            float ldx = lx - w.x, ldy = ly - w.y, ldz = lz - w.z;
+            float lDist = sqrtf(ldx*ldx + ldy*ldy + ldz*ldz);
+            if (lDist > 20.f) ok = NO;   // wild ≫ local player — reject
+        }
+    }
     if (!ok && _camNat && _camPosOff > 0) {
         float c[3];
         if ([mem read:_camNat + (uint64_t)_camPosOff to:c size:12] &&
             isfinite(c[0]) && isfinite(c[1]) && isfinite(c[2]) &&
             c[1] >= 1.f && c[1] <= 2000.f &&
             fabsf(c[0]) <= 5000.f && fabsf(c[2]) <= 5000.f) {
-            w.x = c[0]; w.y = c[1]; w.z = c[2];
-            ok = YES;
+            float ldx2 = _localPos[0] - c[0], ldy2 = _localPos[1] - c[1], ldz2 = _localPos[2] - c[2];
+            float lDist2 = sqrtf(ldx2*ldx2 + ldy2*ldy2 + ldz2*ldz2);
+            if (lDist2 <= 20.f) {   // same sanity bound — never a frozen point
+                w.x = c[0]; w.y = c[1]; w.z = c[2];
+                ok = YES;
+            }
         }
     }
-    if (!ok) return;
+    if (!ok) {
+        // #143: all candidates junk — keep the previous _camPos so the
+        // ESP never jumps to a wildly inconsistent eye.
+        return;
+    }
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     // frozen-eye detection (2 s windows)
     static float sLB[3] = {0, 0, 0}, sCB[3] = {0, 0, 0};

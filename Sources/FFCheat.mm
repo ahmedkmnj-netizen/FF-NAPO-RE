@@ -250,9 +250,9 @@ static NSData *FFSilentWAVData(void) {
             sSawTrigger = YES;
         }
         BOOL firingWindow = (nowT - sLastTrigger) < 0.75f;
-        if (cfg.aimAlwaysOn || firingWindow) {
-            // Aim active: either explicitly always-on, or inside the
-            // firing-hold window. Nothing to gate here.
+        if (firingWindow) {
+            // #143: aim is gated STRICTLY on the firing window — no
+            // always-on mode. Inside the window the aimbot steers.
         } else {
             // Idle: aim is GATED — it engages only while shooting. If the
             // trigger probe is completely dead (no fire/ADS state ever
@@ -444,7 +444,7 @@ static NSData *FFSilentWAVData(void) {
                     @"Aim scan: n=%lu inFov=0 fov=%.0fpx center=(%.0f,%.0f) z=%.2f gate=%d ads=%d",
                     (unsigned long)players.count, fovPx,
                     screenCenter.x, screenCenter.y, (double)[reader effectiveZoom],
-                    cfg.aimAlwaysOn ? 0 : 1, trigAim]);
+                    1, trigAim]);
             }
             return;
         }

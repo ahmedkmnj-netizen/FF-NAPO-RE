@@ -42,7 +42,7 @@
     _aimTeamCheck = YES;
     _aimBone = 0; // head
     // #136
-    _aimAlwaysOn = NO;   // #141 aim-when-firing by default (was always-on)
+    _aimAlwaysOn = NO;   // #141/#143 aim-when-shooting ONLY — always-on removed entirely
     _aimBumpCount = YES;
     _aimRotateDirFallback = YES;
     _aimMaxTurnRate = 900.0f;
@@ -80,7 +80,6 @@
     [ud setBool:_aimTeamCheck forKey:@"aimTeamCheck"];
     [ud setInteger:_aimBone forKey:@"aimBone"];
     // #136
-    [ud setBool:_aimAlwaysOn forKey:@"aimAlwaysOn"];
     [ud setBool:_aimBumpCount forKey:@"aimBumpCount"];
     [ud setBool:_aimRotateDirFallback forKey:@"aimRotateDirFallback"];
     [ud setFloat:_aimMaxTurnRate forKey:@"aimMaxTurnRate"];
@@ -117,7 +116,8 @@
     if ([ud objectForKey:@"aimTeamCheck"]) _aimTeamCheck = [ud boolForKey:@"aimTeamCheck"];
     if ([ud objectForKey:@"aimBone"]) _aimBone = [ud integerForKey:@"aimBone"];
     // #136
-    if ([ud objectForKey:@"aimAlwaysOn"]) _aimAlwaysOn = [ud boolForKey:@"aimAlwaysOn"];
+    (void)[ud boolForKey:@"aimAlwaysOn"];   // #143 legacy key IGNORED — always-on is off in this build
+    _aimAlwaysOn = NO;
     if ([ud objectForKey:@"aimBumpCount"]) _aimBumpCount = [ud boolForKey:@"aimBumpCount"];
     if ([ud objectForKey:@"aimRotateDirFallback"])
         _aimRotateDirFallback = [ud boolForKey:@"aimRotateDirFallback"];
