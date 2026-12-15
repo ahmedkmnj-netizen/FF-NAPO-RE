@@ -547,3 +547,18 @@ aim vẫn là aimlock/always-on.
 
 **Verification:** CI build green (run #160, artifact NAPO-ESP-RE-IPA id
 16878464765, 116659 B). Device-log verify còn pending.
+
+### 7.10. Aim vẫn bị kiểu aim lock + ESP lệch khi bắn/quay — #143
+**Lỗi 1 — Aim lock vẫn bật (always-on):**
+- menu/persisted config có aimAlwaysOn=YES (legacy) → gate pass always → aim forever = aim-lock mà user báo.
+- Fix: luôn IMPLEMENT NO — config loader bỏ legacy key (legacy key = NO), menu toggle bị xóa, engagement chỉ check `firingWindow` (0.75 s hold); `aimAlwaysOn` vẫn còn cho ABI nhưng luôn NO.
+
+**Lỗi 2 — ESP lệch khi bắn/quay:**
+- Center-gate trong project() dùng sai công thức độ sâu:
+  `(headY) - eye.y * f.y` thay vì `(headY - eye.y) * f.y` — gate luôn PASS dù pose sai → boxes đi theo pose stale → "chỗ cũ vẽ ép thì ra chỗ khác ko còn vẽ".
+- Pose fallback khi camera-walk fail → `_camNat + _camPosOff` (m_LocalPosition frozen, ví dụ (-49.5,18.9,-11.9)) → eye cách local player 70 m → tất cả boxes sai vị trí/blank.
+- Fix 1: công thức lz/headY chuẩn (head − eye)·f + headY − eye.y trong sx/sy.
+- Fix 2: refreshCamPos reject any eye >20 m from local player (world-walk & _camNat fallback); project() dùng pose path chỉ khi eye ≤15 m; else #127 axis eye.
+- Fix 3 (bonus, from log): pose-hold (1.5 s) cũng bị reject khi eye stale.
+
+**Notable:** hip góc center gate nay reject pose stale, fallback đúng eye; scope/hip behavior theo #142 giữ nguyên.
