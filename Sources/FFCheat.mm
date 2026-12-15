@@ -509,6 +509,7 @@ static NSData *FFSilentWAVData(void) {
         if (!(cn > 0.5f && cn < 2.f)) { cur[0] = 0.f; cur[1] = 0.f; cur[2] = 0.f; cur[3] = 1.f; }
 
         // ---- smoothing: slerp, capped turn rate, snap deadband --------
+        static CFAbsoluteTime sAimLast = 0;
         float dt = nowT - sAimLast;
         sAimLast = nowT;
         if (dt < 1.f / 240.f) dt = 1.f / 240.f;
