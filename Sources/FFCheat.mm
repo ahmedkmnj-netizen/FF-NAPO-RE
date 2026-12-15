@@ -391,6 +391,28 @@ static NSData *FFSilentWAVData(void) {
             best = lockP; bestDist = lockDist; bestWorld = lockWorld;
         }
         sAimLockAd = best ? best.address : 0;
+        // #137 recoil hold: a shot kicks the view down, which can push the
+        // target just outside the aim cone for a frame or two. Returning
+        // immediately then reads as "the aimbot stopped after the shot".
+        // Keep steering at the last locked target while it is still alive
+        // (0.5 s cap) instead of going silent.
+        static uint64_t sHoldAd = 0;
+        static CFAbsoluteTime sHoldAt = 0;
+        int heldTarget = 0;
+        if (best) {
+            sHoldAd = best.address;
+            sHoldAt = nowT;
+        } else if (sHoldAd && nowT - sHoldAt <= 0.5f) {
+            for (FFPlayer *p in players) {
+                if (p.address == sHoldAd && p.alive) { best = p; heldTarget = 1; break; }
+            }
+            if (best) {
+                CGPoint hh = [reader w2sX:best.headPos.x y:best.headPos.y z:best.headPos.z];
+                if (isfinite(hh.x) && isfinite(hh.y) && hh.x > -9990.f)
+                    bestDist = sqrtf((hh.x - screenCenter.x) * (hh.x - screenCenter.x) +
+                                     (hh.y - screenCenter.y) * (hh.y - screenCenter.y));
+            }
+        }
         if (!best) {
             // #100 visible diagnosis: why nothing locked (rate-limited)
             static CFAbsoluteTime sAimScanAt = 0;
@@ -574,9 +596,9 @@ static NSData *FFSilentWAVData(void) {
         if (h && nowT - sAimLogAt > 2.0) {
             sAimLogAt = nowT;
             h([NSString stringWithFormat:
-                @"Aim lock: %dm off-center %.0fpx fov=%.0fpx z=%.2f err=%.1fdeg f=%d a=%d w=%d",
+                @"Aim lock: %dm off-center %.0fpx fov=%.0fpx z=%.2f err=%.1fdeg f=%d a=%d w=%d h=%d",
                 (int)fl, bestDist, fovPx, (double)[reader effectiveZoom],
-                err * 57.2958f, trigFire, trigAim, wroteThisTick]);
+                err * 57.2958f, trigFire, trigAim, wroteThisTick, heldTarget]);
         }
     }
 }
