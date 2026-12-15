@@ -386,8 +386,13 @@ static NSData *FFSilentWAVData(void) {
         // #132 sticky: keep the previous target while it stays within
         // 15% of the nearest candidate (anti-flicker); a clearly closer
         // enemy takes over.
+        // #138: while scoped the same world distance fits into much
+        // fewer pixels — tighten the anti-flicker allowance so the
+        // lock does NOT drift to a second enemy under the zoom.
+        BOOL scoped = [reader scopedViewActive];
+        float stickyPct = scoped ? 1.04f : 1.15f;
         if (lockP && best && lockP != best &&
-            lockWorld <= bestWorld * 1.15f) {
+            lockWorld <= bestWorld * stickyPct) {
             best = lockP; bestDist = lockDist; bestWorld = lockWorld;
         }
         sAimLockAd = best ? best.address : 0;

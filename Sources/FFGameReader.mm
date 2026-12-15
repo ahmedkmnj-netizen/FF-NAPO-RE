@@ -103,6 +103,13 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
     float    _tanH;               // #133 live tan-half (hip-fire) for project()
     float    _tanHScope;          // #135 scoped tan-half (measured, not guessed)
     float    _vpHipM5;            // hip-fire row-1-norm (focal) baseline
+    // #138 zoom hold + probe bookkeeping — keeps the scope zoom alive
+    // through VP re-probe gaps (camera swap) instead of collapsing to
+    // 1.0 mid-scope ("bật scope esp bị thu nhỏ").
+    float    _scopeZoomHold;      // last measured scoped zoom (>=1.05)
+    CFAbsoluteTime _scopeLatchAt; // when the latch was set
+    float    _lastScopedZoom;     // persists across sessions — reopen seed
+    BOOL     _pass2Scheduled;     // async pass-2 scan in flight
 }
 
 + (instancetype)shared {
@@ -120,6 +127,10 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
         inst->_posOffZ = 0;
         inst->_posOffY = 0;
         inst->_adsZ = 1.f;       // #135 start hip-fire, never 0
+        inst->_scopeZoomHold = 0.f;
+        inst->_scopeLatchAt = 0.f;
+        inst->_lastScopedZoom = 0.f;
+        inst->_pass2Scheduled = NO;
     });
     return inst;
 }
@@ -1789,6 +1800,21 @@ static BOOL FFVPish(const float *m) {
 
 - (BOOL)vpIsStale { return _vpStale; }
 
+// #138 — applied from the background pass-2 scan. Must only RUN when
+// the current _vpOK is still NO (nobody else beat us with pass1) —
+// otherwise this is a stale/duplicate scan that must not clobber a
+// fresher matrix. Brief unsynchronized read/write is benign on
+// aligned 64-bit fields (and this is the same pattern the hot path uses).
+- (void)_applyAsyncVP:(uint64_t)nat off:(uint32_t)off tag:(const char *)tag m:(const float *)m {
+    if (_vpOK) return;
+    _vpNat = nat;
+    _vpOff = off;
+    _vpOK = YES;
+    [self log:[NSString stringWithFormat:
+        @"VP matrix @%s+0x%X (m0=%.2f m5=%.2f m11=%.2f m15=%.2f) [async pass2]",
+        tag, off, m[0], m[5], m[11], m[15]]];
+}
+
 - (void)probeVP {
     _vpOK = NO; _vpNat = 0;
     _vpStale = NO; _vpStaleAt = 0;
@@ -1912,26 +1938,34 @@ static BOOL FFVPish(const float *m) {
                 return;
             }
         }
-        // pass2: full bounded scan — #102 ~8k reads per run → only on
-        // every 3rd probe attempt (15 s); pass1 (12 known offsets) runs
-        // every time.
-        if ((_vpProbeN % 3) == 0)
-        for (uint32_t off = 0x10; off <= 0x3F4; off += 4) {
-            float m[16];
-            BOOL ok = YES;
-            for (int i = 0; i < 16; i++) {
-                if (![mem readFloat:nats[ni] + off + (uint64_t)i * 4
-                                 to:&m[i]]) { ok = NO; break; }
-            }
-            if (ok && !bl(nats[ni], off) && usable(m)) {
-                _vpNat = nats[ni];
-                _vpOff = off;
-                _vpOK = YES;
-                [self log:[NSString stringWithFormat:
-                    @"VP matrix @%s+0x%X (m0=%.2f m5=%.2f m11=%.2f m15=%.2f)",
-                    tags[ni], off, m[0], m[5], m[11], m[15]]];
-                return;
-            }
+        // pass2: full bounded scan (~8k vm reads) — #138 run it OFF the
+        // main ESP thread. Without this, a cold-start probe blocks the
+        // projection thread for half a second (boxes freeze) right when
+        // the scope camera swaps and the matrix must be found fastest.
+        if (!_pass2Scheduled && _vpProbeN >= 1) {
+            _pass2Scheduled = YES;
+            uint64_t nat2 = nats[ni];
+            const char *tag2 = tags[ni];
+            dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
+                BOOL found = NO;
+                for (uint32_t off = 0x10; off <= 0x3F4; off += 4) {
+                    float m[16];
+                    BOOL ok = YES;
+                    for (int i = 0; i < 16; i++) {
+                        if (![mem readFloat:nat2 + off + (uint64_t)i * 4
+                                             to:&m[i]]) { ok = NO; break; }
+                    }
+                    if (ok && !bl(nat2, off) && usable(m)) {
+                        [self _applyAsyncVP:nat2 off:off tag:tag2 m:m];
+                        found = YES;
+                        break;
+                    }
+                }
+                _pass2Scheduled = NO;
+                if (!found) {
+                    // Leave _vpOK=NO; beginFrameVP re-probes on its throttle.
+                }
+            });
         }
     }
     if (!_vpFailLogged) {
@@ -1941,51 +1975,78 @@ static BOOL FFVPish(const float *m) {
 }
 
 - (void)beginFrameVP {
-    // #135: "this frame carried a scoped focal" is a per-frame fact —
-    // clear it first so a matrix that stops being read cannot keep the
-    // zoom latched on.
-    _scopeFocalLive = NO;
-    // #132 ADS edge + scope zoom — projection needs the state BEFORE any
-    // w2s this tick. #136: readFireState costs ~5 vm_reads and only feeds
-    // the edge flag (the zoom comes from the matrix), so sample it at
-    // ~10 Hz instead of once per projection frame.
+    // #138 — scope zoom + pose robustness for ADS/scope sessions.
     //
-    // The local is seeded from the CURRENT _adsActive, never 0: a 0 seed
-    // would manufacture a 0→1 edge on every probe frame (the flag would
-    // then "toggle" at a rate that has nothing to do with the game).
+    // Root causes fixed here:
+    //  1) _scopeFocalLive was cleared every frame AND the scoped zoom
+    //     was allowed to decay back to hip (1.0) whenever the matrix
+    //     could not be read — e.g. the 1-frame probe gap right after an
+    //     ADS edge. That is why ESP shrank/drifted right on scope open.
+    //     The zoom is now HELD in _scopeZoomHold and only released when
+    //     the hip band re-measures (or the ADS flag closes).
+    //  2) The fire/ADS flag is edge-sampled at ~10 Hz (every 6th
+    //     beginFrameVP) instead of ~20 Hz, and the camera/pose reset +
+    //     immediate VP re-probe now happens ON the edge — the old path
+    //     waited up to one 0.5 s lazy-probe throttle, leaving a stale
+    //     hip matrix (boxes frozen/misaligned) for the whole ADS ramp.
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+
+    // ---- ADS/edge tracking (cheap: ~10 Hz) ----
     int adsNow = _adsActive ? 1 : 0;
     static int sAdsTick = 0;
-    if ((sAdsTick++ % 3) == 0) [self readFireState:&adsNow];
+    if ((sAdsTick++ % 6) == 0) [self readFireState:&adsNow];
     if ((adsNow ? YES : NO) != _adsActive) {
         int adsOld = _adsActive ? 1 : 0;
         _adsActive = adsNow ? YES : NO;
-        _vpHipM5 = 0; _vpStaleAt = 0; _vpNextProbe = 0;
-        // The hip focal (_tanH) is deliberately NOT cleared here: it is
-        // only re-measured from the hip band, so keeping the last good
-        // value avoids the 65° fallback during a probe gap.
-        //
-        // Deliberately NOT forcing _vpStale/dropping _vpOK here: this flag
-        // can flap (the aim button vs m_bSighting disagree for a few
-        // frames) while the camera transform is unchanged. The per-frame
-        // validation below is the authority — it re-validates the matrix
-        // every frame and drops it only after 2 s of real disagreement.
-        // A forced drop on every flip is what turned a 1 s toggle into a
-        // multi-second blank.
+        _vpHipM5 = 0;
+        if (_adsActive) {
+            // scope OPENING — seed the latch from the persistent last
+            // scoped zoom (if any) so the zoom never collapses in the
+            // transition window; then let adsEdgeTick detect the real
+            // camera transform swap. On a swap it resets the camera
+            // pose + VP for the new scope camera. If the flag flaps
+            // without a transform change (semi-auto fire telemetry),
+            // adsEdgeTick deliberately touches NOTHING — the current
+            // matrix is still valid and must NOT be re-probed every shot.
+            if (_scopeZoomHold <= 1.02f && _lastScopedZoom > 1.02f) {
+                _scopeZoomHold = _lastScopedZoom;
+                _scopeLatchAt = now;
+            }
+            [self adsEdgeTick];
+        } else {
+            // scope CLOSED — release the zoom latch so the hip band
+            // re-measures; keep the (valid) matrix alone. No forced
+            // re-probe: a close with camera still up = no camera swap.
+            _scopeZoomHold = 0.f;
+            _scopeLatchAt = 0.f;
+            _vpStaleAt = 0;
+            _vpStale = NO;
+        }
         [self log:[NSString stringWithFormat:
             @"ads edge: %d → %d (vpOK=%d stale=%d; matrix left to per-frame validation)",
             adsOld, _adsActive ? 1 : 0, _vpOK ? 1 : 0, _vpStale ? 1 : 0]];
     }
+
+    // ---- lazy probe, shortened throttle ----
     if (!_vpOK) {
-        // Lazy probe: needs a resolved local pos for the center-check;
-        // #130 retry every 0.5 s (was 5 s — the gap after dropVP WAS
-        // the multi-second blank/held burst in the 11:34 log).
-        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
         if (now >= _vpNextProbe) {
-            _vpNextProbe = now + 0.5;
+            _vpNextProbe = now + 0.25;
             if (fabsf(_localPos[0]) > 0.01f || fabsf(_localPos[2]) > 0.01f)
                 [self probeVP];
         }
-        if (!_vpOK) return;
+        if (!_vpOK) {
+            // Probe gap — the zoom must NOT collapse to hip mid-scope:
+            // hold whatever was last measured (latched or seeded) and
+            // ramp toward it. If the scope is fully closed, ease down
+            // to 1.0 so a transient failure cannot pin the zoom open.
+            BOOL hold = _adsActive || (now - _scopeLatchAt) < 2.5;
+            float holdZ = hold ? _scopeZoomHold : 1.f;
+            if (holdZ <= 1.02f) holdZ = 1.f;
+            if (holdZ > _adsZ) _adsZ += (holdZ - _adsZ) * 0.45f;
+            else              _adsZ += (holdZ - _adsZ) * 0.22f;
+            if (fabsf(_adsZ - 1.f) < 0.004f) _adsZ = 1.f;
+            return;
+        }
     }
     FFMemory *mem = [FFMemory shared];
     float m[16];
@@ -1993,15 +2054,17 @@ static BOOL FFVPish(const float *m) {
     for (int i = 0; i < 16; i++) {
         if (![mem readFloat:_vpNat + _vpOff + (uint64_t)i * 4 to:&m[i]]) { ok = NO; break; }
     }
-    if (!ok) return;   // transient read fail → keep last matrix (old behavior)
-    // ---- #135 focal tracking -------------------------------------------
-    // The projection row-1 norm is ≈ y-focal, and every focal row scales
-    // with the FOV. Two distinct bands are measured separately:
-    //   hip  : 1.35 .. 1.95  (tan-half 0.42 .. 0.80)
-    //   scope: 1.95 .. 4.50  (tan-half 0.18 .. 0.45 — roughly 2× zoom)
-    // Keeping them in separate slots is what stops the scoped matrix from
-    // poisoning the hip focal (the old code let the hip value drift to
-    // 0.36 mid-scope, which squeezed every box toward the centre).
+    if (!ok) {
+        // transient read fail → same ramp logic as the probe-gap branch.
+        BOOL hold = _adsActive || (now - _scopeLatchAt) < 2.5;
+        float holdZ = hold ? _scopeZoomHold : 1.f;
+        if (holdZ <= 1.02f) holdZ = 1.f;
+        if (holdZ > _adsZ) _adsZ += (holdZ - _adsZ) * 0.45f;
+        else              _adsZ += (holdZ - _adsZ) * 0.22f;
+        if (fabsf(_adsZ - 1.f) < 0.004f) _adsZ = 1.f;
+        return;
+    }
+    // ---- focal tracking ----
     float r1 = sqrtf(m[1] * m[1] + m[5] * m[5] + m[9] * m[9]);
     _scopeFocalLive = NO;
     if (r1 > 1.35f && r1 < 1.95f) {
@@ -2011,6 +2074,14 @@ static BOOL FFVPish(const float *m) {
         if (th > 0.80f) th = 0.80f;
         if (_tanH <= 0.f) _tanH = th;
         else _tanH += (th - _tanH) * 0.25f;
+        // Hip band re-measured while the scope is clearly CLOSED →
+        // release the latch so the hip re-measures. While ADS is still
+        // flagged, a stray hip matrix (transition window) must NOT
+        // wipe the latch — see the scoped-zoom hold below.
+        if (!_adsActive) {
+            _scopeZoomHold = 0.f;
+            _scopeLatchAt = 0.f;
+        }
     } else if (r1 > 1.95f && r1 < 4.5f) {
         float th = 1.f / r1;
         if (th < 0.18f) th = 0.18f;
@@ -2019,25 +2090,23 @@ static BOOL FFVPish(const float *m) {
         else _tanHScope += (th - _tanHScope) * 0.25f;
         _scopeFocalLive = YES;
     }
-    // Zoom whenever the live matrix itself carries the scoped focal.
-    // Deliberately NOT gated on _adsActive: the fire/ADS probe depends
-    // on a class scan that is routinely unavailable (that was why the
-    // scope path never zoomed at all). The matrix is the ground truth
-    // — a 2× focal row can only come from the scope/ADS render.
+    // Zoom from the matrix; latch it for the duration of the probe gap.
     float wantZ = 1.f;
-    if (_scopeFocalLive && _tanHScope > 0.f && _tanH > 0.f)
+    if (_scopeFocalLive && _tanHScope > 0.f && _tanH > 0.f) {
         wantZ = _tanH / _tanHScope;
-    if (wantZ < 1.f) wantZ = 1.f;
-    if (wantZ > 4.f) wantZ = 4.f;
-    // Ease both ways to avoid a hard pop on the ADS edge; a snap is
-    // acceptable only on the very first scoped frame.
+        if (wantZ < 1.05f) wantZ = 1.05f;
+        if (wantZ > 4.f) wantZ = 4.f;
+        _scopeZoomHold = wantZ;
+        _lastScopedZoom = wantZ;   // survive across sessions (reopen)
+        _scopeLatchAt = now;
+    } else if (_adsActive || (now - _scopeLatchAt) < 2.5) {
+        // No scoped focal this frame — keep whatever was measured last
+        // (matrix read gap / brief flap) instead of decaying to 1.
+        if (_scopeZoomHold > 1.02f) wantZ = _scopeZoomHold;
+    }
     float k = (wantZ > _adsZ) ? 0.45f : 0.22f;
     _adsZ += (wantZ - _adsZ) * k;
     if (fabsf(_adsZ - 1.f) < 0.004f) _adsZ = 1.f;
-    // #135: one line per zoom transition (the eased value moves every
-    // frame; logging it per frame would drown everything else). Keyed on
-    // the MEASURED scoped focal (wantZ), not on the eased value, so a
-    // ramp in progress does not read as a second transition.
     static BOOL sZoomLogged = NO;
     BOOL zoomed = wantZ > 1.02f;
     if (zoomed != sZoomLogged) {
@@ -2046,10 +2115,7 @@ static BOOL FFVPish(const float *m) {
             @"scope zoom %s: Z=%.2f want=%.2f tanH=%.2f tanHScope=%.2f",
             zoomed ? "on" : "off", _adsZ, wantZ, _tanH, _tanHScope]];
     }
-    // #103: VALIDATE EVERY FRAME, not just at accept — the game slot can
-    // turn into scratch data mid-match (log: accepted m15=27.9 → all
-    // boxes blanked 1 s later). Garbage → lookAt this frame; if it never
-    // recovers within 2 s, dropVP blacklists the slot for good.
+    // ---- per-frame matrix validation ----
     BOOL good = NO;
     if (FFVPish(m)) {
         float lx = _localPos[0], ly = _localPos[1] + 1.6f, lz = _localPos[2];
@@ -2057,14 +2123,17 @@ static BOOL FFVPish(const float *m) {
         if (w >= 0.5f) {
             float sx = _screenW*0.5f + (m[0]*lx + m[4]*ly + m[8]*lz + m[12])/w*(_screenW*0.5f);
             float sy = _screenH*0.5f - (m[1]*lx + m[5]*ly + m[9]*lz + m[13])/w*(_screenH*0.5f);
+            // #138 — while scoped the projected local head may legitimately
+            // sit 35-50% off centre (scope camera is pushed toward the
+            // chest); the 35% hard gate is a hip-fire rule.
+            float cx = _adsActive ? 0.50f : 0.35f;
             good = isfinite(sx) && isfinite(sy) &&
-                   fabsf(sx - _screenW*0.5f) < _screenW*0.35f &&
-                   fabsf(sy - _screenH*0.5f) < _screenH*0.35f;
+                   fabsf(sx - _screenW*0.5f) < _screenW*cx &&
+                   fabsf(sy - _screenH*0.5f) < _screenH*cx;
         }
     }
     if (good) {
-        // #105: multi-point — a matrix that frames the local head but
-        // scatters the enemies (log: accepted → w2s=8) must not pass.
+        // #105: multi-point — must AGREE with the trusted lookAt projection.
         int tot = 0, okPts = 0;
         for (FFPlayer *pp in [FFGame shared].players) {
             if (!pp.alive) continue;
@@ -2079,18 +2148,17 @@ static BOOL FFVPish(const float *m) {
             if (!isfinite(px) || !isfinite(py) ||
                 px < -_screenW*0.3f || px > _screenW*1.3f ||
                 py < -_screenH*0.3f || py > _screenH*1.3f) continue;
-            // #106: must also AGREE with the trusted lookAt projection —
-            // a mirrored matrix (m0<0 accepted via fabs) puts enemies on
-            // the opposite side, still on-screen → only cross-check
-            // catches the "bị ngược" case.
             CGPoint la = [self project:wp];
             if (la.x < -9990.f) continue;
             float ddx = px - (float)la.x, ddy = py - (float)la.y;
-            if (sqrtf(ddx * ddx + ddy * ddy) <= 150.f) okPts++;
+            // #138 — scoped frames legitimately disagree more with a
+            // hip-pose lookAt (the scope camera is pulled toward the
+            // chest); keep the agreement gate but widen it when scoped.
+            float agreeTol = _adsActive ? 220.f : 150.f;
+            if (sqrtf(ddx * ddx + ddy * ddy) <= agreeTol) okPts++;
         }
         if (tot >= 1 && okPts * 2 < tot) good = NO;
     }
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     if (good) {
         memcpy(_vpCur, m, sizeof(_vpCur));
         _vpStale = NO;
@@ -2100,8 +2168,7 @@ static BOOL FFVPish(const float *m) {
     _vpStale = YES;
     if (_vpStaleAt == 0) _vpStaleAt = now;
     // #132 never blacklist mid-scope — matrix-vs-lookAt agreement
-    // legitimately fails while FOV changes; keep the (zoom-corrected)
-    // lookAt path — the ADS edge resets staleness for re-validation.
+    // legitimately fails while FOV changes; keep the lookAt path.
     else if (now - _vpStaleAt > 2.0 && !_adsActive) {
         _vpStaleAt = 0;
         [self dropVP];
@@ -2315,11 +2382,9 @@ static uint64_t sUIBKlass = 0;
 // aim/ADS edge; on change, reset VP so the matrix re-probes (0.5 s).
 - (void)adsEdgeTick {
     static int sLastAds = -1;
-    // #132 telemetry: count how often the flag flips and whether the
-    // camera transform really swaps with it. A flip WITHOUT a transform
-    // change is the "ads flapping" case (aim button vs m_bSighting
-    // disagreeing) — it must not read as a camera swap, and it must not
-    // spam one line per second.
+    // #132 telemetry: count flips and whether the camera transform really
+    // swaps with them. A flip WITHOUT a transform change is telemetry,
+    // not a scope swap.
     static int sFlips = 0, sSwaps = 0, sNoSwap = 0;
     static CFAbsoluteTime sWinAt = 0;
     static CFAbsoluteTime sUnchgAt = 0;
@@ -2362,10 +2427,9 @@ static uint64_t sUIBKlass = 0;
         }
     }
     if (!newTr) {
-        // The flag flipped but the camera transform did not: this is a
-        // telemetry toggle, not a scope swap. Do NOT touch the VP state —
-        // invalidating it here would blank every box for ~0.5 s each time
-        // the flag flickers.
+        // Flag flipped but the camera transform did not — telemetry,
+        // not a scope swap. Keep everything untouched (current frame
+        // state stays valid).
         sNoSwap++;
         if (nowT - sUnchgAt > 10.0) {
             sUnchgAt = nowT;
@@ -2374,13 +2438,28 @@ static uint64_t sUIBKlass = 0;
         }
         return;
     }
+    // SCOPE CAMERA SWAP — the ESP must track the NEW camera immediately:
+    //  - reset the pose every-frame guard + pose hold (the next
+    //    refreshCamPos walk must produce a fresh scope pose, not the
+    //    stale hip pose it would otherwise reuse for 1.5 s);
+    //  - clear the per-frame staleness and force the next frame to
+    //    re-probe VP without the 0.5 s throttle (the old throttle was
+    //    exactly the freeze/freeze-around-edge case);
+    //  - keep the latched zoom — the matrix will re-confirm it on the
+    //    very next frame.
     _camTrM = newTr;
     _camNat = newNat;
-    _vpOK = NO; _vpNat = 0;         // re-probe VP on the new camera
+    _camPoseOK = NO;
+    _camQTime = 0.f;
+    _camQ[0] = _camQ[1] = _camQ[2] = _camQ[3] = 0.f;
+    _eyeFwdOK = NO;             // rebuild axis eye from fresh aim quat
+    _vpOK = NO; _vpNat = 0;     // re-probe VP on the new camera now
     _vpStale = NO; _vpStaleAt = 0;
+    _vpNextProbe = 0;
     sSwaps++;
     [self log:[NSString stringWithFormat:
-        @"adsEdge: ads=%d trM→0x%llX nat=0x%llX vp reset", ads, newTr, newNat]];
+        @"adsEdge: ads=%d trM→0x%llX nat=0x%llX vp reset (immediate probe; zoom held)",
+        ads, newTr, newNat]];
 }
 
 // #129 resolve + refresh the aim target's bone cache. Transform ptrs
