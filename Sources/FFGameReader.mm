@@ -8,6 +8,7 @@
 #include <math.h>
 #include <string.h>
 #include <stdlib.h>
+#include <stdatomic.h>
 #ifndef MIN
 #define MIN(a,b) ((a)<(b)?(a):(b))
 #endif
@@ -1947,27 +1948,16 @@ static BOOL FFVPish(const float *m) {
         // the scope camera swaps and the matrix must be found fastest.
         if (!_pass2Scheduled && _vpProbeN >= 1) {
             _pass2Scheduled = YES;
-            uint64_t nat2 = nats[ni];
-            const char *tag2 = tags[ni];
+            // #140: __block forces heap storage — the async block captures
+            // these by reference, but probeVP's stack frame is gone by the
+            // time the low-priority queue runs the block (this was the
+            // SIGSEGV crash at 0x80000002c0: dangling stack-local lambdas
+            // bl/usable captured by default [&] reference).
+            __block FFGameReader *r = self;
+            __block uint64_t nat2 = nats[ni];
+            __block const char *tag2 = tags[ni];
             dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
-                BOOL found = NO;
-                for (uint32_t off = 0x10; off <= 0x3F4; off += 4) {
-                    float m[16];
-                    BOOL ok = YES;
-                    for (int i = 0; i < 16; i++) {
-                        if (![mem readFloat:nat2 + off + (uint64_t)i * 4
-                                             to:&m[i]]) { ok = NO; break; }
-                    }
-                    if (ok && !bl(nat2, off) && usable(m)) {
-                        [self _applyAsyncVP:nat2 off:off tag:tag2 m:m];
-                        found = YES;
-                        break;
-                    }
-                }
-                _pass2Scheduled = NO;
-                if (!found) {
-                    // Leave _vpOK=NO; beginFrameVP re-probes on its throttle.
-                }
+                [r _asyncVPScan:nat2 tag:tag2];
             });
         }
     }
@@ -1975,6 +1965,82 @@ static BOOL FFVPish(const float *m) {
         _vpFailLogged = YES;
         [self log:@"VP probe: no usable matrix yet (lookAt fallback, will retry)"];
     }
+}
+
+- (void)_asyncVPScan:(uint64_t)nat2 tag:(const char *)tag2 {
+    // #140: runs on the low-priority queue. Re-reads state fresh — NO
+    // captured stack-local lambdas/values (those were the dangling refs
+    // crash). Reads self ivars and self->screenW/H safe from self (kept
+    // alive by the __block strong ref in the dispatching block).
+    FFMemory *mem = [FFMemory shared];
+    float lx = _localPos[0];
+    float ly = (_camEyeY > 0.f ? _camEyeY : (_localPos[1] + 1.6f));
+    float lz = _localPos[2];
+    auto bl = [&](uint64_t nat, uint32_t off) -> BOOL {
+        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+        for (int i = 0; i < _vpBlN; i++)
+            if (_vpBlNat[i] == nat && _vpBlOff[i] == off &&
+                now - _vpBlAt[i] < 60.0) return YES;
+        return NO;
+    };
+    auto usable = [&](const float *m) -> BOOL {
+        if (!FFVPish(m)) return NO;
+        float w = m[3] * lx + m[7] * ly + m[11] * lz + m[15];
+        if (w < 0.5f) return NO;
+        float sx = _screenW * 0.5f +
+                   (m[0]*lx + m[4]*ly + m[8]*lz + m[12]) / w * (_screenW * 0.5f);
+        float sy = _screenH * 0.5f -
+                   (m[1]*lx + m[5]*ly + m[9]*lz + m[13]) / w * (_screenH * 0.5f);
+        if (!(isfinite(sx) && isfinite(sy) &&
+              fabsf(sx - _screenW * 0.5f) < _screenW * 0.35f &&
+              fabsf(sy - _screenH * 0.5f) < _screenH * 0.35f))
+            return NO;
+        int tot = 0, good = 0;
+        for (FFPlayer *pp in [FFGame shared].players) {
+            if (!pp.alive || pp.isTeammate) continue;
+            FFVector3 wp = pp.worldPos;
+            if (wp.x == 0 && wp.y == 0 && wp.z == 0) continue;
+            if (tot >= 4) break;
+            tot++;
+            float pw = m[3]*wp.x + m[7]*wp.y + m[11]*wp.z + m[15];
+            if (pw < 0.5f) continue;
+            float px = _screenW * 0.5f +
+                (m[0]*wp.x + m[4]*wp.y + m[8]*wp.z + m[12]) / pw * (_screenW * 0.5f);
+            float py = _screenH * 0.5f -
+                (m[1]*wp.x + m[5]*wp.y + m[9]*wp.z + m[13]) / pw * (_screenH * 0.5f);
+            float hy = wp.y + 1.6f;
+            float hw = m[3]*wp.x + m[7]*hy + m[11]*wp.z + m[15];
+            BOOL hOK = NO;
+            if (hw >= 0.5f) {
+                float hyS = _screenH*0.5f -
+                    (m[1]*wp.x + m[5]*hy + m[9]*wp.z + m[13])/hw*(_screenH*0.5f);
+                hOK = isfinite(hyS) && fabsf(hyS - py) >= 2.f &&
+                      fabsf(hyS - py) <= 500.f;
+            }
+            if (isfinite(px) && isfinite(py) && hOK &&
+                px > -_screenW * 0.3f && px < _screenW * 1.3f &&
+                py > -_screenH * 0.3f && py < _screenH * 1.3f) good++;
+        }
+        if (tot >= 2 && good * 2 < tot) return NO;
+        if (tot == 1 && good == 0) return NO;
+        return YES;
+    };
+    BOOL found = NO;
+    for (uint32_t off = 0x10; off <= 0x3F4; off += 4) {
+        float m[16];
+        BOOL ok = YES;
+        for (int i = 0; i < 16; i++) {
+            if (![mem readFloat:nat2 + off + (uint64_t)i * 4 to:&m[i]]) { ok = NO; break; }
+        }
+        if (ok && !bl(nat2, off) && usable(m)) {
+            [self _applyAsyncVP:nat2 off:off tag:tag2 m:m];
+            found = YES;
+            break;
+        }
+    }
+    _pass2Scheduled = NO;
+    // If nothing found, leave _vpOK=NO; beginFrameVP re-probes on throttle.
+    (void)found;
 }
 
 - (void)beginFrameVP {
@@ -2317,20 +2383,20 @@ static BOOL FFVPish(const float *m) {
 // #134 shared UIBaseScene klass — rosterEnsure resolves it via
 // classScan (proven: rosterDiag k/sf/sc valid every match);
 // readFireState must use the SAME pointer, not a private copy.
-static uint64_t sUIBKlass = 0;
+static _Atomic(uint64_t) sUIBKlass = 0;
 
 - (BOOL)readFireState:(int *)aimType {
     if (aimType) *aimType = 0;
-    static uint64_t sFbKlass = 0;
+    static _Atomic(uint64_t) sFbKlass = 0;
     static CFAbsoluteTime sFbLast = 0;
     // #134 share the roster-proven klass + UNLIMITED 2 s classScan
     // retry. The old 3-strike cap + FFClassByName (dead end — can
     // return non-null garbage) latched a bad/zero klass at startup
     // → return NO forever → NO fireDiag, NO adsEdge, aimbot dead the
     // whole match ("aim bot ko có tác dụng").
-    if (!sFbKlass) sFbKlass = sUIBKlass;
-    static BOOL sScanning = NO;
-    if (!sFbKlass && !sScanning) {
+    if (!atomic_load(&sFbKlass)) atomic_store(&sFbKlass, atomic_load(&sUIBKlass));
+    static _Atomic(BOOL) sScanning = 0;
+    if (!atomic_load(&sFbKlass) && !atomic_load(&sScanning)) {
         CFAbsoluteTime tN = CFAbsoluteTimeGetCurrent();
         // #139: scan OFF the ESP/aim serial queue. A synchronous ~28 GB
         // classScan previously blocked update_data every 2 s, freezing the
@@ -2338,15 +2404,17 @@ static uint64_t sUIBKlass = 0;
         // background queue and only update the cached klass when it returns.
         if (tN - sFbLast > 8.0) {
             sFbLast = tN;
-            sScanning = YES;
+            atomic_store(&sScanning, 1);
+            __block FFGameReader *r = self;
             dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
-                uint64_t k = [self classScan:"UIBaseScene" ns:"GCommon"];
-                if (k) { sFbKlass = k; sUIBKlass = k; }
-                sScanning = NO;
+                uint64_t k = [r classScan:"UIBaseScene" ns:"GCommon"];
+                if (k) { atomic_store(&sFbKlass, k); atomic_store(&sUIBKlass, k); }
+                atomic_store(&sScanning, 0);
             });
         }
     }
-    if (!sFbKlass) {
+    uint64_t sFbKlassV = atomic_load(&sFbKlass);
+    if (!sFbKlassV) {
         static CFAbsoluteTime sFdK = 0;
         CFAbsoluteTime tK = CFAbsoluteTimeGetCurrent();
         if (tK - sFdK > 5.0) {
@@ -2357,14 +2425,14 @@ static uint64_t sUIBKlass = 0;
     }
     FFMemory *mem = [FFMemory shared];
     uint64_t sf = 0, scene = 0;
-    [mem read:sFbKlass + OFF_KLASS_STATIC_FIELDS to:&sf size:8];
+    [mem read:sFbKlassV + OFF_KLASS_STATIC_FIELDS to:&sf size:8];
     if (sf < 0x100000000ULL || sf >= 0x800000000ULL) {
         static CFAbsoluteTime sFdS = 0;
         CFAbsoluteTime tS = CFAbsoluteTimeGetCurrent();
         if (tS - sFdS > 5.0) {
             sFdS = tS;
             [self log:[NSString stringWithFormat:
-                @"fireDiag: sf=0x%llX bad (klass=0x%llX)", sf, sFbKlass]];
+                @"fireDiag: sf=0x%llX bad (klass=0x%llX)", sf, sFbKlassV]];
         }
         return NO;
     }
@@ -3033,7 +3101,7 @@ static uint64_t sRosterScene = 0;
         uint64_t sc = api ? 0 :
             [self classScan:"UIBaseScene" ns:"GCommon"];
         sKb = api ? api : sc;
-        sUIBKlass = sKb;   // #134 shared with readFireState
+        atomic_store(&sUIBKlass, sKb);   // #134 shared with readFireState
         [self log:[NSString stringWithFormat:
             @"klass UIBaseScene try%d: api=0x%llX scan=0x%llX",
             sKbTry, api, sc]];
