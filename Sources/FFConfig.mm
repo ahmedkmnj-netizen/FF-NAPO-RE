@@ -42,7 +42,7 @@
     _aimTeamCheck = YES;
     _aimBone = 0; // head
     // #136
-    _aimAlwaysOn = YES;
+    _aimAlwaysOn = NO;   // #141 aim-when-firing by default (was always-on)
     _aimBumpCount = YES;
     _aimRotateDirFallback = YES;
     _aimMaxTurnRate = 900.0f;

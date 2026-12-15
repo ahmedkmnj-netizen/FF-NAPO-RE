@@ -481,3 +481,37 @@ chuẩn hóa về NO mỗi frame. Hệ quả:
 * Chưa compile trên thiết bị (không có SDK iOS/Theos trong sandbox). Đã kiểm
   tra cân bằng ngoặc/bracket và tham chiếu symbol (`localPlayer`, `espTeammate`,
   `FFAimVec3`, `viewForward:`, `dispatch`). Push để GitHub Actions build.
+
+### 7.8. Bug sau scope/aim (hồi âm device) — #141
+**Ảnh hưởng:** ESP zoom/shrink khi scope mở; aim luôn bật & dừng giữa burst;
+ESP/aim lệch tâm (0–258 px, tới 130°).
+
+* Gốc (ESP zoom/shrink — A):
+  - `project()` nhân ndc offset × zs∈[1..4] → hộp/vị trí zoom/shrink khi scope mở.
+  - `effectiveZoom` trả `_adsZ` → FOV circle `r = (aimFov/90°)·min(VW,VH)×zs`
+    và aim cone `fovPx = aimRadiusPxForFov(...)×zs` đều phóng to theo zoom.
+  - `_adsZ` duy trì 2.5 s sau scope-close (`_scopeZoomHold`) + phát hiện focal ratio
+    (#139) khiến ESP "zoom"/"kéo lại" dù scope đã đóng.
+  - Giữ anti-flicker chặt 1.04× khi scoped.
+* Gốc (Aim lúc bắn / không dừng giữa burst — B):
+  - `aimAlwaysOn=YES` mặc định + forceAlways sau 5 s probe → aim luôn chạy kể cả
+    khi không bắn; khi súng bắn ra telemetry flap/do recoil → engagement đổi trạng
+    thái → aim gãy/dừng giữa loạt bắn.
+  - `sLastAds`/adsEdge churn → VP/pose reset quanh ADS edges → center-pull lệch.
+* Gốc (Aim không bám chặt — C):
+  - target chọn theo `_decached` world distance (0.5 s cũ) thay vì distance live
+    từ eye → chọn nhầm target di chuyển; sticky near-first (1.15×) kéo lock sai;
+    `err > 8°` cần `sAimStuck` để self-correct pitch-sign → khi game ghi đè quaternion
+    (trường hợp phổ biến nhất) thì sign sai mãi, không sửa được.
+
+**Sửa (#141):**
+- ESP NO zoom/shrink khi scope: `project()` ép zs=1 (hip), `effectiveZoom()` trả 1.f,
+  `scopedViewActive` → NO (anti-flicker 1.15×), FOV circle hip-fire, aim cone
+  hip-fire (bỏ `×zs`). `adsActive` giữ lại riêng cho logic cần biết scope đang mở.
+- Aim khi bắn: mặc định `aimAlwaysOn=NO` (aim khi bắn) + firing-hold window 0.75 s
+  (sau trigger live, aim duy trì steering; recoil/flap không cắt giữa burst). Giữ
+  fallback 3 s nếu probe chết hoàn toàn (không bóp aim câm). Bỏ forceAlways-5 s.
+- Target bám chặt: so sánh distance **live** (`pDist` từ eye→head mỗi tick) thay
+  cached `p.distance`; sticky near-first so sánh distance live; pitch-sign self-correction
+  giữ gate an toàn `sAimStuck` (chỉ chạy khi game GIỮ quat của ta).
+- Kiểm tra: CI build (run sau push). Cần device-log thực tế để xác nhận trên thiết bị.

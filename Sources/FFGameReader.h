@@ -31,7 +31,8 @@
 // separate scoped tan-half-angle lets project() reproduce the zoom
 // instead of squeezing every box toward the screen centre.
 - (float)effectiveZoom;                 // 1 = hip-fire, >1 = scope magnification
-- (BOOL)scopedViewActive;               // scope focal measured this frame
+- (BOOL)scopedViewActive;               // #141: always NO (hip ESP)
+- (BOOL)adsActive;                    // ADS/scope flag
 // World-space look direction derived from the validated VP matrix
 // (negated row 3). Used to self-calibrate the aim-quaternion convention.
 - (BOOL)viewForward:(float *)out;

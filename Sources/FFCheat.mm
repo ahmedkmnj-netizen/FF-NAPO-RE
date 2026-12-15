@@ -216,13 +216,13 @@ static NSData *FFSilentWAVData(void) {
         CFAbsoluteTime nowT = CFAbsoluteTimeGetCurrent();
 
         // ---- engagement ------------------------------------------------
-        // #128: fire-button / ADS state is still read (telemetry + the
-        // optional "only while shooting" mode). Default is always-on:
-        // the probe depends on a runtime class scan that is routinely
-        // unavailable, and gating on it alone made the aimbot dead.
-        // #136: fire/ADS only feeds telemetry and the optional gated
-        // mode — sample at 20 Hz instead of every 60 Hz tick (each call
-        // is 5-8 vm_reads).
+        // #141: "aimbot là aim khi bắn" — aim is gated on the fire
+        // button (and the ADS/scope flag), NOT on always-on. The old
+        // always-on default made the aimbot grab the view constantly and
+        // then stop dead the instant the gun fired. The gating now uses a
+        // FIRING-HOLD window: once the trigger goes live the aimbot keeps
+        // steering for a short settle window (recoil kick, 1-2 frame
+        // telemetry flap) so firing can never cut aim off mid-burst.
         int trigAim = 0;
         BOOL trigFire = NO;
         static int sTrigTick = 0;
@@ -236,27 +236,27 @@ static NSData *FFSilentWAVData(void) {
             trigFire = sTrigFire;
             trigAim = sTrigAim;
         }
+        // Firing-hold window: after a live trigger, keep aiming even if
+        // the telemetry drops for a few frames (recoil / flap).
+        static CFAbsoluteTime sLastTrigger = 0;
         static CFAbsoluteTime sAimStart = 0;
-        static CFAbsoluteTime sAimLast = 0;
-        static BOOL sSawTrigger = NO;
+        static BOOL  sSawTrigger = NO;
         static CFAbsoluteTime sAimIdleLog = 0;
         static CFAbsoluteTime sFallbackLog = 0;
-        if (sAimStart == 0) { sAimStart = nowT; sAimLast = nowT; }
-        if (trigFire || trigAim > 0) sSawTrigger = YES;
-
-        // #139: if the fire/ADS probe NEVER CHANGES state for 5 s it is
-        // stuck (bad polarity or dead classScan). Force always-on steering so
-        // aim doesn't stop mid-fire ("lúc bắn xong nó mới aim").
-        static int sLastTrig = -1;
-        static CFAbsoluteTime sTrigChange = 0;
-        if (sTrigChange == 0) sTrigChange = nowT;
-        if ((trigFire ? 1 : 0) != sLastTrig) { sLastTrig = (trigFire ? 1 : 0); sTrigChange = nowT; }
-        BOOL forceAlways = (!cfg.aimAlwaysOn && nowT - sTrigChange > 5.0);
-
-        if (!cfg.aimAlwaysOn && !forceAlways && !trigFire && trigAim <= 0) {
-            // "Máy chĩa khi tôi bắn": giữ gating, nhưng nếu probe không
-            // báo trigger nào trong 3 giây thì coi là probe hỏng và tự
-            // chuyển always-on — nếu không aim sẽ câm hoàn toàn.
+        if (sAimStart == 0) { sAimStart = nowT; }
+        BOOL liveTrigger = (trigFire || trigAim > 0);
+        if (liveTrigger) {
+            sLastTrigger = nowT;
+            sSawTrigger = YES;
+        }
+        BOOL firingWindow = (nowT - sLastTrigger) < 0.75f;
+        if (cfg.aimAlwaysOn || firingWindow) {
+            // Aim active: either explicitly always-on, or inside the
+            // firing-hold window. Nothing to gate here.
+        } else {
+            // Idle: the probe may never have fired (dead classScan) —
+            // after 3 s with zero activity fall back to always-on so the
+            // user never loses aim entirely. Otherwise stay gated.
             if (!sSawTrigger && nowT - sAimStart > 3.0) {
                 if (nowT - sFallbackLog > 5.0) {
                     sFallbackLog = nowT;
@@ -301,7 +301,7 @@ static NSData *FFSilentWAVData(void) {
         // Chỉ dò khi không ngắm: khi scope mở, quaternion aim có thể
         // lệch khỏi hướng nhìn (ADS offset) → so sánh sẽ sai dấu.
         if (sPitchSign == 0 && !sPitchCalibTried && cfg.aimPitchSign == 0 &&
-            ![reader scopedViewActive]) {
+            ![reader adsActive]) {
             sPitchCalibTried = YES;
             float vf[3] = {0.f, 0.f, 0.f};
             BOOL haveV = [reader viewForward:vf];
@@ -384,12 +384,15 @@ static NSData *FFSilentWAVData(void) {
             // #132 NEAR-FIRST (world distance decides; screen distance
             // only breaks ties) — screen-nearest flickered between close
             // enemies under recoil.
+            // #141: compare LIVE eye→target distance, not the 0.5 s-stale
+            // cached p.distance (that is what picked the wrong target and
+            // dragged the aim off-center against a moving enemy).
             if (!best || pDist < bestWorld ||
                 (pDist == bestWorld && dist < bestDist)) {
-                best = p; bestWorld = p.distance; bestDist = dist;
+                best = p; bestWorld = pDist; bestDist = dist;
             }
             if (p.address == sAimLockAd) {
-                lockP = p; lockDist = dist; lockWorld = p.distance;
+                lockP = p; lockDist = dist; lockWorld = pDist;
             }
         }
         // #132 sticky: keep the previous target while it stays within
@@ -398,7 +401,7 @@ static NSData *FFSilentWAVData(void) {
         // #138: while scoped the same world distance fits into much
         // fewer pixels — tighten the anti-flicker allowance so the
         // lock does NOT drift to a second enemy under the zoom.
-        BOOL scoped = [reader scopedViewActive];
+        BOOL scoped = [reader scopedViewActive]; // #141: always NO
         float stickyPct = scoped ? 1.04f : 1.15f;
         if (lockP && best && lockP != best &&
             lockWorld <= bestWorld * stickyPct) {
@@ -610,6 +613,9 @@ static NSData *FFSilentWAVData(void) {
         // from the validated VP look direction. We only calibrate from our own
         // persisted quaternion, so a game-overwrite cannot poison the compare.
         static int sBadErrN = 0;
+        // #141: still gated on sAimStuck (the game KEPT our quaternion —
+        // only then is the compare meaningful; an overwritten-by-game
+        // quaternion can't be trusted to derive the sign).
         if (sAimStuck && err > 8.f * 3.14159265f / 180.f) {
             if (++sBadErrN > 45) {
                 sBadErrN = 0;

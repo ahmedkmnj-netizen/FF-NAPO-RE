@@ -231,13 +231,8 @@ static uint64_t FFESPBoxHash(FFESPFrame *f, NSArray<FFPlayer *> *players) {
     }
 
     FFGameReader *reader = [FFGameReader shared];
-    float zs = [reader effectiveZoom];
-    // NaN fails both comparisons, so test explicitly before it is used
-    // to scale geometry (a NaN radius reaches CoreGraphics and aborts).
-    if (!isfinite(zs) || zs < 1.f) zs = 1.f;
-
-    // FOV circle — radius is an ANGLE, so scope zoom magnifies it too.
-    CGFloat r = (cfg.aimFov / 90.f) * MIN(VW, VH) * (CGFloat)zs;
+    // #141: NO scope zoom/shrink — the FOV circle is a hip-fire angle.
+    CGFloat r = (cfg.aimFov / 90.f) * MIN(VW, VH);
     if (r > MIN(VW, VH) * 0.48f) r = MIN(VW, VH) * 0.48f;
     if (!isfinite(r) || r <= 0.f) r = 0.f;
     if (r > 1.f) {

@@ -1732,13 +1732,11 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     float aspect = _screenW / _screenH;
     float ndcX = (x / z) / (tanHalf * aspect);
     float ndcY = (y / z) / tanHalf;
-    // #135: the scope magnifies the projection. Scaling the offset from
-    // the screen centre by zs reproduces the zoom EXACTLY (a pure focal
-    // change keeps the centre fixed); zs==1 keeps the hip-fire path
-    // bit-identical to before.
-    float zs = _adsZ;
-    if (zs < 1.f) zs = 1.f;
-    if (zs > 4.f) zs = 4.f;
+    // #141: NO zoom/shrink during scope — the ESP stays hip-fire even
+    // while the scope is open (the user wants no zoom/shrink at all).
+    float zs = 1.f;
+    // #135: kept for reference (hip path); the scope magnification is
+    // intentionally NOT applied to the ESP projection.
     float ndcXs = ndcX * zs, ndcYs = ndcY * zs;
     if (ndcXs < -3.f || ndcXs > 3.f || ndcYs < -3.f || ndcYs > 3.f) {
         _projWhy = 8;
@@ -2326,11 +2324,17 @@ static BOOL FFVPish(const float *m) {
 }
 
 // ---- #135 scoped-view helpers --------------------------------------
-- (float)effectiveZoom { return _adsZ; }
+- (float)effectiveZoom { return 1.f; }  // #141 no scope zoom in ESP
 
 - (BOOL)scopedViewActive {
-    return (_adsZ > 1.02f);
+    // #141: ESP stays hip-fire while the scope is open — the scoped
+    // anti-flicker tightening (1.04f) no longer applies either.
+    return NO;
 }
+
+// ADS flag (scope/aim state) — for logic that must know the scope is
+// open without conflating it with the (removed) ESP zoom.
+- (BOOL)adsActive { return _adsActive; }
 
 - (BOOL)viewForward:(float *)out {
     if (!out) return NO;
@@ -2352,8 +2356,8 @@ static BOOL FFVPish(const float *m) {
 - (float)aimRadiusPxForFov:(float)fovDeg width:(float)w height:(float)h {
     float shortSide = MIN(w, h);
     float r = MAX(fovDeg, 1.f) * shortSide / 90.f;
-    float zs = _adsZ;
-    if (zs > 1.f) r *= zs;
+    // #141: no scope-zoom magnification — the cone stays hip-fire even
+    // while scoped (the user wants no zoom/shrink at all).
     float cap = shortSide * 0.48f;
     if (r > cap) r = cap;
     return r;
