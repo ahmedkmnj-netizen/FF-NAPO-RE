@@ -69,7 +69,9 @@
     [self addSlider:@"FOV" min:10 max:60 value:cfg.aimFov onChange:^(float v){ cfg.aimFov = v; } atY:&y];
     [self addSlider:@"Smooth" min:1 max:10 value:cfg.aimSmooth onChange:^(float v){ cfg.aimSmooth = v; } atY:&y];
     // #136
-    [self addToggle:@"Always On" get:^BOOL{ return cfg.aimAlwaysOn; } set:^(BOOL v){ cfg.aimAlwaysOn = v; } atY:&y];
+    // #142: the aimbot is FIRE-GATED by default (aim only while shooting).
+    // This toggle opts in to the always-on mode.
+    [self addToggle:@"Always On (ignore fire gating)" get:^BOOL{ return cfg.aimAlwaysOn; } set:^(BOOL v){ cfg.aimAlwaysOn = v; } atY:&y];
     [self addSlider:@"Turn Rate" min:200 max:1800 value:cfg.aimMaxTurnRate onChange:^(float v){ cfg.aimMaxTurnRate = v; } atY:&y];
     [self addSlider:@"Snap" min:0 max:3 value:cfg.aimSnapDeg onChange:^(float v){ cfg.aimSnapDeg = v; } atY:&y];
     [self addToggle:@"Rotate Dir Fallback" get:^BOOL{ return cfg.aimRotateDirFallback; } set:^(BOOL v){ cfg.aimRotateDirFallback = v; } atY:&y];

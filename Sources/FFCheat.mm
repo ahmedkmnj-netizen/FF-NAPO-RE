@@ -254,14 +254,17 @@ static NSData *FFSilentWAVData(void) {
             // Aim active: either explicitly always-on, or inside the
             // firing-hold window. Nothing to gate here.
         } else {
-            // Idle: the probe may never have fired (dead classScan) —
-            // after 3 s with zero activity fall back to always-on so the
-            // user never loses aim entirely. Otherwise stay gated.
+            // Idle: aim is GATED — it engages only while shooting. If the
+            // trigger probe is completely dead (no fire/ADS state ever
+            // observed, e.g. classScan never resolved), log loudly once so
+            // the user knows to check the scan — aim stays OFF rather
+            // than silently never-gated. This is the fix for "aim aimlock
+            // luôn bật".
             if (!sSawTrigger && nowT - sAimStart > 3.0) {
                 if (nowT - sFallbackLog > 5.0) {
                     sFallbackLog = nowT;
                     void (^h)(NSString *) = reader.logHandler;
-                    if (h) h(@"aim: trigger probe never fired → always-on fallback");
+                    if (h) h(@"aim: trigger probe never fired — staying gated (check classScan / install)");
                 }
             } else {
                 if (nowT - sAimIdleLog > 1.0) {
@@ -270,8 +273,8 @@ static NSData *FFSilentWAVData(void) {
                     if (h) h([NSString stringWithFormat:
                         @"aim idle: fire=%d ads=%d (gated)", trigFire, trigAim]);
                 }
-                return;
             }
+            return;
         }
 
         // ---- screen geometry ------------------------------------------

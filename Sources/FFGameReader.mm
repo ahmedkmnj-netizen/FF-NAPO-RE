@@ -1828,6 +1828,24 @@ static BOOL FFVPish(const float *m) {
     float lx = _localPos[0], ly = _localPos[1] + 1.6f, lz = _localPos[2];
     auto usable = [&](const float *m) -> BOOL {
         if (!FFVPish(m)) return NO;
+        BOOL scoped = (_adsZ > 1.02f) || _scopeFocalLive;
+        if (scoped) {
+            // #142: at scope validate via at least one enemy projecting
+            // in front of the scope camera (the local head is behind it).
+            for (FFPlayer *pp in [FFGame shared].players) {
+                if (!pp.alive || pp.isTeammate) continue;
+                FFVector3 wp = pp.worldPos;
+                if (wp.x == 0 && wp.y == 0 && wp.z == 0) continue;
+                float pw = m[3]*wp.x + m[7]*wp.y + m[11]*wp.z + m[15];
+                if (pw < 0.5f) continue;
+                float px = _screenW * 0.5f +
+                    (m[0]*wp.x + m[4]*wp.y + m[8]*wp.z + m[12]) / pw * (_screenW * 0.5f);
+                float py = _screenH * 0.5f -
+                    (m[1]*wp.x + m[5]*wp.y + m[9]*wp.z + m[13]) / pw * (_screenH * 0.5f);
+                if (isfinite(px) && isfinite(py)) return YES;
+            }
+            return NO;  // dead probe fallback — per-frame gate is the safety net
+        }
         float w = m[3] * lx + m[7] * ly + m[11] * lz + m[15];
         if (w < 0.5f) return NO;
         float sx = _screenW * 0.5f +
@@ -1884,12 +1902,13 @@ static BOOL FFVPish(const float *m) {
         return NO;
     };
 
-    // Candidate natives: (A) Fl0rk chain manager+0x18→+0x10,
-    // (B) managed Camera* → +0x10 (m_CachedPtr)
+    // Candidate natives: (A) dump-verified CameraControllerManager
+    // EKIPKGNKILM (Camera) at _camMgr+0x20 → +0x10 (m_CachedPtr),
+    // (B) already-resolved managed Camera* → +0x10 (m_CachedPtr)
     uint64_t natA = 0, natB = 0;
     if (_camMgr >= 0x100000000ULL && _camMgr <= 0x800000000ULL) {
         uint64_t camMain = 0;
-        [mem read:_camMgr + 0x18 to:&camMain size:8];
+        [mem read:_camMgr + OFF_CAMMGR_CAMERA to:&camMain size:8];
         if (camMain >= 0x100000000ULL && camMain <= 0x800000000ULL)
             [mem read:camMain + 0x10 to:&natA size:8];
     }
@@ -1983,6 +2002,24 @@ static BOOL FFVPish(const float *m) {
     };
     auto usable = [&](const float *m) -> BOOL {
         if (!FFVPish(m)) return NO;
+        BOOL scoped = (_adsZ > 1.02f) || _scopeFocalLive;
+        if (scoped) {
+            // #142: at scope validate via at least one enemy projecting
+            // in front of the scope camera (the local head is behind it).
+            for (FFPlayer *pp in [FFGame shared].players) {
+                if (!pp.alive || pp.isTeammate) continue;
+                FFVector3 wp = pp.worldPos;
+                if (wp.x == 0 && wp.y == 0 && wp.z == 0) continue;
+                float pw = m[3]*wp.x + m[7]*wp.y + m[11]*wp.z + m[15];
+                if (pw < 0.5f) continue;
+                float px = _screenW * 0.5f +
+                    (m[0]*wp.x + m[4]*wp.y + m[8]*wp.z + m[12]) / pw * (_screenW * 0.5f);
+                float py = _screenH * 0.5f -
+                    (m[1]*wp.x + m[5]*wp.y + m[9]*wp.z + m[13]) / pw * (_screenH * 0.5f);
+                if (isfinite(px) && isfinite(py)) return YES;
+            }
+            return NO;
+        }
         float w = m[3] * lx + m[7] * ly + m[11] * lz + m[15];
         if (w < 0.5f) return NO;
         float sx = _screenW * 0.5f +
@@ -2216,18 +2253,40 @@ static BOOL FFVPish(const float *m) {
     BOOL scoped = (_adsZ > 1.02f) || _scopeFocalLive;
     BOOL good = NO;
     if (FFVPish(m)) {
-        float lx = _localPos[0], ly = (_camEyeY > 0.f ? _camEyeY : (_localPos[1] + 1.6f)), lz = _localPos[2];
-        float w = m[3]*lx + m[7]*ly + m[11]*lz + m[15];
-        if (w >= 0.5f) {
-            float sx = _screenW*0.5f + (m[0]*lx + m[4]*ly + m[8]*lz + m[12])/w*(_screenW*0.5f);
-            float sy = _screenH*0.5f - (m[1]*lx + m[5]*ly + m[9]*lz + m[13])/w*(_screenH*0.5f);
-            // While scoped the projected local head sits off-centre (scope
-            // camera pushed toward the chest) — widen the gate; the 35% rule
-            // is hip-fire only.
-            float cx = scoped ? 0.50f : 0.35f;
-            good = isfinite(sx) && isfinite(sy) &&
-                   fabsf(sx - _screenW*0.5f) < _screenW*cx &&
-                   fabsf(sy - _screenH*0.5f) < _screenH*cx;
+        if (scoped) {
+            // #142: at scope the local head is BEHIND the scope camera (or
+            // far off-frame — the scope camera is pushed toward the chest),
+            // so a local-head center gate would reject the correct matrix.
+            // Validate by structural pass + at least one enemy projecting
+            // in front of the scope camera (w >= 0.5) instead.
+            good = NO;
+            for (FFPlayer *pp in [FFGame shared].players) {
+                if (!pp.alive) continue;
+                FFVector3 wp = pp.worldPos;
+                if (wp.x == 0 && wp.y == 0 && wp.z == 0) continue;
+                float pw = m[3]*wp.x + m[7]*wp.y + m[11]*wp.z + m[15];
+                if (pw < 0.5f) continue;
+                float px = _screenW*0.5f + (m[0]*wp.x + m[4]*wp.y + m[8]*wp.z + m[12])/pw*(_screenW*0.5f);
+                float py = _screenH*0.5f - (m[1]*wp.x + m[5]*wp.y + m[9]*wp.z + m[13])/pw*(_screenH*0.5f);
+                if (isfinite(px) && isfinite(py)) { good = YES; break; }
+            }
+            // no live enemies (lobby/empty) — fall back to the matrix alone
+            if (!good) {
+                // structural pass (FFVPish) + non-junk translation is enough
+                float tl = m[12]*m[12] + m[13]*m[13] + m[15]*m[15];
+                good = (tl < 1e12f);
+            }
+        } else {
+            float lx = _localPos[0], ly = (_camEyeY > 0.f ? _camEyeY : (_localPos[1] + 1.6f)), lz = _localPos[2];
+            float w = m[3]*lx + m[7]*ly + m[11]*lz + m[15];
+            if (w >= 0.5f) {
+                float sx = _screenW*0.5f + (m[0]*lx + m[4]*ly + m[8]*lz + m[12])/w*(_screenW*0.5f);
+                float sy = _screenH*0.5f - (m[1]*lx + m[5]*ly + m[9]*lz + m[13])/w*(_screenH*0.5f);
+                float cx = 0.35f;
+                good = isfinite(sx) && isfinite(sy) &&
+                       fabsf(sx - _screenW*0.5f) < _screenW*cx &&
+                       fabsf(sy - _screenH*0.5f) < _screenH*cx;
+            }
         }
     }
     if (good && !scoped) {
