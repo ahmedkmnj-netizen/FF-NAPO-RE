@@ -1994,15 +1994,28 @@ static BOOL FFVPish(const float *m) {
     //     hip matrix (boxes frozen/misaligned) for the whole ADS ramp.
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
 
-    // #139: crouch-aware eye height for the center check + lookAt. Use the
-    // local player's head world-Y when known (crouch lowers it) so the head
-    // no longer projects off-centre when sitting ("ngồi bị lệch").
+    // #139: crouch-aware eye height for the center check + lookAt. Read the
+    // local player's ACTUAL head bone transform (crouch lowers it) so the
+    // projected head stays centred instead of drifting off-screen ("ngồi bị
+    // lệch"). Falls back to localPos + 1.6 m when the bone is unreadable.
     {
-        FFPlayer *lp = [self localPlayer];
+        FFMemory *eyeMem = [FFMemory shared];
         float eyeY = (_localPos[1] + 1.6f);
-        if (lp && isfinite(lp.head.x + lp.head.y + lp.head.z) &&
-            (lp.head.x != 0.f || lp.head.y != 0.f || lp.head.z != 0.f))
-            eyeY = lp.head.y;
+        if (_localPlayer && _localPos[1] > 0.f) {
+            uint64_t headNode = 0;
+            if ([eyeMem read:_localPlayer + OFF_BONE_HEAD to:&headNode size:8] && headNode) {
+                uint64_t tr = 0;
+                if ([eyeMem read:headNode + OFF_GO_TRANSFORM to:&tr size:8] && tr) {
+                    float hx = 0.f, hy = 0.f, hz = 0.f;
+                    if ([eyeMem readFloat:tr + OFF_TRANSFORM_POS to:&hx] &&
+                        [eyeMem readFloat:tr + OFF_TRANSFORM_POS + 4 to:&hy] &&
+                        [eyeMem readFloat:tr + OFF_TRANSFORM_POS + 8 to:&hz] &&
+                        isfinite(hx + hy + hz) &&
+                        (hx != 0.f || hy != 0.f || hz != 0.f))
+                        eyeY = hy;
+                }
+            }
+        }
         _camEyeY = eyeY;
     }
 
