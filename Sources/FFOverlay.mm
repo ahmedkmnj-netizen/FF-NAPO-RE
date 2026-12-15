@@ -232,11 +232,14 @@ static uint64_t FFESPBoxHash(FFESPFrame *f, NSArray<FFPlayer *> *players) {
 
     FFGameReader *reader = [FFGameReader shared];
     float zs = [reader effectiveZoom];
-    if (zs < 1.f) zs = 1.f;
+    // NaN fails both comparisons, so test explicitly before it is used
+    // to scale geometry (a NaN radius reaches CoreGraphics and aborts).
+    if (!isfinitef(zs) || zs < 1.f) zs = 1.f;
 
     // FOV circle — radius is an ANGLE, so scope zoom magnifies it too.
     CGFloat r = (cfg.aimFov / 90.f) * MIN(VW, VH) * (CGFloat)zs;
     if (r > MIN(VW, VH) * 0.48f) r = MIN(VW, VH) * 0.48f;
+    if (!isfinitef(r) || r <= 0.f) r = 0.f;
     if (r > 1.f) {
         CGContextSetStrokeColorWithColor(ctx,
             [UIColor colorWithRed:0 green:0.85 blue:1 alpha:0.75].CGColor);
@@ -255,12 +258,25 @@ static uint64_t FFESPBoxHash(FFESPFrame *f, NSArray<FFPlayer *> *players) {
 
     for (NSUInteger i = 0; i < _frontCount; i++) {
         FFESPBox b = _frontBoxes[i];
-        if (b.width < 0.5f || b.height < 0.5f) continue;
+        // NaN passes `width < 0.5f` (every comparison with NaN is false), so
+        // test the negated form: a NaN rect reaches CoreGraphics and trips
+        // CGPathAddRoundedRect's internal assertion -> abort.
+        if (!(b.width >= 0.5f && b.height >= 0.5f)) continue;
+        if (!isfinitef(b.x) || !isfinitef(b.y) ||
+            !isfinitef(b.width) || !isfinitef(b.height)) continue;
+        if (b.width > 1e6f || b.height > 1e6f ||
+            b.x < -1e5f || b.y < -1e5f) continue;
         FFPlayer *p = (i < _frontPlayers.count) ? _frontPlayers[i] : nil;
+
+        // Corner radius must stay <= half of the smaller side, otherwise
+        // CGPathAddRoundedRect asserts (tiny far-away boxes are the norm).
+        float cr = MIN(3.f, b.width * 0.5f);
+        cr = MIN(cr, b.height * 0.5f);
+        if (!(cr > 0.f)) continue;
 
         CGMutablePathRef body = b.mate ? blue : red;
         CGPathAddRoundedRect(body, NULL,
-            CGRectMake(b.x, b.y, b.width, b.height), 3.f, 3.f);
+            CGRectMake(b.x, b.y, b.width, b.height), cr, cr);
 
         // snapline: screen bottom-centre → box bottom-centre (same red pass)
         if (cfg.espSnapline) {
@@ -273,7 +289,9 @@ static uint64_t FFESPBoxHash(FFESPFrame *f, NSArray<FFPlayer *> *players) {
             CGFloat bx = b.x - 8.f, bw = 4.f;
             CGPathAddRect(hpBg, NULL, CGRectMake(bx, b.y, bw, b.height));
             CGFloat fh = b.height * b.hpPct;
+            if (!isfinitef(fh)) continue;
             if (fh < 0.5f) fh = 0.5f;
+            if (fh > b.height) fh = b.height;
             CGMutablePathRef fill = (b.hpPct > 0.5f) ? hpG : ((b.hpPct > 0.25f) ? hpY : hpR);
             CGPathAddRect(fill, NULL, CGRectMake(bx, b.y + b.height - fh, bw, fh));
         }
