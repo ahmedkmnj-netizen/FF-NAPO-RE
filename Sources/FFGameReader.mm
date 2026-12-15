@@ -1945,20 +1945,35 @@ static BOOL FFVPish(const float *m) {
     // clear it first so a matrix that stops being read cannot keep the
     // zoom latched on.
     _scopeFocalLive = NO;
-    // #132 ADS edge + scope zoom (aim-tick rate: idle ≥1 Hz, active
-    // 30 Hz) — projection needs the state BEFORE any w2s this tick.
-    // #136: readFireState costs ~5 vm_reads; it only feeds the
-    // telemetry edge flag now (zoom comes from the matrix), so sample it
-    // at ~10 Hz instead of once per projection frame.
+    // #132 ADS edge + scope zoom — projection needs the state BEFORE any
+    // w2s this tick. #136: readFireState costs ~5 vm_reads and only feeds
+    // the edge flag (the zoom comes from the matrix), so sample it at
+    // ~10 Hz instead of once per projection frame.
+    //
+    // The local is seeded from the CURRENT _adsActive, never 0: a 0 seed
+    // would manufacture a 0→1 edge on every probe frame (the flag would
+    // then "toggle" at a rate that has nothing to do with the game).
     int adsNow = _adsActive ? 1 : 0;
     static int sAdsTick = 0;
-    if ((sAdsTick++ % 6) == 0) [self readFireState:&adsNow];
+    if ((sAdsTick++ % 3) == 0) [self readFireState:&adsNow];
     if ((adsNow ? YES : NO) != _adsActive) {
+        int adsOld = _adsActive ? 1 : 0;
         _adsActive = adsNow ? YES : NO;
         _vpHipM5 = 0; _vpStaleAt = 0; _vpNextProbe = 0;
         // The hip focal (_tanH) is deliberately NOT cleared here: it is
         // only re-measured from the hip band, so keeping the last good
         // value avoids the 65° fallback during a probe gap.
+        //
+        // Deliberately NOT forcing _vpStale/dropping _vpOK here: this flag
+        // can flap (the aim button vs m_bSighting disagree for a few
+        // frames) while the camera transform is unchanged. The per-frame
+        // validation below is the authority — it re-validates the matrix
+        // every frame and drops it only after 2 s of real disagreement.
+        // A forced drop on every flip is what turned a 1 s toggle into a
+        // multi-second blank.
+        [self log:[NSString stringWithFormat:
+            @"ads edge: %d → %d (vpOK=%d stale=%d; matrix left to per-frame validation)",
+            adsOld, _adsActive ? 1 : 0, _vpOK ? 1 : 0, _vpStale ? 1 : 0]];
     }
     if (!_vpOK) {
         // Lazy probe: needs a resolved local pos for the center-check;
@@ -2019,6 +2034,18 @@ static BOOL FFVPish(const float *m) {
     float k = (wantZ > _adsZ) ? 0.45f : 0.22f;
     _adsZ += (wantZ - _adsZ) * k;
     if (fabsf(_adsZ - 1.f) < 0.004f) _adsZ = 1.f;
+    // #135: one line per zoom transition (the eased value moves every
+    // frame; logging it per frame would drown everything else). Keyed on
+    // the MEASURED scoped focal (wantZ), not on the eased value, so a
+    // ramp in progress does not read as a second transition.
+    static BOOL sZoomLogged = NO;
+    BOOL zoomed = wantZ > 1.02f;
+    if (zoomed != sZoomLogged) {
+        sZoomLogged = zoomed;
+        [self log:[NSString stringWithFormat:
+            @"scope zoom %s: Z=%.2f want=%.2f tanH=%.2f tanHScope=%.2f",
+            zoomed ? "on" : "off", _adsZ, wantZ, _tanH, _tanHScope]];
+    }
     // #103: VALIDATE EVERY FRAME, not just at accept — the game slot can
     // turn into scratch data mid-match (log: accepted m15=27.9 → all
     // boxes blanked 1 s later). Garbage → lookAt this frame; if it never
@@ -2260,6 +2287,10 @@ static uint64_t sUIBKlass = 0;
     [mem read:scene + 0x740 to:&cross size:8];
     if (cross > 0x100000000ULL && cross < 0x800000000ULL)
         [mem readU8:cross + 0x18A to:&cb];   // m_IsFiring backup
+    // (sb || sab): m_bSighting can lag the press by a frame, so an
+    // aim-button-held sample also counts as "aiming". Both flip back to
+    // 0 as soon as the shot is over — see adsEdgeTick for why the flag
+    // alone must never be treated as a camera swap.
     if (aimType) *aimType = (sb || sab) ? 1 : 0;
     BOOL fired = (fb || cb) ? YES : NO;
     // #133 raw trigger sources (5 s) — the 16:52 log had ZERO aim
@@ -2284,12 +2315,29 @@ static uint64_t sUIBKlass = 0;
 // aim/ADS edge; on change, reset VP so the matrix re-probes (0.5 s).
 - (void)adsEdgeTick {
     static int sLastAds = -1;
+    // #132 telemetry: count how often the flag flips and whether the
+    // camera transform really swaps with it. A flip WITHOUT a transform
+    // change is the "ads flapping" case (aim button vs m_bSighting
+    // disagreeing) — it must not read as a camera swap, and it must not
+    // spam one line per second.
+    static int sFlips = 0, sSwaps = 0, sNoSwap = 0;
+    static CFAbsoluteTime sWinAt = 0;
+    static CFAbsoluteTime sUnchgAt = 0;
     int ads = 0;
     [self readFireState:&ads];
     if (ads == sLastAds) return;
     BOOL first = (sLastAds < 0);
     sLastAds = ads;
     if (first) return;
+    CFAbsoluteTime nowT = CFAbsoluteTimeGetCurrent();
+    if (sWinAt == 0) sWinAt = nowT;
+    sFlips++;
+    if (nowT - sWinAt > 15.0) {
+        [self log:[NSString stringWithFormat:
+            @"adsEdge summary: %d flip(s) in %.0fs — %d camera swap(s), %d with no transform change",
+            sFlips, nowT - sWinAt, sSwaps, sNoSwap]];
+        sFlips = 0; sSwaps = 0; sNoSwap = 0; sWinAt = nowT;
+    }
     FFMemory *mem = [FFMemory shared];
     uint64_t newTr = 0, newNat = 0;
     if (_camMgr > 0x100000000ULL && _camMgr < 0x800000000ULL) {
@@ -2314,17 +2362,25 @@ static uint64_t sUIBKlass = 0;
         }
     }
     if (!newTr) {
-        [self log:[NSString stringWithFormat:
-            @"adsEdge: ads=%d trM=0x%llX unchanged", ads, _camTrM]];
+        // The flag flipped but the camera transform did not: this is a
+        // telemetry toggle, not a scope swap. Do NOT touch the VP state —
+        // invalidating it here would blank every box for ~0.5 s each time
+        // the flag flickers.
+        sNoSwap++;
+        if (nowT - sUnchgAt > 10.0) {
+            sUnchgAt = nowT;
+            [self log:[NSString stringWithFormat:
+                @"adsEdge: ads=%d trM=0x%llX unchanged (no camera swap)", ads, _camTrM]];
+        }
         return;
     }
     _camTrM = newTr;
     _camNat = newNat;
     _vpOK = NO; _vpNat = 0;         // re-probe VP on the new camera
     _vpStale = NO; _vpStaleAt = 0;
+    sSwaps++;
     [self log:[NSString stringWithFormat:
-        @"adsEdge: ads=%d trM→0x%llX nat=0x%llX vp reset",
-        ads, newTr, newNat]];
+        @"adsEdge: ads=%d trM→0x%llX nat=0x%llX vp reset", ads, newTr, newNat]];
 }
 
 // #129 resolve + refresh the aim target's bone cache. Transform ptrs

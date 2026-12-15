@@ -49,10 +49,16 @@
 // 4 fwd-degenerate, 5 VP-w, 6 nonfinite, 7 pose-center-reject, 8 ndc
 - (int)projWhy;
 
-// #128 HUD fire/ADS trigger: UIInGameScene.m_CrossHairCtrl@0x740 ->
-// UIHudCrosshairsController.m_IsFiring@0x18A (fire button) and
-// m_CurAimType@0x15C (aim/ads state). Returns firing != 0; *aimType
-// gets the aim-type int (0 = none).
+// #128 HUD fire/ADS trigger: UIInGameScene.m_FireController@0x758 ->
+// UIHudButtonBaseController.IsButtonDown@0xA2 (fire held), and
+// m_SightCtrl@0x8D8 -> UIHudSightController.m_bSighting@0xB8 (scope
+// open) + IsButtonDown@0xA2 (aim button held). Crosshair
+// m_IsFiring@0x18A is a backup fire signal. Returns firing != 0.
+// *aimType is (m_bSighting || aim-button-held) — the ADS/scope
+// predicate; 1 = scoped/aiming. NOTE: this is NOT a stable "one
+// transition" signal — the game can toggle it for a frame or two
+// without the camera transform changing; consumers must key camera
+// swaps off the transform, not off this flag.
 - (BOOL)readFireState:(int *)aimType;
 
 // #129 real bones for the aimbot: Player ITransformNode head@0x6D0 /

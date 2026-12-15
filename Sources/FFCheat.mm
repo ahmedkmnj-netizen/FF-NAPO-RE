@@ -399,9 +399,10 @@ static NSData *FFSilentWAVData(void) {
                 sAimScanAt = tS;
                 void (^h0)(NSString *) = [FFGameReader shared].logHandler;
                 if (h0) h0([NSString stringWithFormat:
-                    @"Aim scan: n=%lu inFov=0 fov=%.0fpx center=(%.0f,%.0f) z=%.2f",
+                    @"Aim scan: n=%lu inFov=0 fov=%.0fpx center=(%.0f,%.0f) z=%.2f gate=%d ads=%d",
                     (unsigned long)players.count, fovPx,
-                    screenCenter.x, screenCenter.y, (double)[reader effectiveZoom]]);
+                    screenCenter.x, screenCenter.y, (double)[reader effectiveZoom],
+                    cfg.aimAlwaysOn ? 0 : 1, trigAim]);
             }
             return;
         }
@@ -504,6 +505,7 @@ static NSData *FFSilentWAVData(void) {
         // nguyên trong bộ nhớ (game không ghi đè) — nếu game ghi đè mỗi
         // frame thì phải ghi lại liên tục.
         BOOL canSkip = NO;
+        int wroteThisTick = 0;
         if (identical && sAimStuck) {
             float rbSkip[4] = {0.f, 0.f, 0.f, 0.f};
             canSkip = [mem read:aimAddr to:rbSkip size:16] &&
@@ -524,6 +526,7 @@ static NSData *FFSilentWAVData(void) {
                 }
                 NSLog(@"[Aim] write FAILED to 0x%llX", aimAddr);
             } else {
+            wroteThisTick = 1;
             sAimLastQ[0] = q[0]; sAimLastQ[1] = q[1];
             sAimLastQ[2] = q[2]; sAimLastQ[3] = q[3];
             sAimStuck = NO;
@@ -571,9 +574,9 @@ static NSData *FFSilentWAVData(void) {
         if (h && nowT - sAimLogAt > 2.0) {
             sAimLogAt = nowT;
             h([NSString stringWithFormat:
-                @"Aim lock: %dm off-center %.0fpx fov=%.0fpx z=%.2f err=%.1fdeg f=%d a=%d",
+                @"Aim lock: %dm off-center %.0fpx fov=%.0fpx z=%.2f err=%.1fdeg f=%d a=%d w=%d",
                 (int)fl, bestDist, fovPx, (double)[reader effectiveZoom],
-                err * 57.2958f, trigFire, trigAim]);
+                err * 57.2958f, trigFire, trigAim, wroteThisTick]);
         }
     }
 }
