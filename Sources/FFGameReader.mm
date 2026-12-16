@@ -3123,6 +3123,22 @@ static uint64_t sRosterScene = 0;
     // tdef's name+ns directly and use the tdef's OWN offsets as the
     // needle (43K × 2 reads, only on primary-miss).
     int32_t nIdxUse = nIdx, xiUse = xiWant;
+    // #147: ALWAYS use the tdef's OWN name/ns offsets as the needle.
+    // The fast-path match (ni == nIdx, xi == xiWant) only proves the
+    // tdef's name at offset nIdx matches the findCString first hit —
+    // the class struct stores the #Strings address of THIS tdef's
+    // name string. When the first-occurrence offset differs (duplicate
+    // class name elsewhere in the heap), the needle never matches and
+    // the class struct is invisible — the exact failure behind the
+    // fireDiag/roster zeros. Read the authoritative offsets straight
+    // from the tdef.
+    if (tdIdx >= 0) {
+        uint32_t ni = 0, xi = 0;
+        [mem read:tdTable + (uint64_t)tdIdx * tdStride to:&ni size:4];
+        [mem read:tdTable + (uint64_t)tdIdx * tdStride + 4 to:&xi size:4];
+        nIdxUse = (int32_t)ni;
+        xiUse = (int32_t)xi;
+    }
     if (tdIdx < 0) {
         for (int32_t i = 0; i < tdCount && tdIdx < 0; i++) {
             uint32_t ni = 0, xi = 0;
@@ -3161,6 +3177,7 @@ static uint64_t sRosterScene = 0;
     uint8_t *buf = (uint8_t *)malloc(chunkSize);
     if (!buf) return 0;
     uint64_t found = 0;
+    int hitCount = 0, nsMatch = 0, imageOk = 0;
     for (int r = 0; r < 4 && !found; r++) {
         uint64_t scanStart = ranges[r][0], scanEnd = ranges[r][1];
         uint64_t chunkNo = 0;
@@ -3176,6 +3193,7 @@ static uint64_t sRosterScene = 0;
             while (remain >= 8 && !found) {
                 uint8_t *hit = (uint8_t *)memmem(p, remain, needle, 8);
                 if (!hit) break;
+                hitCount++;
                 uint64_t hitAddr = addr + (uint64_t)(hit - buf);
                 for (int nameOff = 8; nameOff <= 32 && !found; nameOff += 8) {
                     uint64_t K = hitAddr - (uint64_t)nameOff;
@@ -3183,10 +3201,12 @@ static uint64_t sRosterScene = 0;
                     uint64_t ns = 0;
                     if ([mem read:K + nameOff + 8 to:&ns size:8] &&
                         ns == nsStrAddr) {
+                        nsMatch++;
                         uint64_t image = 0;
                         [mem read:K to:&image size:8];
                         if (image >= 0x100000000ULL &&
                             image <= 0x800000000ULL) {
+                            imageOk++;
                             found = K;
                             break;
                         }
@@ -3200,7 +3220,9 @@ static uint64_t sRosterScene = 0;
     }
     free(buf);
     [self log:[NSString stringWithFormat:
-        @"classScan %s/%s → 0x%llX (tdef=%d)", cname, cns, found, tdIdx]];
+        @"classScan %s/%s → 0x%llX (tdef=%d) hits=%d ns=%d img=%d name@0x%llX ns@0x%llX",
+        cname, cns, found, tdIdx, hitCount, nsMatch, imageOk,
+        nameStrAddr, nsStrAddr]];
     return found;
 }
 
@@ -3210,18 +3232,19 @@ static uint64_t sRosterScene = 0;
     // #112 shipped SILENT (19:15 log has no `roster:` line at all); root
     // cause found offline: FFClassByName missed namespace GCommon → kb=0
     // → silent return every tick. Cache the klass once found.
-    static uint64_t sKb = 0;
-    static int sKbTry = 0;
-    if (!sKb && sKbTry < 3) {
-        sKbTry++;
-        uint64_t api = (uint64_t)FFClassByName("UIBaseScene");
-        uint64_t sc = api ? 0 :
-            [self classScan:"UIBaseScene" ns:"GCommon"];
-        sKb = api ? api : sc;
-        atomic_store(&sUIBKlass, sKb);   // #134 shared with readFireState
-        [self log:[NSString stringWithFormat:
-            @"klass UIBaseScene try%d: api=0x%llX scan=0x%llX",
-            sKbTry, api, sc]];
+    // #148: never scan synchronously on the scan queue — the 30 GB
+    // classScan blocks the ESP for 10-30 s at startup ("ESP frozen at
+    // boot"). The fire path (readFireState, main-thread ~every 8 s) already
+    // triggers the background classScan and sets the shared sUIBKlass;
+    // this path just reads it. Thin roster while it resolves → no ESP
+    // lines, which the player sees as startup.
+    uint64_t kb = atomic_load(&sUIBKlass);
+    if (!kb) {
+        static _Atomic(int) sRosterScanTries = 0;
+        if (atomic_load(&sRosterScanTries) < 3) {
+            atomic_fetch_add(&sRosterScanTries, 1);
+            [self log:@"klass UIBaseScene: not yet resolved (readFireState scans in background)"];
+        }
     }
     static int sRAtt = 0;
     static int sRScanPass = 0;   // #120: hoisted — latch needs it below
@@ -3234,7 +3257,6 @@ static uint64_t sRosterScene = 0;
     static BOOL sRLatch = NO;
     if (sRLatch && (sRAtt & 15) != 0) return;
     BOOL rlog = (sRAtt <= 3) || (sRAtt % 60 == 0);
-    uint64_t kb = sKb;
     uint64_t sf = 0, scene = 0, nd = 0, ne2 = 0;
     int32_t nc = 0;
     if (kb) {

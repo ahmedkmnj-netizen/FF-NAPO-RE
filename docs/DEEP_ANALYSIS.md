@@ -731,3 +731,26 @@ has nothing to draw anyway. Fire/ADS klass 0 (none) is a startup condition,
 not a bug — left unchanged.
 **Not changed:** ADS/fire resolution is left to its existing 8 s classScan
 retry; nothing about it should be specialized at startup.
+
+### 7.14. classScan needle + startup ESP freeze (2026-12-16) — #147/#148
+**Symptom 1:** fireDiag klass=0 / roster k=0 throughout the session —
+the `UIBaseScene/GCommon` instance scan returned nothing even though
+the tdef was found (tdef=…, instance=0).
+**Root cause:** the needle was the FIRST occurrence of the class name in the
+#Strings heap. When the heap holds a duplicate of the class name (member/
+property named the same), the fast-path tdef match can land on a tdef whose
+name offset differs from the class struct's actual name pointer — the
+needle then never matches. GameFacade was unaffected (unique name).
+**Fix (#147):** the classScan always reads the tdef's OWN name/ns offsets
+directly from the tdef (current for both fast-path and content-compare
+paths) and uses those as the needle. Compose a one-shot diag line with
+hits/ns/image counters so the next log pins the failure mode if it recurs.
+
+**Symptom 2:** ESP hard-froze for 10-30 s at startup — the roster path
+ran the ~30 GB classScan synchronously on the ESP scan queue (first 3 ticks,
+sKbTry<3).
+**Root cause:** rosterEnsure called `classScan` inline.
+**Fix (#148):** rosterEnsure now only READS the shared `sUIBKlass` atomic
+(shared with the fire path, which triggers the background scan every ~8 s).
+No synchronous scan remains on the scan queue; while the klass resolves,
+the roster is thin → no ESP lines (startup), which is the intended behavior.
