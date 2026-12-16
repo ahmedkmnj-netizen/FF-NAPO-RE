@@ -3828,8 +3828,9 @@ NSString *FFRosterKeyDiag(uint64_t addr) {   // #120 one-shot key compare
 
     // ============================================================
     // PLAYER COLLECTION — multi-source (dump-verified JMAGGLCNGIG):
-    //   List<Player> @+0x158 / +0x160 / +0x570 and Dictionary<byte,
-    //   Player> @+0x148 on the Match object (Match+0x90); entity
+    //   List<Player> @+0x158 / +0x160 on the Match object (Match+0x90) and
+    //   Dictionary<byte,Player> @+0x148; (v1.135.2: +0x570 is NJOAGCAJNEE[]
+    //   — NOT a List<Player> — dropped) entity
     //   Dictionary<uint,ReplicationEntity> as third source. Separate
     //   bounded arrays so a garbage source cannot starve the others;
     //   validation accepts ONLY klass == local player's klass.
@@ -3837,7 +3838,7 @@ NSString *FFRosterKeyDiag(uint64_t addr) {   // #120 one-shot key compare
     uint64_t cList[96];   int nList = 0;  // lists 0x158/0x160/0x570
     uint64_t cEnt[160];   int nEnt = 0;   // entity dict (16/20/24 strides)
     uint64_t cP148[200];  int nP148 = 0;  // Player dicts @match+0x128..0x150
-    int src158 = 0, src160 = 0, src570 = 0;
+    int src158 = 0, src160 = 0, src570 = 0;   // src570 kept for log compat (v1.135.2 always 0)
 #define FFPUSH(arr, n, cap, v) do { \
         uint64_t _v = (v); \
         if (_v >= 0x100000000ULL && _v <= 0x800000000ULL && (n) < (cap)) { \
@@ -3849,9 +3850,9 @@ NSString *FFRosterKeyDiag(uint64_t addr) {   // #120 one-shot key compare
 
     uint64_t rawL[3] = {0, 0, 0}, rawD148 = 0;
     if (_matchObj) {
-        const int listOffs[3] = {0x158, 0x160, 0x570};  // 0x570 is NJOAGCAJNEE[] in v1.135.2 (not List<Player>)
-        int listCnt[3] = {0, 0, 0};
-        for (int li = 0; li < 3; li++) {
+        const int listOffs[2] = {0x158, 0x160};   // 0x570 is NJOAGCAJNEE[] in v1.135.2
+        int listCnt[2] = {0, 0};
+        for (int li = 0; li < 2; li++) {
             uint64_t listObj = 0;
             [mem read:_matchObj + listOffs[li] to:&listObj size:8];
             rawL[li] = listObj;
@@ -3869,7 +3870,7 @@ NSString *FFRosterKeyDiag(uint64_t addr) {   // #120 one-shot key compare
                 }
             }
         }
-        src158 = listCnt[0]; src160 = listCnt[1]; src570 = listCnt[2];
+        src158 = listCnt[0]; src160 = listCnt[1]; src570 = 0;   // 0x570 not a List<Player> in v1.135.2
     }
 
     // Entity Dictionary<uint, ReplicationEntity> — #99 stride order:
