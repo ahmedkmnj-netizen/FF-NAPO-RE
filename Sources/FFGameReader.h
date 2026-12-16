@@ -44,6 +44,9 @@
 
 // #126 camera eye copy — overlay ghost-hold guard
 - (void)camEye:(float *)xyz;
+// #150: YES while the camera pose walk is valid this session (the
+// camera-eye source the aimbot/ESP trust). Read-only.
+- (BOOL)camPoseValid;
 
 // #150: detailed scope/prone diagnostics — where the aim is steered and
 // how ESP is drawn. See the 150-series commit docs for details.

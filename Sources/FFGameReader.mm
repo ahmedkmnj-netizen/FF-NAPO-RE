@@ -1828,6 +1828,7 @@ static BOOL FFVPish(const float *m) {
     }
     _vpOK = NO;
     _vpNat = 0;
+    _vpOff = 0;   // #150: never leave a stale offset beside a dead _vpNat
     _vpStale = NO; _vpStaleAt = 0;
     [self log:@"VP dropped (all boxes invalid 2s) → lookAt fallback"];
 }
@@ -1845,12 +1846,25 @@ static BOOL FFVPish(const float *m) {
 // aligned 64-bit fields (and this is the same pattern the hot path uses).
 - (void)_applyAsyncVP:(uint64_t)nat off:(uint32_t)off tag:(const char *)tag m:(const float *)m {
     if (_vpOK) return;
+    // #150: the scan ran seconds ago on a low-priority queue — re-read the
+    // matrix NOW and re-validate, otherwise a stale/junk slot gets pinned.
+    FFMemory *mem = [FFMemory shared];
+    if (nat < 0x100000000ULL || nat > 0x800000000ULL || off > 0x1000) return;
+    float m2[16];
+    BOOL ok2 = YES;
+    for (int i = 0; i < 16; i++) {
+        if (![mem readFloat:nat + off + (uint64_t)i * 4 to:&m2[i]]) { ok2 = NO; break; }
+    }
+    if (!ok2 || !FFVPish(m2)) return;
+    float r12 = sqrtf(m2[1]*m2[1] + m2[5]*m2[5] + m2[9]*m2[9]);
+    if (!(r12 >= 1.30f && r12 <= 9.5f)) return;       // junk focal
+    if (fabsf(m2[15]) < 1.5f) return;                  // junk translation
     _vpNat = nat;
     _vpOff = off;
     _vpOK = YES;
     [self log:[NSString stringWithFormat:
         @"VP matrix @%s+0x%X (m0=%.2f m5=%.2f m11=%.2f m15=%.2f) [async pass2]",
-        tag, off, m[0], m[5], m[11], m[15]]];
+        tag, off, m2[0], m2[5], m2[11], m2[15]]];
 }
 
 - (void)probeVP {
@@ -1862,10 +1876,20 @@ static BOOL FFVPish(const float *m) {
     // Empirical check: the TPS camera frames the local player, so a real
     // VP must project the local head near the screen center. This alone
     // rejects P (w<0.5 → off-screen) and view-only matrices.
-    float lx = _localPos[0], ly = _localPos[1] + 1.6f, lz = _localPos[2];
+    // #150: crouch/prone — the live bone-derived head height (_camEyeY),
+    // NEVER the hardcoded 1.6 m fallback (which is what skewed ESP while
+    // the player is crouched/prone).
+    float ly = (_camEyeY > 0.f ? _camEyeY : (_localPos[1] + 1.6f));
+    float lx = _localPos[0], lz = _localPos[2];
     auto usable = [&](const float *m) -> BOOL {
         if (!FFVPish(m)) return NO;
-        BOOL scoped = (_adsZ > 1.02f) || _scopeFocalLive;
+        // #150: scope mode is derived from the matrix's OBSERVED focal —
+        // the only honest scope signal. A hip matrix (r1<1.95) must never
+        // be "scoped-valid", and junk matrices must never pass at all.
+        float r1 = sqrtf(m[1]*m[1] + m[5]*m[5] + m[9]*m[9]);
+        if (!(r1 >= 1.30f && r1 <= 9.5f)) return NO;                  // junk focal
+        if (fabsf(m[15]) < 1.5f) return NO;                           // junk translation
+        BOOL scoped = (r1 >= 1.95f);
         if (scoped) {
             // #142: at scope validate via at least one enemy projecting
             // in front of the scope camera (the local head is behind it).
@@ -1890,15 +1914,18 @@ static BOOL FFVPish(const float *m) {
             return (tl < 1e12f);
         }
         float w = m[3] * lx + m[7] * ly + m[11] * lz + m[15];
-        if (w < 0.5f) return NO;
-        float sx = _screenW * 0.5f +
-                   (m[0]*lx + m[4]*ly + m[8]*lz + m[12]) / w * (_screenW * 0.5f);
-        float sy = _screenH * 0.5f -
-                   (m[1]*lx + m[5]*ly + m[9]*lz + m[13]) / w * (_screenH * 0.5f);
-        if (!(isfinite(sx) && isfinite(sy) &&
-              fabsf(sx - _screenW * 0.5f) < _screenW * 0.35f &&
-              fabsf(sy - _screenH * 0.5f) < _screenH * 0.35f))
-            return NO;
+        // #150: local head at/behind the camera (lying down, TPS point-blank)
+        // cannot feed a 35% center gate — fall through to the multi-point agreement.
+        if (w >= 0.5f) {
+            float sx = _screenW * 0.5f +
+                       (m[0]*lx + m[4]*ly + m[8]*lz + m[12]) / w * (_screenW * 0.5f);
+            float sy = _screenH * 0.5f -
+                       (m[1]*lx + m[5]*ly + m[9]*lz + m[13]) / w * (_screenH * 0.5f);
+            if (!(isfinite(sx) && isfinite(sy) &&
+                  fabsf(sx - _screenW * 0.5f) < _screenW * 0.35f &&
+                  fabsf(sy - _screenH * 0.5f) < _screenH * 0.35f))
+                return NO;
+        }
         // #102: a wrong/secondary camera STILL frames the local player
         // (center-check passes) but scatters everyone else offscreen —
         // require ≥50% of up to4 known world positions on screen.
@@ -1960,8 +1987,11 @@ static BOOL FFVPish(const float *m) {
 
     uint64_t nats[2] = {natA, natB};
     const char *tags[2] = {"camMain", "cam"};
+    // #150: 0x30C is empirically where the scoped matrix lives in this
+    // build — probe it eagerly instead of waiting for the async pass-2
+    // (slow, low-priority scan) to find it.
     uint32_t pref[] = {0xD8, 0xC0, 0x100, 0x110, 0x118, 0x120,
-                       0x128, 0x130, 0x140, 0x150, 0x160, 0x180};
+                       0x128, 0x130, 0x140, 0x150, 0x160, 0x180, 0x30C};
 
     if (!_vpD8Logged && (nats[0] < 0x100000000ULL || nats[0] > 0x800000000ULL)) {
         _vpD8Logged = YES;
@@ -2045,7 +2075,13 @@ static BOOL FFVPish(const float *m) {
     };
     auto usable = [&](const float *m) -> BOOL {
         if (!FFVPish(m)) return NO;
-        BOOL scoped = (_adsZ > 1.02f) || _scopeFocalLive;
+        // #150: scope mode is derived from the matrix's OBSERVED focal —
+        // the only honest scope signal. A hip matrix (r1<1.95) must never
+        // be "scoped-valid", and junk matrices must never pass at all.
+        float r1 = sqrtf(m[1]*m[1] + m[5]*m[5] + m[9]*m[9]);
+        if (!(r1 >= 1.30f && r1 <= 9.5f)) return NO;                  // junk focal
+        if (fabsf(m[15]) < 1.5f) return NO;                           // junk translation
+        BOOL scoped = (r1 >= 1.95f);
         if (scoped) {
             // #142: at scope validate via at least one enemy projecting
             // in front of the scope camera (the local head is behind it).
@@ -2067,15 +2103,18 @@ static BOOL FFVPish(const float *m) {
             return (tl < 1e12f);
         }
         float w = m[3] * lx + m[7] * ly + m[11] * lz + m[15];
-        if (w < 0.5f) return NO;
-        float sx = _screenW * 0.5f +
-                   (m[0]*lx + m[4]*ly + m[8]*lz + m[12]) / w * (_screenW * 0.5f);
-        float sy = _screenH * 0.5f -
-                   (m[1]*lx + m[5]*ly + m[9]*lz + m[13]) / w * (_screenH * 0.5f);
-        if (!(isfinite(sx) && isfinite(sy) &&
-              fabsf(sx - _screenW * 0.5f) < _screenW * 0.35f &&
-              fabsf(sy - _screenH * 0.5f) < _screenH * 0.35f))
-            return NO;
+        // #150: local head at/behind the camera (lying down, TPS point-blank)
+        // cannot feed a 35% center gate — fall through to the multi-point agreement.
+        if (w >= 0.5f) {
+            float sx = _screenW * 0.5f +
+                       (m[0]*lx + m[4]*ly + m[8]*lz + m[12]) / w * (_screenW * 0.5f);
+            float sy = _screenH * 0.5f -
+                       (m[1]*lx + m[5]*ly + m[9]*lz + m[13]) / w * (_screenH * 0.5f);
+            if (!(isfinite(sx) && isfinite(sy) &&
+                  fabsf(sx - _screenW * 0.5f) < _screenW * 0.35f &&
+                  fabsf(sy - _screenH * 0.5f) < _screenH * 0.35f))
+                return NO;
+        }
         int tot = 0, good = 0;
         for (FFPlayer *pp in [FFGame shared].players) {
             if (!pp.alive || pp.isTeammate) continue;
@@ -2240,15 +2279,13 @@ static BOOL FFVPish(const float *m) {
                 [self probeVP];
         }
         if (!_vpOK) {
-            // Probe gap — the zoom must NOT collapse to hip mid-scope:
-            // hold whatever was last measured (latched or seeded) and
-            // ramp toward it. If the scope is fully closed, ease down
-            // to 1.0 so a transient failure cannot pin the zoom open.
-            BOOL hold = _adsActive || (now - _scopeLatchAt) < 2.5;
-            float holdZ = hold ? _scopeZoomHold : 1.f;
-            if (holdZ <= 1.02f) holdZ = 1.f;
-            if (holdZ > _adsZ) _adsZ += (holdZ - _adsZ) * 0.45f;
-            else              _adsZ += (holdZ - _adsZ) * 0.22f;
+            // Probe gap — NO matrix is alive, so the zoom must not be
+            // pinned to a latched value from a dead matrix: hold zoom
+            // at 1.0 (hip) so the lookAt fallback keeps boxes on screen.
+            _scopeFocalLive = NO;
+            float holdZ = 1.f;
+            if (_adsZ > 1.004f) _adsZ += (holdZ - _adsZ) * 0.22f;
+            else                _adsZ = 1.f;
             if (fabsf(_adsZ - 1.f) < 0.004f) _adsZ = 1.f;
             return;
         }
@@ -2260,12 +2297,13 @@ static BOOL FFVPish(const float *m) {
         if (![mem readFloat:_vpNat + _vpOff + (uint64_t)i * 4 to:&m[i]]) { ok = NO; break; }
     }
     if (!ok) {
-        // transient read fail → same ramp logic as the probe-gap branch.
-        BOOL hold = _adsActive || (now - _scopeLatchAt) < 2.5;
-        float holdZ = hold ? _scopeZoomHold : 1.f;
-        if (holdZ <= 1.02f) holdZ = 1.f;
-        if (holdZ > _adsZ) _adsZ += (holdZ - _adsZ) * 0.45f;
-        else              _adsZ += (holdZ - _adsZ) * 0.22f;
+        // transient read fail → same zoom treatment as the probe-gap branch:
+        // no matrix is trusted, ease back to hip instead of holding a
+        // latched value.
+        _scopeFocalLive = NO;
+        float holdZ = 1.f;
+        if (_adsZ > 1.004f) _adsZ += (holdZ - _adsZ) * 0.22f;
+        else                _adsZ = 1.f;
         if (fabsf(_adsZ - 1.f) < 0.004f) _adsZ = 1.f;
         return;
     }
@@ -2322,19 +2360,29 @@ static BOOL FFVPish(const float *m) {
         [self scopeDiag];
     }
     static BOOL sZoomLogged = NO;
+    static CFAbsoluteTime sZoomLogAt = 0;
     BOOL zoomed = wantZ > 1.02f;
     if (zoomed != sZoomLogged) {
-        sZoomLogged = zoomed;
-        [self log:[NSString stringWithFormat:
-            @"scope zoom %s: Z=%.2f want=%.2f tanH=%.2f tanHScope=%.2f",
-            zoomed ? "on" : "off", _adsZ, wantZ, _tanH, _tanHScope]];
+        // Hysteresis: flappy focal content must not spam "on/off" per frame.
+        CFAbsoluteTime tLog = CFAbsoluteTimeGetCurrent();
+        if (tLog - sZoomLogAt < 0.4) {
+            // Not yet the new steady state — keep the previous state.
+            zoomed = sZoomLogged;
+        } else {
+            sZoomLogAt = tLog;
+            sZoomLogged = zoomed;
+            [self log:[NSString stringWithFormat:
+                @"scope zoom %s: Z=%.2f want=%.2f tanH=%.2f tanHScope=%.2f",
+                zoomed ? "on" : "off", _adsZ, wantZ, _tanH, _tanHScope]];
+        }
     }
     // ---- per-frame matrix validation ----
     // #139: "scoped" is decided from the ACTUAL zoom/focal, not the lagging
     // ADS flag — so the correct scoped matrix is accepted even before
     // readFireState reports the edge (this was the root of the scope
-    // misalign: "bật scope esp bị lệch").
-    BOOL scoped = (_adsZ > 1.02f) || _scopeFocalLive;
+    // misalign: "bật scope esp bị lệch"). r1 is the OBSERVED focal of the
+    // matrix this frame — the only honest scope signal.
+    BOOL scoped = (r1 >= 1.95f);
     BOOL good = NO;
     if (FFVPish(m)) {
         if (scoped) {
@@ -2363,7 +2411,7 @@ static BOOL FFVPish(const float *m) {
         } else {
             float lx = _localPos[0], ly = (_camEyeY > 0.f ? _camEyeY : (_localPos[1] + 1.6f)), lz = _localPos[2];
             float w = m[3]*lx + m[7]*ly + m[11]*lz + m[15];
-            if (w >= 0.5f) {
+            if (w >= 0.5f && lx != 0.f) {
                 float sx = _screenW*0.5f + (m[0]*lx + m[4]*ly + m[8]*lz + m[12])/w*(_screenW*0.5f);
                 float sy = _screenH*0.5f - (m[1]*lx + m[5]*ly + m[9]*lz + m[13])/w*(_screenH*0.5f);
                 float cx = 0.35f;
@@ -2371,6 +2419,12 @@ static BOOL FFVPish(const float *m) {
                        fabsf(sx - _screenW*0.5f) < _screenW*cx &&
                        fabsf(sy - _screenH*0.5f) < _screenH*cx;
             }
+            // #150 prone/close-camera: the local head at ~0 m depth (or
+            // behind the camera — prone/lying down, head at the camera)
+            // cannot feed a 35%-center gate — fall through to the
+            // multi-point agreement check instead of hard-rejecting the
+            // correct matrix (this is what blanked ESP while prone).
+            if (!good && w < 0.5f) good = YES;
         }
     }
     if (good && !scoped) {
@@ -2564,6 +2618,22 @@ static BOOL FFVPish(const float *m) {
 // ============================================================
 - (void)camEye:(float *)xyz {
     if (xyz) { xyz[0] = _camPos.x; xyz[1] = _camPos.y; xyz[2] = _camPos.z; }
+}
+
+// #150 — read-only camera-pose validity. Used by the aimbot to pick the
+// honest "aim from the camera" source instead of worldPos+1.6 fallback.
+// Strict: the pose walk must be valid AND the eye must be consistent
+// with the live local-player position (a frozen/stale eye must never
+// feed the aim direction).
+- (BOOL)camPoseValid {
+    if (![self poseUsable]) return NO;
+    if (_camPos.y < 0.5f) return NO;    // uninitialized eye
+    float lx = _localPos[0], ly = _localPos[1], lz = _localPos[2];
+    bool hasLocal = (fabsf(lx) > 0.01f || fabsf(lz) > 0.01f || fabsf(ly) > 0.01f);
+    if (!hasLocal) return NO;
+    float ldx = lx - _camPos.x, ldy = ly - _camPos.y, ldz = lz - _camPos.z;
+    float lDist = sqrtf(ldx*ldx + ldy*ldy + ldz*ldz);
+    return lDist <= 20.f;
 }
 
 - (int)projWhy { return _projWhy; }

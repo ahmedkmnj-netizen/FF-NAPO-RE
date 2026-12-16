@@ -485,7 +485,19 @@ static NSData *FFSilentWAVData(void) {
         }
 
         // ---- direction + quaternion ------------------------------------
+        // #150: aim from the ACTUAL camera eye when the pose walk is valid
+        // (lying down / crouch / scope all read the same source the game's
+        // crosshair uses). worldPos+1.6 is kept only as the dead-pose fallback.
         FFVector3 src = lp.headPos;   // eye level ≈ head
+        if ([reader camPoseValid]) {
+            // camEye: writes a 3-float array (x,y,z).
+            float camXYZ[3] = {0.f, 0.f, 0.f};
+            [reader camEye:camXYZ];
+            if (isfinite(camXYZ[0]) && isfinite(camXYZ[1]) && isfinite(camXYZ[2]) &&
+                (fabsf(camXYZ[0]) > 0.01f || fabsf(camXYZ[1]) > 0.01f || fabsf(camXYZ[2]) > 0.01f)) {
+                src.x = camXYZ[0]; src.y = camXYZ[1]; src.z = camXYZ[2];
+            }
+        }
         FFAimVec3 dir = {tgt.x - src.x, tgt.y - src.y, tgt.z - src.z};
         float fl = sqrtf(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);
         if (fl < 0.5f) return;
