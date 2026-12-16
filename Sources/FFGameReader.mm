@@ -1785,12 +1785,19 @@ static BOOL FFVPish(const float *m) {
     if (!(fabsf(m[0]) > 0.05f && fabsf(m[0]) < 10.f &&
           fabsf(m[5]) > 0.05f && fabsf(m[5]) < 10.f)) return NO;
     if (!(fabsf(m[5]) > 1.05f || fabsf(m[0]) > 1.05f)) return NO;  // focal proof
-    // #131: y-focal must be POSITIVE and |x-focal| sane — the 12:06:15
+    // #131: y-focal must be POSITIVE — the 12:06:15
     // log saw a TRANSPOSED slot read (m0=1.73 m5=-1.00) pass fabs and
     // feed vertically-flipped/misaligned boxes during scope. Real
     // camera matrices in the log all had m5=1.4..1.7, |m0|≤1.0.
     if (m[5] < 0.35f) return NO;
-    if (fabsf(m[0]) > 1.5f) return NO;
+    // #144: the x-focal is a SEPARATE sanity bound, but it used to be
+    // hip-only (|m0| ≤ 1.5). The scope scales the x-focal the same way
+    // the y-focal scales (r1 = sqrt(m1²+m5²+m9²)), so a scoped matrix
+    // at r1≈6-7 fails a hip-only bound → per-frame validation rejects
+    // the correct matrix → _vpStale → ESP blank. Keep a strict
+    // shape-ratio check instead (hip m0≈0.9, m5≈1.7; scope m0≈4-5,
+    // m5≈6-7 → ratio 0.5–0.75; wildly off → reject).
+    if (fabsf(m[0]) > fabsf(m[5]) * 1.8f) return NO;
     return YES;
 }
 
@@ -1859,7 +1866,13 @@ static BOOL FFVPish(const float *m) {
                     (m[1]*wp.x + m[5]*wp.y + m[9]*wp.z + m[13]) / pw * (_screenH * 0.5f);
                 if (isfinite(px) && isfinite(py)) return YES;
             }
-            return NO;  // dead probe fallback — per-frame gate is the safety net
+            // #144: lobby/empty edge — no alive enemy to project.
+            // Accept the matrix structurally (FFVPish + non-junk
+            // translation), exactly as the per-frame validation does,
+            // instead of dead-ending the probe and leaving the
+            // matrix unprobeable (ESP blank).
+            float tl = m[12]*m[12] + m[13]*m[13] + m[15]*m[15];
+            return (tl < 1e12f);
         }
         float w = m[3] * lx + m[7] * ly + m[11] * lz + m[15];
         if (w < 0.5f) return NO;
@@ -2033,7 +2046,10 @@ static BOOL FFVPish(const float *m) {
                     (m[1]*wp.x + m[5]*wp.y + m[9]*wp.z + m[13]) / pw * (_screenH * 0.5f);
                 if (isfinite(px) && isfinite(py)) return YES;
             }
-            return NO;
+            // #144: lobby/empty edge — accept structurally instead of
+            // dead-ending the async probe (ESP blank).
+            float tl = m[12]*m[12] + m[13]*m[13] + m[15]*m[15];
+            return (tl < 1e12f);
         }
         float w = m[3] * lx + m[7] * ly + m[11] * lz + m[15];
         if (w < 0.5f) return NO;
@@ -2657,48 +2673,24 @@ static _Atomic(uint64_t) sUIBKlass = 0;
 // bad node can never feed the aimbot garbage.
 - (void)refreshBones:(FFPlayer *)p {
     if (!p.address) return;
-    // STALE v1.135.2: the 10 ITransformNode fields moved to 0x718-0x768
-    // (head/chest/neck semantics unknown, NOT mappable by batch). These
-    // reads hit fields that are not node ptrs → tr=1 → ok=0 → approx
-    // fallback. Bone-precise aim is UNSUPPORTED in v1.135.2.
-    static const uint64_t kBoneField[3] = {0x6D0, 0x6E0, 0x6D8}; // head, chest, neck (STALE)
-    FFMemory *mem = [FFMemory shared];
-    // struct property returns a COPY — mutate a local, write back once
-    FFBoneCache bc = p.bones;
-    for (int i = 0; i < 3; i++) {
-        if (bc.tr[i] == 1) { bc.ok[i] = 0; continue; }  // known miss
-        if (bc.tr[i] == 0) {
-            uint64_t node = 0, tr = 0;
-            if (![mem read:p.address + kBoneField[i] to:&node size:8] ||
-                node < 0x100000000ULL || node >= 0x800000000ULL ||
-                ![mem read:node + 0x10 to:&tr size:8] ||
-                tr < 0x100000000ULL || tr >= 0x800000000ULL) {
-                bc.tr[i] = 1; bc.ok[i] = 0; continue;
-            }
-            bc.tr[i] = tr;
-        }
-        FFVector3 w = {0, 0, 0};
-        if ([self posExtFull:bc.tr[i] pos:&w rot:NULL] &&
-            isfinite(w.x) && isfinite(w.y) && isfinite(w.z)) {
-            // #131 UPPER-BODY height ONLY: the 12:04 log showed every
-            // node resolving to dy≈0.00 — the node chain walked to the
-            // ROOT/feet and the old |dy|<3 sanity let dy≈0 PASS, so
-            // aimBone head aimed at the feet ("aim bị lệch không vào
-            // cơ thể địch"). dy must be 0.8-2.2 (crouch..standing
-            // head) or the approx offsets take over.
-            float dy = w.y - p.worldPos.y;
-            if (dy > 0.8f && dy < 2.2f) {
-                bc.pos[i] = w;
-                bc.ok[i] = 1;
-            } else {
-                bc.ok[i] = 0;
-            }
-        } else {
-            bc.ok[i] = 0;
-        }
+    // #144: bones are UNSUPPORTED in v1.135.2 — the 10 ITransformNode
+    // fields live at 0x718-0x768 and head/chest/neck semantics are
+    // unknown. Every read returns 0.00 today, so the per-12-tick
+    // dispatch is pure cost. Log it once and return; the approx
+    // head/chest/neck offsets (+1.6/+1.15/+1.42) carry the aim.
+    static BOOL sBonesSupportedLogged = NO;
+    if (!sBonesSupportedLogged) {
+        sBonesSupportedLogged = YES;
+        [self log:@"Bones unsupported in v1.135.2 (fields 0x718-0x768 semantics unknown) — using approx head offsets"];
     }
+    // Keep the approx path guaranteed: clear the stale bone cache so
+    // the aim falls back to +1.6/+1.15 offsets regardless of when the
+    // approx offsets were last applied.
+    FFBoneCache bc = p.bones;
+    bc.ok[0] = bc.ok[1] = bc.ok[2] = 0;
     bc.ref = p.worldPos;
     p.bones = bc;
+    return;
 }
 
 // #129 bone mapping probe — heights of ALL 10 ITransformNode fields
@@ -2709,10 +2701,14 @@ static _Atomic(uint64_t) sUIBKlass = 0;
 // means the mapping is wrong.
 - (void)boneMapDiag:(FFPlayer *)p {
     static CFAbsoluteTime sBmAt = 0;
+    static BOOL sBoneDiagLogged = NO;
     CFAbsoluteTime t = CFAbsoluteTimeGetCurrent();
     if (t - sBmAt < 15.0) return;
     sBmAt = t;
     if (!p.address) return;
+    // #144: bones are UNSUPPORTED in v1.135.2 — log once and stop.
+    if (sBoneDiagLogged) return;
+    sBoneDiagLogged = YES;
     FFMemory *mem = [FFMemory shared];
     NSMutableString *s = [NSMutableString stringWithString:@"boneMap:"];
     for (uint64_t off = 0x718; off <= 0x768; off += 8) {

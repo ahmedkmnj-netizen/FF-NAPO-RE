@@ -248,7 +248,12 @@ static NSData *FFSilentWAVData(void) {
             sLastTrigger = nowT;
             sSawTrigger = YES;
         }
-        BOOL firingWindow = (nowT - sLastTrigger) < 0.75f;
+        // #144: firing-hold window 0.75 s → 1.25 s — the aimbot kept
+        // dropping its hold right as the user finished a shot, which
+        // read as "aimbot stopped immediately after firing". The
+        // recoil-hold (below) re-locks the target after the window, but
+        // the steering window itself now lasts longer.
+        BOOL firingWindow = (nowT - sLastTrigger) < 1.25f;
         if (firingWindow) {
             // #143: aim is gated STRICTLY on the firing window — no
             // always-on mode. Inside the window the aimbot steers.
@@ -448,25 +453,14 @@ static NSData *FFSilentWAVData(void) {
             return;
         }
 
-        // #129 bone mapping probe (rate-limited inside). STALE v1.135.2 —
-        // bones are unresolvable; this only logs the 0x718-0x768 node scan.
+        // #144 bones UNSUPPORTED in v1.135.2 (semantics of the
+        // 0x718-0x768 ITransformNode fields unknown) — boneMapDiag /
+        // refreshBones are one-time stubs (they log once per session,
+        // then no-op). The approx offsets (+1.6 head / +1.15 chest /
+        // +1.42 neck) carry the aim.
         [reader boneMapDiag:best];
-
-        // #129 REAL BONES (STALE v1.135.2 — always unresolved): refresh
-        // the target's bone cache at 5 Hz and re-base by the live
-        // worldPos delta every tick. Falls back to the old approx
-        // offsets (the approx path is the v1.135.2 reality).
-        static uint64_t sBoneAddr = 0;
-        static int sBonePhase = 0;
-        if (best.address != sBoneAddr || (sBonePhase++ % 12) == 0) {
-            // #131 bones run OFF the aim queue: refreshBones walks 3
-            // nodes (~6-15 ms) and would otherwise stall aim ticks.
-            FFPlayer *bp = best;
-            dispatch_async(FFESPBoneQueue(), ^{
-                [reader refreshBones:bp];
-            });
-            sBoneAddr = best.address;
-        }
+        // (refreshBones intentionally not dispatched — v1.135.2 bones are
+        // unresolvable; see refreshBones in FFGameReader.mm)
         FFVector3 tgt = best.headPos;
         int ab = cfg.aimBone;   // 0 head, 1 chest, 2 body, 3 neck
         if (ab == 2) {
@@ -615,15 +609,35 @@ static NSData *FFSilentWAVData(void) {
         // run, the auto-detected sign is wrong for this build — re-derive it
         // from the validated VP look direction. We only calibrate from our own
         // persisted quaternion, so a game-overwrite cannot poison the compare.
+        // #144: the old gate required sAimStuck — but DURING FIRING the
+        // game keeps overwriting the quaternion with recoil, so the
+        // sign self-correct never ran while the user is actually aiming
+        // ("err=160/173" right after the shot). The compare here uses the
+        // game's CURRENT VP forward (independent of our quat write), so
+        // it is valid even with an overwritten quaternion. Keep only the
+        // two safety properties: sustained large error (>25 deg) for
+        // ~0.75 s, and a VP forward with a usable y component.
         static int sBadErrN = 0;
-        // #141: still gated on sAimStuck (the game KEPT our quaternion —
-        // only then is the compare meaningful; an overwritten-by-game
-        // quaternion can't be trusted to derive the sign).
-        if (sAimStuck && err > 8.f * 3.14159265f / 180.f) {
+        if (err > 25.f * 3.14159265f / 180.f) {
             if (++sBadErrN > 45) {
                 sBadErrN = 0;
                 float vf2[3] = {0.f, 0.f, 0.f};
-                if ([reader viewForward:vf2] && fabsf(vf2[1]) > 0.05f) {
+                BOOL have2 = [reader viewForward:vf2] && fabsf(vf2[1]) > 0.05f;
+                // #144: VP fallback — rotate-direction vector (the game
+                // direction always reflects the current aim view).
+                if (!have2) {
+                    FFMemory *mem2 = [FFMemory shared];
+                    float rd2[3] = {0.f, 0.f, 0.f};
+                    if ([mem2 read:lp.address + OFF_PLAYER_ROTATE_DIR to:rd2 size:12] &&
+                        isfinite(rd2[0]) && isfinite(rd2[1]) && isfinite(rd2[2])) {
+                        float rl = sqrtf(rd2[0]*rd2[0] + rd2[1]*rd2[1] + rd2[2]*rd2[2]);
+                        if (rl > 1e-3f) {
+                            vf2[0] = rd2[0] / rl; vf2[1] = rd2[1] / rl; vf2[2] = rd2[2] / rl;
+                            have2 = (fabsf(vf2[1]) > 0.05f);
+                        }
+                    }
+                }
+                if (have2) {
                     float qc2[4];
                     if ([[FFMemory shared] read:aimAddr to:qc2 size:16]) {
                         float ql = sqrtf(qc2[0]*qc2[0] + qc2[1]*qc2[1] +

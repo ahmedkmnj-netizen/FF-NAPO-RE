@@ -4,8 +4,8 @@ Tài liệu này mô tả **mã nguồn đang chạy cái gì**, **vì sao** cá
 (ESP nặng khi đông người, ESP thu nhỏ/lệch khi bật scope, aim không ăn khi cầm súng,
 aim không chặt) xảy ra, và **đã sửa ở đâu**.
 
-Tên phiên bản trong `FFOffsets.h` vẫn là `1.132.1` (offset game không đổi theo bản
-build này); phần code logic tương ứng với chuỗi commit `#126…#136`.
+Tên phiên bản trong `FFOffsets.h` là `1.135.2` (offset update #144, xem §7.11);
+phần code logic tương ứng với chuỗi commit `#126…#144`.
 
 ---
 
@@ -644,3 +644,63 @@ SUPERSEDED by the hand-written FFOffsets.h).
 
 **Verification:** compile/CI to be watched after push. ESP/aimbot
 NOT device-verified on v1.135.2.
+
+### 7.12. ESP chết/lệch khi bật scope + aim lệch đầu địch lúc bắn (2026-12-15/16) — #145
+
+**Symptom (device log 16:33–16:34, v1.135.2):**
+- ESP blank / misaligned lúc bật scope (lúc lúc khi idle, 100% khi bắn + scope +
+  xoay tầm nhìn): `ESP blank: players=N vpStale=1 why=…`, `VP dropped … → lookAt fallback`,
+  `VP matrix @camMain+0x100 … [async pass2]`.
+- Aim lệch khỏi đầu địch khi bắn: `err=160.6deg / 173.5deg / 21.6deg …` ngay khi
+  bắt đầu bắn + scope.
+- `adsEdge: trM=0x13936D000 unchanged (no camera swap)` (6 flips / 19s, 0 swaps,
+  5 no-transform) — flag ADS flap, camera transform không đổi.
+- `boneMap: 718..768 = 0.00 … [6D0 n=0x141AF2EA0 tr=0x141ADC740]` — bones chết.
+- `fireDiag: sf=0x0 bad (klass=0x10EAC7430)` (startup, transient).
+- `psrc: L158=0 L160=0 L570=0` — 2 lists rỗng (entity dict là source chính).
+
+**Root causes:**
+1. **ESP blank lúc scope — FFVPish reject matrix hợp lệ.** Check `fabsf(m[0]) > 1.5f`
+   là hip-only. Kích scope nhân x-focal cùng y-focal (r1 = hypot(m1,m5,m9)) →
+   scoped matrix m0≈4-5 FAILS → per-frame validation reject → _vpStale=YES → ESP blank.
+   Projection VP cứng (vpProjectX) trả -9999, pose path fallback không cứu được (pose
+   walk fail / eye stale) → boxes mất.
+2. **ProbeVP scoped branch dead-end.** Usable-lambda khi scoped: loop enemy project →
+   `return NO` khi không có enemy project được (lobby/empty/rotated) → probe đơn-tầng
+   thất bại → _vpOK=NO → chỉ async pass2 cứu (trễ ~0.5s) → blank. (Async scan cùng
+   pattern.)
+3. **Aim pitchSign self-correct never runs when firing.** Gate `sAimStuck` (game giữ
+   quat của ta) — lúc bắn game ghi đè quat recoil mỗi frame → per-frame re-apply →
+   sAimStuck=NO → self-correct KHÔNG BAO GIỜ CHẠY → nếu sign bị sai ở session start
+   (hoặc flip giữa session) thì aim lệch đến 160°.
+4. **Firing-hold window quá ngắn (0.75s)** → aimbot dừng ngay sau cú bắn (recoil-hold
+   0.9s giữ khóa phần nào, nhưng steering cửa sổ chưa đủ dài → "dừng ngay sau khi bắn").
+5. **Bone diagnostic spam** — fields 0x718-0x768 (STALE, semantics unknown) → mọi
+   read = 0.00 → per-15s log + per-12-tick dispatch không mang lại giá trị.
+
+**Fixes (this commit):**
+- `FFVPish`: drop the hip-only x-focal bound; replace with ratio check
+  `|m0| > |m5|*1.8 → reject` (hip m0≈0.9 / m5≈1.7; scope m0≈4-5 / m5≈6-7 → ratio 0.5–0.75).
+  Scope-corrected, no new offsets.
+- `probeVP` scoped `usable` branch (+ async `_asyncVPScan` scoped branch): khi không
+  enemy nào project được w>=0.5 → fallback structural (FFVPish + tl < 1e12f), đúng
+  như per-frame validation — không còn dead-end.
+- `FFCheat.mm` self-correct pitchSign: bỏ gate `sAimStuck` → chỉ yêu cầu `err > 25°`
+  lặp ≥45 frames (0.75s). Compare dùng `viewForward` (VP forward, game đang nhìn —
+  independent của quat write) + fallback rotate-dir (OFF_PLAYER_ROTATE_DIR) khi VP
+  stale. Không bao giờ còn chạy khi sai số nhỏ (recoil normal).
+- Firing-hold window 0.75s → 1.25s. Recoil-hold 0.9s giữ nguyên. Total aim-hold
+  sau cú bắn ≈ 2.15s.
+- Bones: `refreshBones` clear ok[] (guaranteed approx fallback) + one-time log per
+  session; `boneMapDiag` one-time log; bỏ dispatch_async từ aim tick (approx offsets
+  carry the aim). Bones UNSUPPORTED trong v1.135.2 (không fabricate mapping).
+- Top-line + version stamp cập nhật (§7.11, FFOffsets.h v1.135.2).
+
+**Not changed (intentionally):**
+- `adsEdgeTick` "no swap → keep everything" (telemetry flaps phải không reset VP).
+- Scope ESP vẫn hip-fire (per #141): boxes không zoom khi scope dù scope đúng focal.
+- Bones: semantics unknown → không gom mốc 0x718-0x768 sang head/chest/neck.
+
+**Verification:** CI green expected (NAPOESP run after push). Device re-verify
+pending (user: ESP blanks + aim err=160° should disappear; 1-2 s holdover window
+after each burst).
