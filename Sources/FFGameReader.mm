@@ -111,6 +111,12 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
     CFAbsoluteTime _scopeLatchAt; // when the latch was set
     float    _lastScopedZoom;     // persists across sessions — reopen seed
     float    _camEyeY;            // #139 crouch-aware eye/head height for projection
+    BOOL     _camEyeBone;          // #150 true head-bone-derived head height (vs fallback)
+    BOOL     _camEyeInvalid;      // #150 bone-read gave an impossible head height
+    int      _scopeEdges;         // #150 total scope-flag edges this session
+    int      _scopeTrueSwaps;     // #150 edges where the camera transform actually swapped
+    int      _scopeNoSwaps;       // #150 edges without a camera transform change (telemetry)
+    int64_t  _scopeLogAt10s;   // #150 periodic scope-diag throttle state
     BOOL     _pass2Scheduled;     // async pass-2 scan in flight
 }
 
@@ -133,6 +139,11 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
         inst->_scopeLatchAt = 0.f;
         inst->_lastScopedZoom = 0.f;
         inst->_camEyeY = 0.f;
+        inst->_camEyeBone = NO;
+        inst->_camEyeInvalid = NO;
+        inst->_scopeEdges = 0;
+        inst->_scopeTrueSwaps = 0;
+        inst->_scopeNoSwaps = 0;
         inst->_pass2Scheduled = NO;
     });
     return inst;
@@ -1821,6 +1832,10 @@ static BOOL FFVPish(const float *m) {
     [self log:@"VP dropped (all boxes invalid 2s) → lookAt fallback"];
 }
 
+- (BOOL)vpOK { return _vpOK; }
+- (float)tanH { return _tanH; }
+- (uint64_t)vpNat { return _vpNat; }
+- (uint32_t)vpOff { return _vpOff; }
 - (BOOL)vpIsStale { return _vpStale; }
 
 // #138 — applied from the background pass-2 scan. Must only RUN when
@@ -2133,6 +2148,8 @@ static BOOL FFVPish(const float *m) {
     {
         FFMemory *eyeMem = [FFMemory shared];
         float eyeY = (_localPos[1] + 1.6f);
+        _camEyeBone = NO;
+        _camEyeInvalid = NO;
         if (_localPlayer && _localPos[1] > 0.f) {
             uint64_t headNode = 0;
             if ([eyeMem read:_localPlayer + OFF_BONE_HEAD to:&headNode size:8] && headNode) {
@@ -2143,12 +2160,39 @@ static BOOL FFVPish(const float *m) {
                         [eyeMem readFloat:tr + OFF_TRANSFORM_POS + 4 to:&hy] &&
                         [eyeMem readFloat:tr + OFF_TRANSFORM_POS + 8 to:&hz] &&
                         isfinite(hx + hy + hz) &&
-                        (hx != 0.f || hy != 0.f || hz != 0.f))
-                        eyeY = hy;
+                        (hx != 0.f || hy != 0.f || hz != 0.f)) {
+                        // Sanity: a human head sits between ~0.3 m and
+                        // ~2.4 m above the local player's feet. Anything
+                        // outside that band is a stale/wrong bone read
+                        // (OFF_BONE_HEAD 0x6D0 is stale in v1.135.2) —
+                        // fall back to the 1.6 m approx instead of feeding
+                        // a garbage height into projection.
+                        if (hy > 0.3f && hy < 2.4f) {
+                            eyeY = hy;
+                            _camEyeBone = YES;
+                        } else {
+                            _camEyeInvalid = YES;
+                        }
+                    }
                 }
             }
         }
         _camEyeY = eyeY;
+        // #150: loud log when the crouch-aware bone read cannot produce
+        // a usable head height — this is the exact case that makes ESP
+        // misalign while crouching/lying down ("nằm xuống").
+        static CFAbsoluteTime sEyeWarn = 0;
+        CFAbsoluteTime tEye = CFAbsoluteTimeGetCurrent();
+        BOOL wanted = (_camEyeInvalid || !_camEyeBone);
+        if (tEye - sEyeWarn > (wanted ? 2.0f : 8.0f) && _localPos[1] > 0.f) {
+            sEyeWarn = tEye;
+            NSString *why = _camEyeInvalid ? @"bone-read-invalid" :
+                (_camEyeBone ? @"bone-ok" : @"fallback-1.6m");
+            [self log:[NSString stringWithFormat:
+                @"eye(150): y=%.2f boneSrc=%d invalid=%d (%s) fallback=%.2f",
+                _camEyeY, _camEyeBone ? 1 : 0, _camEyeInvalid ? 1 : 0, why,
+                _localPos[1] + 1.6f]];
+        }
     }
 
     // ---- ADS/edge tracking (cheap: ~10 Hz) ----
@@ -2158,6 +2202,7 @@ static BOOL FFVPish(const float *m) {
     if ((adsNow ? YES : NO) != _adsActive) {
         int adsOld = _adsActive ? 1 : 0;
         _adsActive = adsNow ? YES : NO;
+        _scopeEdges++;
         _vpHipM5 = 0;
         if (_adsActive) {
             // scope OPENING — seed the latch from the persistent last
@@ -2268,6 +2313,14 @@ static BOOL FFVPish(const float *m) {
     float k = (wantZ > _adsZ) ? 0.45f : 0.22f;
     _adsZ += (wantZ - _adsZ) * k;
     if (fabsf(_adsZ - 1.f) < 0.004f) _adsZ = 1.f;
+    // #150: 10 s heartbeat — a state dump that answers "where is the aim
+    // steered and how is ESP drawn" at a glance. Throttled by object state
+    // (not a static) so the log cadence is honest even if frames drop.
+    int64_t t10 = (int64_t)(CFAbsoluteTimeGetCurrent() * 10.f);
+    if (t10 - _scopeLogAt10s >= 100) {
+        _scopeLogAt10s = t10;
+        [self scopeDiag];
+    }
     static BOOL sZoomLogged = NO;
     BOOL zoomed = wantZ > 1.02f;
     if (zoomed != sZoomLogged) {
@@ -2437,6 +2490,37 @@ static BOOL FFVPish(const float *m) {
 // ADS flag (scope/aim state) — for logic that must know the scope is
 // open without conflating it with the (removed) ESP zoom.
 - (BOOL)adsActive { return _adsActive; }
+
+// #150: detailed scope/aim/ESP state dump — ONE line that answers
+// "where is the aim steered and how is ESP drawn" for the log panel.
+// Called on scope swap edges + every ~10 s (throttled by caller).
+- (void)scopeDiag {
+    float q0 = _tanH, q1 = _tanHScope;
+    float m0 = 0.f, m5 = 0.f, m11 = 0.f, m15 = 0.f;
+    FFMemory *mem = [FFMemory shared];
+    if (_vpOK && _vpNat > 0x100000000ULL && _vpOff < 0x1000) {
+        [mem readFloat:_vpNat + _vpOff + 0 * 4 to:&m0];
+        [mem readFloat:_vpNat + _vpOff + 5 * 4 to:&m5];
+        [mem readFloat:_vpNat + _vpOff + 11 * 4 to:&m11];
+        [mem readFloat:_vpNat + _vpOff + 15 * 4 to:&m15];
+    }
+    [self log:[NSString stringWithFormat:
+        @"scopeDiag(150): ads=%d zoom=%.2f hold=%.2f last=%.2f tanH=%.2f tanHScope=%.2f focalLive=%d vpOK=%d stale=%d nat=0x%llX off=0x%X m=[%.2f,%.2f,%.2f,%.2f] ff(%.2f,%.2f,%.2f) bone=%d eyeY=%.2f edges=%d trueSwaps=%d noSwaps=%d staleWhy=%d eyeOK=%d",
+        _adsActive ? 1 : 0, _adsZ, _scopeZoomHold, _lastScopedZoom,
+        q0, q1, _scopeFocalLive ? 1 : 0,
+        _vpOK ? 1 : 0, _vpStale ? 1 : 0,
+        _vpNat, _vpOff, m0, m5, m11, m15,
+        _eyeFwdOK ? _eyeFwd[0] : 0.f, _eyeFwdOK ? _eyeFwd[1] : 0.f, _eyeFwdOK ? _eyeFwd[2] : 0.f,
+        _camEyeBone ? 1 : 0, _camEyeY,
+        _scopeEdges, _scopeTrueSwaps, _scopeNoSwaps,
+        _projWhy, _eyeFwdOK ? 1 : 0]];
+}
+
+- (float)camEyeY { return _camEyeY; }
+- (BOOL)camEyeBoneSource { return _camEyeBone; }
+- (int)adsEdgesThisSession { return _scopeEdges; }
+- (int)scopeSwapsThisSession { return _scopeTrueSwaps; }
+- (int)scopeNoSwapsThisSession { return _scopeNoSwaps; }
 
 - (BOOL)viewForward:(float *)out {
     if (!out) return NO;
@@ -2651,6 +2735,7 @@ static _Atomic(uint64_t) sUIBKlass = 0;
         // not a scope swap. Keep everything untouched (current frame
         // state stays valid).
         sNoSwap++;
+        _scopeNoSwaps++;
         if (nowT - sUnchgAt > 10.0) {
             sUnchgAt = nowT;
             [self log:[NSString stringWithFormat:
@@ -2677,9 +2762,12 @@ static _Atomic(uint64_t) sUIBKlass = 0;
     _vpStale = NO; _vpStaleAt = 0;
     _vpNextProbe = 0;
     sSwaps++;
+    _scopeTrueSwaps++;
     [self log:[NSString stringWithFormat:
         @"adsEdge: ads=%d trM→0x%llX nat=0x%llX vp reset (immediate probe; zoom held)",
         ads, newTr, newNat]];
+    _scopeLogAt10s = (int64_t)(CFAbsoluteTimeGetCurrent() * 10.f);
+    [self scopeDiag];
 }
 
 // #129 resolve + refresh the aim target's bone cache. Transform ptrs

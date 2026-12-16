@@ -406,18 +406,25 @@ static uint64_t FFESPBoxHash(FFESPFrame *f, NSArray<FFPlayer *> *players) {
         if ((sWarmTick++ % 2) == 0) [reader refreshFrame:players];
     }
 
+    // #150: per-gate rejection counters for the ESP draw. The detailed
+    // log lands in the 2 s cadence below — it answers "how is ESP drawn
+    // and why is a box missing" for every frame.
+    int espDead = 0, espMate = 0, espNonFinite = 0, espOob = 0, espTiny = 0, espDrawn = 0;
+
     if (cfg.espEnabled && players.count) {
         [reader refreshFrame:players];   // #98 positions/HP/death
         for (FFPlayer *p in players) {
-            if (!p.alive) continue;
+            if (!p.alive) { espDead++; continue; }
             // #139: teammates are drawn only when explicitly enabled. They
             // are never substituted for enemies, so they cannot flicker
             // in/out as an enemy enters/leaves the draw radius.
-            if (p.isTeammate && !cfg.espTeammate) continue;
+            if (p.isTeammate && !cfg.espTeammate) { espMate++; continue; }
             CGPoint h = [reader w2sX:p.headPos.x y:p.headPos.y z:p.headPos.z];
             CGPoint f = [reader w2sX:p.worldPos.x y:p.worldPos.y z:p.worldPos.z];
-            if (!isfinite(h.x) || !isfinite(h.y) || !isfinite(f.x) || !isfinite(f.y)) continue;
-            if (h.x < -100 || h.x > VW + 100 || h.y < -100 || h.y > VH + 100) continue;
+            if (!isfinite(h.x) || !isfinite(h.y) || !isfinite(f.x) || !isfinite(f.y)) {
+                espNonFinite++; continue;
+            }
+            if (h.x < -100 || h.x > VW + 100 || h.y < -100 || h.y > VH + 100) { espOob++; continue; }
 
             // Fl0rk has no minimums: focal≈318px makes a 1.6m player only
             // ~4px tall at 140m — the old bh<10 gate culled everyone
@@ -427,8 +434,9 @@ static uint64_t FFESPBoxHash(FFESPFrame *f, NSArray<FFPlayer *> *players) {
             // #139: NaN/zero guards — a NaN box would hand CGPathAddRoundedRect
             // a non-finite rect and crash the draw (jetsam). `bh < 2` alone is
             // NOT enough because NaN < 2 is false.
-            if (!isfinite(bh) || !isfinite(bw) || bh < 2) continue;
+            if (!isfinite(bh) || !isfinite(bw) || bh < 2) { espTiny++; continue; }
             if (bw > 300) bw = 300;
+            espDrawn++;
 
             // #99: refresh aim target screen coords at render rate.
             p.headScreenX = (float)h.x;
@@ -492,6 +500,23 @@ static uint64_t FFESPBoxHash(FFESPFrame *f, NSArray<FFPlayer *> *players) {
         sLastP = (NSInteger)players.count;
         FFOLog([NSString stringWithFormat:@"ESP boxes=%lu players=%lu",
                 (unsigned long)_scratch.count, (unsigned long)players.count]);
+    }
+
+    // #150: detailed ESP draw log — where the boxes came from, how many
+    // pixels they drew, which projection path carried them, and WHY the
+    // rest were dropped (the answer to "esp lỗi khi mở scope / nằm xuống").
+    static CFAbsoluteTime sDrawLogAt = 0;
+    if (tNow - sDrawLogAt > 2.0) {
+        sDrawLogAt = tNow;
+        FFOLog([NSString stringWithFormat:
+            @"espDraw(150): boxes=%lu drawn=%d dead=%d mate=%d nFinite=%d oob=%d tiny=%d vp=%d/%d/%d zoom=%.2f tanH=%.2f eye=%.2f bone=%d vpNat=0x%llX vpOff=0x%X scr=(%.0f,%.0f)",
+            (unsigned long)_scratch.count, espDrawn, espDead, espMate,
+            espNonFinite, espOob, espTiny,
+            [reader vpOK] ? 1 : 0, [reader vpIsStale] ? 1 : 0, [reader projWhy],
+            (double)[reader effectiveZoom], (double)[reader tanH],
+            (double)[reader camEyeY], [reader camEyeBoneSource] ? 1 : 0,
+            (unsigned long long)[reader vpNat], (unsigned int)[reader vpOff],
+            (VW > 1 && VH > 1) ? (VW * 0.5f) : 0.f, (VW > 1 && VH > 1) ? (VH * 0.5f) : 0.f]);
     }
 
     // #103: WHY blank? one line per ≥5 s with per-gate counts.

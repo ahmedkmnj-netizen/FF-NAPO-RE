@@ -754,3 +754,91 @@ sKbTry<3).
 (shared with the fire path, which triggers the background scan every ~8 s).
 No synchronous scan remains on the scan queue; while the klass resolves,
 the roster is thin → no ESP lines (startup), which is the intended behavior.
+
+---
+
+## 7.15 — Bản vẽ ESP (thuật toán chi tiết) — re-read lần 2 (§7.15, #150)
+
+> Mục này rà lại toàn bộ thuật toán vẽ ESP sau khi đọc lại phân tích Fl0rk
+> (`esp/Core/GameLogic` GetViewMatrix / WorldToScreen) — ai thay đổi thuật
+> toán vẽ trước tiên phải đọc §7.2 và §7.13-7.14.
+
+### 7.15.1 — Hai đường chiếu (projection)
+
+ESP không có "HUD cố định"; mọi box được tính bằng hai đường chiếu từ không
+giới hạn thế giới → màn hình:
+
+**Đường chính — VP matrix (≈ Fl0rk).** `beginFrameVP()` refresh 1 lần/frame:
+1. **Probe**: bắt đầu tại `_camMgr + 0x20` (CameraControllerManager) →
+   `Camera*` → `+0x10` (`m_CachedPtr`, native Camera) → offset ưu tiên
+   `0xD8` → `0xC0` → `0x100`... mỗi offset là một ứng viên ma trận 16-float.
+2. **Validate (FFVPish)**: hàng 3 phải là "backward" unit (r3 ≈ 0.8..1.2),
+   translation m15≠0 (chứng minh không phải P thuần túy), cả x/y focal > 0.05
+   (chứng minh có focal), y-focal phải **> 0.35** (chứng minh không lệch
+   trục Y), và `|m0| ≤ |m5| * 1.8` (shape ratio).
+3. **Sanity policy**: scope → ít nhất 1 enemy chiếu được phía trước camera
+   (w ≥ 0.5); hip → local head chiếu trong nửa màn hình (35%) + ≥50% up to 4
+   known world positions trên màn + box height ≥ 2px.
+4. **Per-frame validate**: nếu frame này vượt giới hạn → `_vpStale = YES`
+   (boxes vẫn vẽ bằng lookAt; ESP không vi phạm `dropVP` chỉ khi toàn bộ
+   boxes invalid > 2s).
+5. **Lấy matrix**: `w2sX` dùng `_vpCur[16]` bằng công thức VP tương ứng với
+   cột-đầu-forward (UnityLeftHanded) — `screenX = centre + (m·world + t) / w * centreX`.
+
+**Đường dự phòng — lookAt (project()).** Khi VP bị stale/probe fail / ads edge
+trong transition: pose camera từ `_camQ` (quat nhân tử của camera transform)
+là phương án hàng đầu (camera-level basis), hoặc aim-quat axis fallback. Áp
+scope zoom bằng `_adsZ` (đã được dự báo từ matrix trong bước 5).
+
+`w2sX` trả về `CGPoint` có thể chứa `-9999`/`NaN` = "không chiếu được" —
+caller phải `isfinite` kiểm tra + `h.x < -9990` loại bỏ.
+
+### 7.15.2 — Scoped view (zoom)
+
+`tanH` = tan phụ của FOV **hip** (kỳ vọng r1 = |row1| ≈ 1.35..1.90). Khi scope
+mở, r1 tăng (focal scope ~7.6 ở 8x). `_adsZ` = `wantZ` = `1.05..8.0`:
+
+- Hàng Hip (1.35..1.95): `_tanH` suy ra từ 1/r1 → scope CLOSED, giải latch.
+- > 1.95: `wantZ = r1 / _tanH` (thật, không bị cap hip), `_tanHScope = 1/r1`.
+- Sau đó `_adsZ += (wantZ - _adsZ) * k` với k = 0.45 (mở) / 0.22 (đóng).
+
+Scope edge: `adsEdgeTick` tham dò `_camMgr + 0x40` (m_CameraControllers[]) →
+`CAMControllerBase.m_CameraTransform` → nếu transform đổi real → reset pose hold
+`_camQTime=0`, `_camQ=0`, `_eyeFwdOK=NO`, **reset VP** (`_vpNat=0`), giữ latch
+zoom `_scopeZoomHold`. Nếu flag flap không kèm transform đổi → ignore (telemetry).
+
+### 7.15.3 — Những gì debug (#150) hiển thị
+
+Chạy build mới — các log (150) được in:
+
+- `scopeDiag(150)` — ở edge + 10 s: ads, zoom, hold, last-scoped, tanH, tanHScope,
+  focalLive, vpOK/stale, nat/off, m0/m5/m11/m15, eyeFwd, bone source, eyeY,
+  edges/trueSwaps/noSwaps, projWhy, eyeOK.
+- `eye(150)` — nguồn eyeY (bone/invalid/fallback) và giá trị fallback; cảnh báo
+  khi head bone không phản ánh được 1.6 m (nghi ngờ "nằm xuống").
+- `aim(150) lock/gates` — FOV cone, candidates, reject reason counts, target name,
+  world/screen pos, quaternion + pitchSign, write status + stuck flag.
+- `espDraw(150)` — boxes/drawn/dead/mate/nonfinite/oob/tiny, vpOK/stale/projWhy,
+  effectiveZoom, tanH, camEyeY + bone source, VP nat/off.
+
+### 7.15.4 — Nghi ngờ "lỗi khi mở scope / nằm xuống"
+
+1. **eyeY fallback** — OFF_BONE_HEAD 0x6D0 là stale (bones không hỗ trợ v1.135.2);
+   boneNode read trả 0 hoặc giá trị không hợp lệ → eyeY fallback 1.6 m — khi
+   nằm xuống, đầu người thật thấp hơn đáng kể → boxes theo _camEyeY sẽ lệch
+   vị trí (nhìn như "lệch khi nằm xuống"). Log `eye(150)` + `scopeDiag(150)`
+   báo ngay.
+2. **Scope camera transform swap chưa settle** — ads edge reset VP trong 1 frame
+   sau khi toggle; zoom bị latch `_scopeZoomHold` nhưng `_camQ` pose vẫn hip →
+   1-2 frames boxes bị freeze lúc scope mở. Pose `usePose` (camera world basis)
+   bị reject khi `d2 > 25°` → dùng lookAt aim quat (#133/#139).
+3. **`canSkip` write loop (aim)** — khi `identical && sAimStuck` mà game overwrite
+   mỗi frame → không bỏ qua được → ghi 60 Hz liên quan.
+
+### 7.15.5 — Kiểm tra
+
+Trước khi đổi thuật toán vẽ, phải có checklist REVIEW của team:
+- [ ] `FFVPish` validation vẫn pass qua kịch bản scope thật (log scopeDiag).
+- [ ] Boxes không bh<2 (`espDraw(150)` tiny=0).
+- [ ] `vpOK=1` trong scope (stale=0).
+- [ ] eyeY gần đúng height thật khi crouch/prone (eye(150) bone=1, invalid=0).

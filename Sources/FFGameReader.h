@@ -45,6 +45,15 @@
 // #126 camera eye copy — overlay ghost-hold guard
 - (void)camEye:(float *)xyz;
 
+// #150: detailed scope/prone diagnostics — where the aim is steered and
+// how ESP is drawn. See the 150-series commit docs for details.
+- (float)camEyeY;          // actual head height used for projection this session
+- (BOOL)camEyeBoneSource;  // YES = bone transform read gave a valid head height (crouch-aware), NO = fallback 1.6 m
+- (void)scopeDiag;         // one-shot state dump for the log panel (scope/aim/ESP state)
+- (int)adsEdgesThisSession; // total scope-flag edges (telemetry)
+- (int)scopeSwapsThisSession;  // edges where the camera transform actually swapped
+- (int)scopeNoSwapsThisSession; // edges with no camera transform change (telemetry)
+
 // #127 last w2s failure reason: 1 calib, 2 behind, 3 up-degenerate,
 // 4 fwd-degenerate, 5 VP-w, 6 nonfinite, 7 pose-center-reject, 8 ndc
 - (int)projWhy;
@@ -88,6 +97,11 @@
 // when active, otherwise falls back to our lookAt project:.
 - (void)beginFrameVP;
 - (void)dropVP;
+- (BOOL)vpOK;
+- (float)tanH;     // hip tan-half currently used by project()
+- (uint64_t)vpNat; // camera-native VP slot being probed (0 = none)
+- (uint32_t)vpOff; // offset of the matrix inside the native
+       // #150: VP matrix probed and applied this frame (vs lookAt fallback)
 - (BOOL)vpIsStale;   // #103: current VP matrix failed per-frame validation   // #100 invalidate a bad probed matrix → lookAt fallback
 - (CGPoint)w2sX:(float)x y:(float)y z:(float)z;
 // #95: keep projection target in sync with the OVERLAY view bounds

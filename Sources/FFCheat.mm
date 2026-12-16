@@ -368,10 +368,14 @@ static NSData *FFSilentWAVData(void) {
         FFPlayer *lockP = nil;
         float lockDist = 1e9f, lockWorld = 1e9f;
 
+        // #150: per-gate rejection counters — the aimbot's "where is the
+        // aim steered" answer lives in these. Logged ~1 Hz.
+        int rAlive = 0, rSelf = 0, rMate = 0, rFar = 0, rOff = 0, rCone = 0, rOK = 0;
+
         for (FFPlayer *p in players) {
-            if (!p.alive) continue;
-            if (p.address == lp.address) continue;   // #106 never lock SELF
-            if (cfg.aimTeamCheck && p.isTeammate && !allMateAim) continue;
+            if (!p.alive) { rAlive++; continue; }
+            if (p.address == lp.address) { rSelf++; continue; }   // never lock SELF
+            if (cfg.aimTeamCheck && p.isTeammate && !allMateAim) { rMate++; continue; }
             // Eye→target distance recomputed from live positions (the
             // cached p.distance is only refreshed by the 2 Hz scan; a
             // stale value could pick the wrong of two close enemies).
@@ -379,15 +383,16 @@ static NSData *FFSilentWAVData(void) {
             float wdy = p.worldPos.y - lp.headPos.y;
             float wdz = p.worldPos.z - lp.headPos.z;
             float pDist = sqrtf(wdx * wdx + wdy * wdy + wdz * wdz);
-            if (cfg.espMaxDistance > 0 && pDist > cfg.espMaxDistance) continue;
+            if (cfg.espMaxDistance > 0 && pDist > cfg.espMaxDistance) { rFar++; continue; }
             // Project the head directly at aim rate — stored headScreen
             // coords were scan-rate (0.5 s) and absent with ESP off.
             CGPoint hs = [reader w2sX:p.headPos.x y:p.headPos.y z:p.headPos.z];
-            if (!isfinite(hs.x) || !isfinite(hs.y) || hs.x < -9990.f) continue;
+            if (!isfinite(hs.x) || !isfinite(hs.y) || hs.x < -9990.f) { rOff++; continue; }
             float dx = (float)hs.x - (float)screenCenter.x;
             float dy = (float)hs.y - (float)screenCenter.y;
             float dist = sqrtf(dx * dx + dy * dy);
-            if (dist > fovPx) continue;
+            if (dist > fovPx) { rCone++; continue; }
+            rOK++;
             // #132 NEAR-FIRST (world distance decides; screen distance
             // only breaks ties) — screen-nearest flickered between close
             // enemies under recoil.
@@ -661,14 +666,43 @@ static NSData *FFSilentWAVData(void) {
         }
 
         // ---- telemetry -------------------------------------------------
+        // #150: detailed aim diagnostic — where is the aim steered to,
+        // and is the write landing back in the game's black box. Logged
+        // at ~1 Hz with the per-gate candidate rejection counts.
         void (^h)(NSString *) = [FFGameReader shared].logHandler;
         static CFAbsoluteTime sAimLogAt = 0;
-        if (h && nowT - sAimLogAt > 2.0) {
+        static CFAbsoluteTime sCandLogAt = 0;
+        if (h && nowT - sAimLogAt > 1.0) {
             sAimLogAt = nowT;
+            BOOL scopedNow = [reader scopedViewActive];
+            NSString *targetName = (best && best.name.length) ? best.name : @"?";
+            CGPoint hs2 = [reader w2sX:best ? best.headPos.x : 0.f y:best ? best.headPos.y : 0.f z:best ? best.headPos.z : 0.f];
+            BOOL st = sAimStuck;
+            BOOL co = [reader camEyeBoneSource];
             h([NSString stringWithFormat:
-                @"Aim lock: %dm off-center %.0fpx fov=%.0fpx z=%.2f err=%.1fdeg f=%d a=%d w=%d h=%d",
-                (int)fl, bestDist, fovPx, (double)[reader effectiveZoom],
-                err * 57.2958f, trigFire, trigAim, wroteThisTick, heldTarget]);
+                @"aim(150) lock: %@ addr=0x%llX tgt=[%.1f,%.1f,%.1f] eye=[%.1f,%.1f,%.1f] headBest=[%.1f,%.1f,%.1f] scr=(%.0f,%.0f) dist=%.0fm err=%.1fdeg q=(%.3f,%.3f,%.3f,%.3f) ps=%d f=%d a=%d wrote=%d stuck=%d offScr=%d scoped=%d zoom=%.2f vpOK=%d stale=%d alive=%d self=%d mate=%d far=%d off=%d cone=%d",
+                targetName, best ? best.address : 0ULL,
+                best ? best.worldPos.x : 0.f, best ? best.worldPos.y : 0.f, best ? best.worldPos.z : 0.f,
+                lp.headPos.x, lp.headPos.y, lp.headPos.z,
+                best ? best.headPos.x : 0.f, best ? best.headPos.y : 0.f, best ? best.headPos.z : 0.f,
+                hs2.x, hs2.y, fl, err * 57.2958f,
+                q[0], q[1], q[2], q[3], pitchSign, trigFire ? 1 : 0, trigAim ? 1 : 0,
+                wroteThisTick, st ? 1 : 0, (hs2.x < -9000.f) ? 1 : 0,
+                scopedNow ? 1 : 0, (double)[reader effectiveZoom],
+                [reader vpOK] ? 1 : 0, [reader vpIsStale] ? 1 : 0,
+                rAlive, rSelf, rMate, rFar, rOff, rCone]);
+            // #150: candidate-gate summary, once per 6 log ticks — the
+            // single number that answers "why is the aim not locking".
+            if (nowT - sCandLogAt > 6.0) {
+                sCandLogAt = nowT;
+                h([NSString stringWithFormat:
+                    @"aim(150) gates: players=%lu alive-rej=%d self-rej=%d mate-rej=%d far-rej=%d off-rej=%d cone-rej=%d candidates=%d fovPx=%.0f center=(%.0f,%.0f) eye=%.2f bone=%d adsEdges=%d trueSwaps=%d noSwaps=%d",
+                    (unsigned long)players.count, rAlive, rSelf, rMate, rFar, rOff, rCone, rOK,
+                    fovPx, screenCenter.x, screenCenter.y,
+                    [reader camEyeY], co ? 1 : 0,
+                    [reader adsEdgesThisSession], [reader scopeSwapsThisSession],
+                    [reader scopeNoSwapsThisSession]]);
+            }
         }
     }
 }
