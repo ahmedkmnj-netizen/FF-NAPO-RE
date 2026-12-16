@@ -2189,7 +2189,7 @@ static BOOL FFVPish(const float *m) {
             NSString *why = _camEyeInvalid ? @"bone-read-invalid" :
                 (_camEyeBone ? @"bone-ok" : @"fallback-1.6m");
             [self log:[NSString stringWithFormat:
-                @"eye(150): y=%.2f boneSrc=%d invalid=%d (%s) fallback=%.2f",
+                @"eye(150): y=%.2f boneSrc=%d invalid=%d (%@) fallback=%.2f",
                 _camEyeY, _camEyeBone ? 1 : 0, _camEyeInvalid ? 1 : 0, why,
                 _localPos[1] + 1.6f]];
         }
