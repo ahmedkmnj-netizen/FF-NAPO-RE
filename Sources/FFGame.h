@@ -19,7 +19,10 @@ typedef struct {
 
 // #129 real bones for the aimbot — Player ITransformNode fields
 // (head@0x6D0, chest@0x6E0, neck@0x6D8) → node+0x10 Transform →
-// posExt world pos. tr: 0=unresolved, 1=resolved-miss, else ptr.
+// posExt world pos. STALE v1.135.2: fields moved to 0x718-0x768,
+// semantics unknown → refreshBones always reports unresolved and the
+// aimbot falls back to approx offsets. tr: 0=unresolved, 1=resolved-miss,
+// else ptr.
 // pos[] was captured with ref = worldPos at capture time; the aim
 // tick re-bases pos[] by the live worldPos delta every frame (pure
 // math, no reads) so a 5 Hz refresh still tracks strafing targets.

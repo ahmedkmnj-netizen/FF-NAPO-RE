@@ -47,14 +47,14 @@ static BOOL FFNameFake(NSString *s) {
     if (addr == 0) { self.alive = NO; return; }
     FFMemory *mem = [FFMemory shared];
 
-    // Name — #110: BaseProfileInfo.NickName (0x24D0→0x28) is the
+    // Name — #110: BaseProfileInfo.NickName (0x2930→0x28) is the
     // server-synced account nickname the nametag shows; remote players'
-    // OriginalNickName@0x498 reads 1-char junk ("_", ":", "Q" — nameDiag
-    // pinned it). 0x498 stays as fallback (it works for LOCAL).
+    // OriginalNickName@0x510 reads 1-char junk ("_", ":", "Q" — nameDiag
+    // pinned it). 0x510 stays as fallback (it works for LOCAL).
     NSString *name = nil;
     // #112: roster nickname FIRST — UIBaseScene.Instance nameplate dict
-    // → PlayerData.nickname@0x38, linked by the BEADLMGGGGL key at
-    // Player+0x408. profile@0x24D0 is unpopulated on remotes (nameDiag
+    // → PlayerData.nickname@0x38, linked by the HMGPJFPFGNN key at
+    // Player+0x480. profile@0x2930 is unpopulated on remotes (nameDiag
     // `prof=.`) and every direct string field probes 1-char junk.
     name = FFRosterNameForEntity(addr);
     static BOOL sEKDone = NO;   // #120: one-shot entity-vs-roster key diag
@@ -77,10 +77,10 @@ static BOOL FFNameFake(NSString *s) {
     if (FFNameFake(name) || name.length < 2 || name.length > 24) name = nil;
     // #112: addr+0x10 is Object.m_CachedPtr (NATIVE — nameDiag go=(nonm)
     // proved its bytes never hold m_GameObject). Player's OWN GameObject
-    // fields are dump-verified: OLJBOBIBIOA@0x308, BKMONKNGPLC@0x390,
-    // JDFIFODGOPB@0x3A0. Prefab-style names (contain "_") rejected.
+    // fields are dump-verified: EEFMMCLGEPM@0x328, EMOINDFBEDA@0x358,
+    // JIGBACJPILF@0x380. Prefab-style names (contain "_") rejected.
     if (!name) {
-        static const int goOffs[3] = {0x308, 0x390, 0x3A0};
+        static const int goOffs[3] = {0x328, 0x358, 0x380};
         for (int g = 0; g < 3 && !name; g++) {
             uint64_t go = 0;
             if (![mem read:addr + (uint64_t)goOffs[g] to:&go size:8] ||
@@ -102,12 +102,12 @@ static BOOL FFNameFake(NSString *s) {
         uint64_t namePtr = 0;
         if ([mem readPtr:addr + OFF_PLAYER_NAME to:&namePtr] && namePtr)
             name = [mem readIL2CPPString:namePtr];
-        // #109: "PlayerNetwork"/"Player"/class-style at 0x498 are
+        // #109: "PlayerNetwork"/"Player"/class-style at 0x510 are
         // placeholders — fall through to the alt offsets.
         if (FFNameFake(name)) name = nil;
     }
     if (name.length < 2) {
-        static const int altOffs[4] = {0x490, 0x520, 0x460, 0x468};
+        static const int altOffs[4] = {0x508, 0x598, 0x4D8, 0x4E0};
         NSString *best = nil;
         int bestOff = 0;
         for (int i = 0; i < 4; i++) {
@@ -125,14 +125,14 @@ static BOOL FFNameFake(NSString *s) {
             static BOOL sNameTryLogged = NO;
             if (!sNameTryLogged) {
                 sNameTryLogged = YES;
-                NSString *c[5]; int co[5] = {0x498, 0x490, 0x520, 0x460, 0x468};
+                NSString *c[5]; int co[5] = {0x510, 0x508, 0x598, 0x4D8, 0x4E0};
                 for (int i = 0; i < 5; i++) {
                     uint64_t p = 0; c[i] = @"-";
                     if ([mem readPtr:addr + (uint64_t)co[i] to:&p] && p > 0x100000000ULL)
                         c[i] = [mem readIL2CPPString:p] ?: @"(nil)";
                 }
                 NSString *line = [NSString stringWithFormat:
-                    @"nameTry: 498=%@ 490=%@ 520=%@ 460=%@ 468=%@ → off0x%X",
+                    @"nameTry: 510=%@ 508=%@ 598=%@ 4D8=%@ 4E0=%@ → off0x%X",
                     c[0], c[1], c[2], c[3], c[4], bestOff];
                 void (^h)(NSString *) = [FFGameReader shared].logHandler;
                 if (h) h(line); else NSLog(@"[FF] %@", line);
@@ -190,7 +190,7 @@ static BOOL FFNameFake(NSString *s) {
         }
     }
     if (!hpFromPool) {
-        // Fallback: PlayerAttributes* @+0x768 → hp int@0xE4, maxHp uint@0xE8
+        // Fallback: PlayerAttributes* @+0x7E8 → hp int@0xE4, maxHp uint@0xE8
         uint64_t attr = 0;
         [mem readPtr:addr + OFF_PLAYER_ATTR to:&attr];
         hp = 0; maxHp = 0;
@@ -298,21 +298,18 @@ static BOOL FFNameFake(NSString *s) {
     
     NSMutableArray *result = [NSMutableArray array];
     
-    // Get entity dictionary from match
-    // Dictionary<int, ReplicationEntity> layout:
-    //   entries ptr @ dict+0x10 (or +OFF_LIST_ITEMS)
-    //   count @ dict+0x18
+    // Get entity dictionary from match (Dictionary<uint, ReplicationEntity>)
+    // layout: entries ptr @ dict+0x18, count @ dict+0x20 (header 0x10)
     uint64_t dict = FFRead64(_matchInstance + OFF_ENTITY_DICT);
     if (!dict) return;
     
-    // Try List layout first
-    int count = (int)FFRead32(dict + OFF_LIST_COUNT);
-    uint64_t items = FFRead64(dict + OFF_LIST_ITEMS);
+    int count = (int)FFRead32(dict + 0x20);
+    uint64_t items = FFRead64(dict + 0x18);
     
     if (!items || count <= 0 || count > 128) {
-        // Try Dictionary layout (entries array)
-        items = FFRead64(dict + 0x10);
-        count = (int)FFRead32(dict + 0x18);
+        // Try List layout (legacy fallback)
+        count = (int)FFRead32(dict + OFF_LIST_COUNT);
+        items = FFRead64(dict + OFF_LIST_ITEMS);
         if (!items || count <= 0 || count > 128) return;
     }
     

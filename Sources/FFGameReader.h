@@ -50,11 +50,12 @@
 // 4 fwd-degenerate, 5 VP-w, 6 nonfinite, 7 pose-center-reject, 8 ndc
 - (int)projWhy;
 
-// #128 HUD fire/ADS trigger: UIInGameScene.m_FireController@0x758 ->
-// UIHudButtonBaseController.IsButtonDown@0xA2 (fire held), and
-// m_SightCtrl@0x8D8 -> UIHudSightController.m_bSighting@0xB8 (scope
-// open) + IsButtonDown@0xA2 (aim button held). Crosshair
-// m_IsFiring@0x18A is a backup fire signal. Returns firing != 0.
+// #128 HUD fire/ADS trigger: UIInGameScene.m_FireController ->
+// UIHudButtonBaseController.IsButtonDown (fire held), and
+// m_SightCtrl -> UIHudSightController.m_bSighting (scope
+// open) + IsButtonDown (aim button held). Crosshair
+// m_IsFiring is a backup fire signal (see FFOffsets.h for v1.135.2 offsets).
+// Returns firing != 0.
 // *aimType is (m_bSighting || aim-button-held) — the ADS/scope
 // predicate; 1 = scoped/aiming. NOTE: this is NOT a stable "one
 // transition" signal — the game can toggle it for a frame or two
@@ -62,11 +63,12 @@
 // swaps off the transform, not off this flag.
 - (BOOL)readFireState:(int *)aimType;
 
-// #129 real bones for the aimbot: Player ITransformNode head@0x6D0 /
+// #129 real bones for the aimbot — Player ITransformNode head@0x6D0 /
 // chest@0x6E0 / neck@0x6D8 → node+0x10 Transform → posExt world pos.
-// refreshBones fills p.bones (5 Hz from the aim tick); boneMapDiag
-// logs all 10 node heights (0x6B0..0x6F8) once/15 s to verify the
-// mapping against the live skeleton.
+// STALE v1.135.2: fields moved to 0x718-0x768 (semantics unknown, not
+// mappable by batch) — refreshBones always reports unresolved and the
+// aimbot falls back to approx offsets.
+// boneMapDiag logs the node heights (0x718..0x768) once/15 s.
 - (void)refreshBones:(FFPlayer *)p;
 - (void)boneMapDiag:(FFPlayer *)p;
 
@@ -98,7 +100,7 @@
 
 @end
 
-// #112: roster nickname for an entity (BEADLMGGGGL key @Player+0x408) —
+// #112: roster nickname for an entity (HMGPJFPFGNN key @Player+0x480) —
 // nil when the map is empty or the key has no nameplate entry.
 NSString *FFRosterNameForEntity(uint64_t addr);
 NSString *FFRosterKeyDiag(uint64_t addr);   // #120 one-shot key compare

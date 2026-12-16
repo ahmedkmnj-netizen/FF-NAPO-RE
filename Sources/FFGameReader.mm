@@ -485,12 +485,12 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
 
     // ========================================================
     // Step 11: Find entity list
-    // MatchGame.m_ReplicationEntitis at offset 0xC0
+    // MatchGame.m_ReplicationEntitis at offset 0xC8
     // Type: Dictionary<uint, ReplicationEntity>
     // Dictionary: header 0x10 + _entries@0x18 + _count@0x20
     // ========================================================
     uint64_t entityDict = 0;
-    [mem read:_matchInstance + 0xC0 to:&entityDict size:8];
+    [mem read:_matchInstance + OFF_ENTITY_DICT to:&entityDict size:8];
     if (entityDict >= 0x100000000ULL && entityDict <= 0x800000000ULL) {
         _entityList = entityDict;
 
@@ -503,7 +503,7 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
                     entityDict, entries, count]];
     } else {
         // Fallback: scan match instance for a dict-like object
-        [self log:@"m_ReplicationEntitis not at 0xC0, scanning..."];
+        [self log:@"m_ReplicationEntitis not at 0xC8, scanning..."];
         for (int offset = 0x10; offset < 0x200; offset += 8) {
             uint64_t ptr = 0;
             [mem read:_matchInstance + offset to:&ptr size:8];
@@ -521,7 +521,7 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
     }
 
     // ========================================================
-    // Camera controller manager (dump-verified: MatchGame+0xD8)
+    // Camera controller manager (dump-verified: MatchGame+0xE0)
     // ========================================================
     uint64_t mgr = 0;
     [mem read:_matchInstance + OFF_MATCH_CAMERA_MANAGER to:&mgr size:8];
@@ -536,7 +536,7 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
         // for the center-of-screen validation — see #93)
     } else {
         _camMgr = 0;
-        [self log:@"CameraControllerManager not at Match+0xD8"];
+        [self log:@"CameraControllerManager not at Match+0xE0"];
     }
 
     [self resolveLocal];
@@ -585,8 +585,8 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
     if (!mem.attached || !_entityList) return;
 
     // Local player candidates:
-    //  1) MatchGame.m_Match (0x90) -> JMAGGLCNGIG + 0xD8 (single protected Player field)
-    //  2) entity with MainCameraTransform @0x3E8 non-null (camera owner = local)
+    //  1) MatchGame.m_Match (0x90) -> HGLGCJPLLHH + 0xD8 (single protected Player field)
+    //  2) entity with MainCameraTransform @0x460 non-null (camera owner = local)
     //  3) first entity with valid transform (legacy fallback)
     uint64_t localCand = 0;
     uint64_t matchObj = 0;
@@ -613,7 +613,8 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
     uint64_t camLocal = 0;
 
     for (int pass = 0; pass < 2 && !_localPlayer; pass++) {
-        int entrySize = (pass == 0) ? 24 : 20;   // Dictionary Entry: try padded then packed
+        int entrySize = (pass == 0) ? 24 : 20;   // Dictionary (uint key) Entry: try padded then packed
+        // NOTE: entity-dict is Dictionary<uint, ReplicationEntity> — uint key, NOT 40-byte.
         if (!isDict) entrySize = 8;              // List: pointer array
 
         for (int i = 0; i < count && i < 1000; i++) {
@@ -641,7 +642,7 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
             // Candidate 2: owns the main camera transform
             if (!camLocal) {
                 uint64_t cam = 0;
-                [mem read:entity + 0x3E8 to:&cam size:8];
+                [mem read:entity + OFF_CAMERA_TRANSFORM to:&cam size:8];
                 if (cam > 0x100000000ULL && cam < 0x800000000ULL) camLocal = entity;
             }
         }
@@ -687,7 +688,7 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
         } else {
             [self log:[NSString stringWithFormat:@"Lattr=INVALID 0x%llX", attr]];
         }
-        // Name proof: Player.OriginalNickName@0x498 must be an IL2CPP string
+        // Name proof: Player.OriginalNickName@0x510 must be an IL2CPP string
         uint64_t np = 0;
         [mem read:_localPlayer + OFF_PLAYER_NAME to:&np size:8];
         if (np > 0x100000000ULL && np < 0x800000000ULL) {
@@ -1346,7 +1347,7 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
         // #101: the CameraControllerManager (and its controllers) may be
         // created AFTER resolve while the match loads — retry the read on
         // every calib attempt instead of staying stuck forever (log saw
-        // "not at Match+0xD8" then try1..try9 with camMgr=0 all session).
+        // "not at Match+0xE0" then try1..try9 with camMgr=0 all session).
         if (!_camMgr && _matchInstance) {
             uint64_t mgr2 = 0;
             [mem read:_matchInstance + OFF_MATCH_CAMERA_MANAGER
@@ -2454,9 +2455,10 @@ static BOOL FFVPish(const float *m) {
 
 // #128 fire/ADS trigger — the aimbot engages only while this is live.
 // UIInGameScene instance via UIBaseScene statics (same route as the
-// roster), then m_CrossHairCtrl@0x740 -> m_IsFiring@0x18A (bool, set
-// while the fire button drives the crosshair spread) and m_CurAimType
-// @0x15C (int, HUD aim state). Resolved once, 3 reads per call.
+// roster), then m_FireController -> IsButtonDown (fire held) and
+// m_SightCtrl -> m_bSighting (scope open) + IsButtonDown (aim button
+// held). Crosshair m_IsFiring is a backup fire signal. Resolved once,
+// 3 reads per call.
 // #134 shared UIBaseScene klass — rosterEnsure resolves it via
 // classScan (proven: rosterDiag k/sf/sc valid every match);
 // readFireState must use the SAME pointer, not a private copy.
@@ -2513,7 +2515,7 @@ static _Atomic(uint64_t) sUIBKlass = 0;
         }
         return NO;
     }
-    [mem read:sf + 0x10 to:&scene size:8];
+    [mem read:sf + OFF_UIBASE_INSTANCE to:&scene size:8];
     if (scene < 0x100000000ULL || scene >= 0x800000000ULL) {
         static CFAbsoluteTime sFdC = 0;
         CFAbsoluteTime tC = CFAbsoluteTimeGetCurrent();
@@ -2524,25 +2526,23 @@ static _Atomic(uint64_t) sUIBKlass = 0;
         }
         return NO;
     }
-    // #129 EXACT trigger buttons (the #128 m_CurAimType@0x15C read -1
-    // constantly — wrong field): UIInGameScene.m_FireController@0x758
-    // → UIHudButtonBaseController.IsButtonDown@0xA2 (fire held) and
-    // m_SightCtrl@0x8D8 → UIHudSightController.m_bSighting@0xB8 (ADS,
+    // #129 EXACT trigger buttons: UIInGameScene.m_FireController →
+    // IsButtonDown (fire held) and m_SightCtrl → m_bSighting (ADS,
     // scope open) + its IsButtonDown (aim button held pre-scope).
-    // Crosshair m_IsFiring@0x18A stays as a backup fire signal.
+    // Crosshair m_IsFiring stays as a backup fire signal.
     uint64_t fire = 0, sight = 0, cross = 0;
     uint8_t fb = 0, sb = 0, sab = 0, cb = 0;
-    [mem read:scene + 0x758 to:&fire size:8];
+    [mem read:scene + OFF_UIGAME_FIRE to:&fire size:8];
     if (fire > 0x100000000ULL && fire < 0x800000000ULL)
-        [mem readU8:fire + 0xA2 to:&fb];
-    [mem read:scene + 0x8D8 to:&sight size:8];
+        [mem readU8:fire + OFF_BUTTON_ISBUTTONDOWN to:&fb];
+    [mem read:scene + OFF_UIGAME_SIGHT to:&sight size:8];
     if (sight > 0x100000000ULL && sight < 0x800000000ULL) {
-        [mem readU8:sight + 0xB8 to:&sb];    // m_bSighting = ADS active
-        [mem readU8:sight + 0xA2 to:&sab];   // aim button held
+        [mem readU8:sight + OFF_SIGHT_BSIGHTING to:&sb];   // m_bSighting = ADS active
+        [mem readU8:sight + OFF_BUTTON_ISBUTTONDOWN to:&sab];   // aim button held
     }
-    [mem read:scene + 0x740 to:&cross size:8];
+    [mem read:scene + OFF_UIGAME_CROSSHAIR to:&cross size:8];
     if (cross > 0x100000000ULL && cross < 0x800000000ULL)
-        [mem readU8:cross + 0x18A to:&cb];   // m_IsFiring backup
+        [mem readU8:cross + OFF_CROSS_ISFIRING to:&cb];   // m_IsFiring backup
     // (sb || sab): m_bSighting can lag the press by a frame, so an
     // aim-button-held sample also counts as "aiming". Both flip back to
     // 0 as soon as the shot is over — see adsEdgeTick for why the flag
@@ -2657,7 +2657,11 @@ static _Atomic(uint64_t) sUIBKlass = 0;
 // bad node can never feed the aimbot garbage.
 - (void)refreshBones:(FFPlayer *)p {
     if (!p.address) return;
-    static const uint64_t kBoneField[3] = {0x6D0, 0x6E0, 0x6D8}; // head, chest, neck
+    // STALE v1.135.2: the 10 ITransformNode fields moved to 0x718-0x768
+    // (head/chest/neck semantics unknown, NOT mappable by batch). These
+    // reads hit fields that are not node ptrs → tr=1 → ok=0 → approx
+    // fallback. Bone-precise aim is UNSUPPORTED in v1.135.2.
+    static const uint64_t kBoneField[3] = {0x6D0, 0x6E0, 0x6D8}; // head, chest, neck (STALE)
     FFMemory *mem = [FFMemory shared];
     // struct property returns a COPY — mutate a local, write back once
     FFBoneCache bc = p.bones;
@@ -2698,9 +2702,11 @@ static _Atomic(uint64_t) sUIBKlass = 0;
 }
 
 // #129 bone mapping probe — heights of ALL 10 ITransformNode fields
-// (0x6B0..0x6F8) relative to the feet, once per 15 s while locking.
-// head must read ≈+1.6, neck ≈+1.4, chest ≈+1.15; anything else
-// means the guessed chest/neck fields move in the next batch.
+// STALE v1.135.2: the old 0x6B0..0x6F8 scan range no longer maps to
+// the 10 ITransformNode fields (now 0x718..0x768). Kept only as a
+// diagnostic no-op; bone-precise aim is UNSUPPORTED in v1.135.2.
+// Head must read ≈+1.6, neck ≈+1.4, chest ≈+1.15; anything else
+// means the mapping is wrong.
 - (void)boneMapDiag:(FFPlayer *)p {
     static CFAbsoluteTime sBmAt = 0;
     CFAbsoluteTime t = CFAbsoluteTimeGetCurrent();
@@ -2709,7 +2715,7 @@ static _Atomic(uint64_t) sUIBKlass = 0;
     if (!p.address) return;
     FFMemory *mem = [FFMemory shared];
     NSMutableString *s = [NSMutableString stringWithString:@"boneMap:"];
-    for (uint64_t off = 0x6B0; off <= 0x6F8; off += 8) {
+    for (uint64_t off = 0x718; off <= 0x768; off += 8) {
         uint64_t node = 0, tr = 0;
         float h = 999.f;
         if ([mem read:p.address + off to:&node size:8] &&
@@ -2723,17 +2729,17 @@ static _Atomic(uint64_t) sUIBKlass = 0;
         [s appendFormat:@" %llX=%.2f", (unsigned long long)off, h];
     }
     // #131/#132 node ptrs + chain dump: identical node ptrs across
-    // 0x6B0-0x6F8 → the fields wrap ONE transform (not per-bone) →
+    // 0x718-0x768 → the fields wrap ONE transform (not per-bone) →
     // bone approach via +0x10 is dead; chain dump shows WHERE the
     // posExt walk lands (entry/parent local pos).
     NSMutableString *ns = [NSMutableString stringWithString:@"boneN:"];
-    for (uint64_t off = 0x6B0; off <= 0x6F8; off += 8) {
+    for (uint64_t off = 0x718; off <= 0x768; off += 8) {
         uint64_t nd = 0;
         [mem read:p.address + off to:&nd size:8];
         [ns appendFormat:@" %llX=%llX", (unsigned long long)off, nd];
     }
     uint64_t n6 = 0, t6 = 0;
-    [mem read:p.address + 0x6D0 to:&n6 size:8];
+    [mem read:p.address + 0x718 to:&n6 size:8];
     if (n6 > 0x100000000ULL && n6 < 0x800000000ULL)
         [mem read:n6 + 0x10 to:&t6 size:8];
     [self log:[NSString stringWithFormat:
@@ -3057,13 +3063,13 @@ int FFRosterDeadForEntity(uint64_t addr);
 // drop (loot/vehicles), empty name → drop, bad pos → drop.
 // ============================================================
 // ============================================================ #112 ROSTER NAMES
-// UIBaseScene.Instance (static +0x10) → UIInGameScene.m_PlayerNames
-// (Dictionary<BEADLMGGGGL,UIBaseController> @+0x2A0) → ctrl.m_PlayerData
-// (@+0xC8) → PlayerData.nickname (@+0x38). Entities carry the SAME
-// BEADLMGGGGL key at Player+0x408 (dump: MHGFKKALMDK) → byte-exact key
+// UIBaseScene.Instance (static +0x20) → UIInGameScene.m_PlayerNames
+// (Dictionary<HMGPJFPFGNN,UIBaseController> @+0x2D0) → ctrl.m_PlayerData
+// (@+0xD0) → PlayerData.nickname (@+0x38). Entities carry the SAME
+// HMGPJFPFGNN key at Player+0x480 → byte-exact key
 // lookup gives the server nickname for every rostered player.
 typedef struct {
-    uint8_t   key[24];
+    uint8_t   key[40];
     uint64_t  str;
     NSString *name;   // #124 decoded (may be UTF-16)
     uint64_t  pd;     // #126 PlayerData* for isDead@0x6C (0 = unknown)
@@ -3223,7 +3229,7 @@ static uint64_t sRosterScene = 0;
     if (kb) {
         [mem read:kb + OFF_KLASS_STATIC_FIELDS to:&sf size:8];
         if (sf > 0x100000000ULL && sf < 0x800000000ULL)
-            [mem read:sf + 0x10 to:&scene size:8];
+            [mem read:sf + OFF_UIBASE_INSTANCE to:&scene size:8];
         // #128: latch BEFORE the nameplate-dict walk — this condition
         // never needed nd/nc, but readDict ran every tick anyway.
         if (scene == sRosterScene && sRosterN >= 3 &&
@@ -3233,7 +3239,7 @@ static uint64_t sRosterScene = 0;
         }
         sRLatch = NO;
         if (scene > 0x100000000ULL && scene < 0x800000000ULL)
-            [mem read:scene + 0x2A0 to:&nd size:8];
+            [mem read:scene + OFF_UIGAME_PLAYERNAMES to:&nd size:8];
         if (nd > 0x100000000ULL && nd < 0x800000000ULL)
             [self readDict:nd entries:&ne2 count:&nc];
     }
@@ -3250,7 +3256,7 @@ static uint64_t sRosterScene = 0;
     // #120/#121: heap path needs a full pass; the UIModelMatch list path
     // is authoritative and latches as soon as it has n >= 3.
     // #128: latch hoisted above readDict (see kb block).
-    // #115: the dump says UIOB...+0xC8=m_PlayerData, but the LIVE value
+    // #115: the dump says UIOB...+0xD0=m_PlayerData, but the LIVE value
     // reads FLOATS there (0x3F58D8D9/0x3F800000=1.0f) → the runtime
     // controller class has a different layout. Probe: log the klass name,
     // window-scan ctrl+0x10..0x1C0 and auto-detect the name route:
@@ -3265,7 +3271,7 @@ static uint64_t sRosterScene = 0;
     int got;
     if (scene == sRosterScene) got = sRosterN;
     else { got = 0; sRFromList = NO; sRUDiagDone = NO; }
-    // #121: GameFacade.m_UIModelMatch@0x318 → UIModelMatch.
+    // #121: GameFacade.m_UIModelMatch@0x320 → UIModelMatch.
     // m_PlayerDataList@0x1F0 = AUTHORITATIVE match roster (every real
     // player + nickname) — primary source; nameplate dict and heap scan
     // are fallbacks. Runs while the roster is still thin (got < 3).
@@ -3274,7 +3280,7 @@ static uint64_t sRosterScene = 0;
         int32_t sz = 0;
         BOOL okList = NO;
         if (_staticFieldsAddr > 0x100000000ULL &&
-            [mem read:_staticFieldsAddr + 0x318 to:&um size:8] &&
+            [mem read:_staticFieldsAddr + OFF_UIMODELMATCH_STATIC to:&um size:8] &&
             um > 0x100000000ULL && um < 0x800000000ULL) {
             uint64_t uk = 0;
             if ([mem read:um to:&uk size:8]) {
@@ -3360,15 +3366,15 @@ static uint64_t sRosterScene = 0;
                         i, pd, q38, kn, rl, hx, nick ?: @"(none)"]];
                 }
                 if (!nick) continue;
-                uint8_t keyb[24];
-                if (![mem read:pd + 0x10 to:keyb size:24]) continue;
+                uint8_t keyb[40];
+                if (![mem read:pd + 0x10 to:keyb size:40]) continue;
                 int dup = 0;
                 for (int d = 0; d < got; d++)
-                    if (memcmp(sRoster[d].key, keyb, 24) == 0) {
+                    if (memcmp(sRoster[d].key, keyb, 40) == 0) {
                         dup = 1; break;
                     }
                 if (dup) continue;
-                memcpy(sRoster[got].key, keyb, 24);
+                memcpy(sRoster[got].key, keyb, 40);
                 sRoster[got].str = q;
                 sRoster[got].name = nick;   // #124 decoded (may be UTF-16)
                 sRoster[got].pd = pd;       // #126
@@ -3490,9 +3496,9 @@ static uint64_t sRosterScene = 0;
         if (!nsp) continue;
         NSString *nick = [mem readIL2CPPString:nsp];
         if (nick.length < 2 || nick.length > 24) continue;
-        uint8_t keyb[24];
-        if (![mem read:ent + 8 to:keyb size:24]) continue;
-        memcpy(sRoster[got].key, keyb, 24);
+        uint8_t keyb[40];
+        if (![mem read:ent + 8 to:keyb size:40]) continue;
+        memcpy(sRoster[got].key, keyb, 40);
         sRoster[got].str = nsp;
         sRoster[got].name = nick;   // #124
         sRoster[got].pd = 0;        // #126 no PlayerData link here
@@ -3503,7 +3509,7 @@ static uint64_t sRosterScene = 0;
         uint64_t e0 = ne2 + 0x20, c0 = 0, p0 = 0, n0 = 0;
         [mem read:e0 + 0x20 to:&c0 size:8];
         if (c0 > 0x100000000ULL && c0 < 0x800000000ULL)
-            [mem read:c0 + 0xC8 to:&p0 size:8];
+            [mem read:c0 + OFF_UIDIR_NAMEPLATE to:&p0 size:8];
         if (p0 > 0x100000000ULL && p0 < 0x800000000ULL)
             [mem read:p0 + 0x38 to:&n0 size:8];
         [self log:[NSString stringWithFormat:
@@ -3512,7 +3518,7 @@ static uint64_t sRosterScene = 0;
     if (!sRFromList && got < 40) {
         // #116/#118: nameplate dict is visibility-dependent — scan the
         // heap for PlayerData instances (klass@0 needle, nickname@0x38,
-        // id BEADLMGGGGL@0x10). #118: INCREMENTAL ≤256 chunks (64MB) per
+        // id HMGPJFPFGNN@0x10). #118: INCREMENTAL ≤256 chunks (64MB) per
         // tick with a resume cursor (v1 blocked the tick ~20s); hit/ok
         // counters; nickname ptr range relaxed (low string addrs like
         // 0x2A500840 were observed); state resets on scene change; up to
@@ -3590,23 +3596,23 @@ static uint64_t sRosterScene = 0;
                                 ![nick hasPrefix:@"txt"]) {
                                 sRScanNick++;
                                 // #120: liveness — a LIVE PlayerData's
-                                // player@0x100 → Player.id@0x408 must equal
+                                // player@0x100 → Player.id@0x480 must equal
                                 // its own id@0x10 (freed objects keep stale
                                 // player ptrs → mismatch → rejected).
-                                uint8_t keyb[24], pkey[24];
+                                uint8_t keyb[40], pkey[40];
                                 uint64_t pl = 0;
                                 if ([mem read:O + 0x100 to:&pl size:8] &&
                                     pl >= 0x100000000ULL &&
                                     pl <= 0x800000000ULL &&
-                                    [mem read:pl + 0x408 to:pkey size:24] &&
-                                    [mem read:O + 0x10 to:keyb size:24] &&
-                                    memcmp(pkey, keyb, 24) == 0) {
+                                    [mem read:pl + OFF_ROSTER_KEY to:pkey size:40] &&
+                                    [mem read:O + 0x10 to:keyb size:40] &&
+                                    memcmp(pkey, keyb, 40) == 0) {
                                     int dup = 0;
                                     for (int d = 0; d < got; d++)
                                         if (memcmp(sRoster[d].key, keyb,
-                                                   24) == 0) { dup = 1; break; }
+                                                   40) == 0) { dup = 1; break; }
                                     if (!dup) {
-                                        memcpy(sRoster[got].key, keyb, 24);
+                                        memcpy(sRoster[got].key, keyb, 40);
                                         sRoster[got].str = q;
                                         sRoster[got].name = nick;  // #124
                                         sRoster[got].pd = O;       // #126
@@ -3649,10 +3655,10 @@ static uint64_t sRosterScene = 0;
         sRosterScene = scene;
         NSString *s0 = sRoster[0].name
             ?: [mem readIL2CPPString:sRoster[0].str] ?: @"-";
-        char kh[49];
-        for (int i = 0; i < 24; i++)
+        char kh[81];
+        for (int i = 0; i < 40; i++)
             snprintf(kh + i * 2, 3, "%02X", sRoster[0].key[i]);
-        kh[48] = 0;
+        kh[80] = 0;
         [self log:[NSString stringWithFormat:
             @"roster: n=%d scene=0x%llX sample=%@ key0=%s",
             got, scene, s0, kh]];
@@ -3662,10 +3668,10 @@ static uint64_t sRosterScene = 0;
 NSString *FFRosterNameForEntity(uint64_t addr) {
     if (!addr || sRosterN == 0) return nil;
     FFMemory *mem = [FFMemory shared];
-    uint8_t k[24];
-    if (![mem read:addr + 0x408 to:k size:24]) return nil;
+    uint8_t k[40];
+    if (![mem read:addr + OFF_ROSTER_KEY to:k size:40]) return nil;
     for (int i = 0; i < sRosterN; i++)
-        if (memcmp(k, sRoster[i].key, 24) == 0)
+        if (memcmp(k, sRoster[i].key, 40) == 0)
             return sRoster[i].name
                 ?: [mem readIL2CPPString:sRoster[i].str];
     return nil;
@@ -3677,10 +3683,10 @@ NSString *FFRosterNameForEntity(uint64_t addr) {
 int FFRosterDeadForEntity(uint64_t addr) {
     if (!addr || sRosterN == 0) return 0;
     FFMemory *mem = [FFMemory shared];
-    uint8_t k[24];
-    if (![mem read:addr + 0x408 to:k size:24]) return 0;
+    uint8_t k[40];
+    if (![mem read:addr + OFF_ROSTER_KEY to:k size:40]) return 0;
     for (int i = 0; i < sRosterN; i++) {
-        if (memcmp(k, sRoster[i].key, 24) != 0) continue;
+        if (memcmp(k, sRoster[i].key, 40) != 0) continue;
         if (!sRoster[i].pd) return 0;
         uint8_t d = 0;
         if (![mem read:sRoster[i].pd + 0x6C to:&d size:1]) return 0;
@@ -3692,17 +3698,17 @@ int FFRosterDeadForEntity(uint64_t addr) {
 NSString *FFRosterKeyDiag(uint64_t addr) {   // #120 one-shot key compare
     if (!addr || sRosterN == 0) return nil;
     FFMemory *mem = [FFMemory shared];
-    uint8_t k[24];
-    if (![mem read:addr + 0x408 to:k size:24]) return nil;
+    uint8_t k[40];
+    if (![mem read:addr + OFF_ROSTER_KEY to:k size:40]) return nil;
     int m = -1;
     for (int i = 0; i < sRosterN; i++)
-        if (memcmp(k, sRoster[i].key, 24) == 0) { m = i; break; }
-    char eh[49], rh[49];
-    for (int i = 0; i < 24; i++) {
+        if (memcmp(k, sRoster[i].key, 40) == 0) { m = i; break; }
+    char eh[81], rh[81];
+    for (int i = 0; i < 40; i++) {
         snprintf(eh + i * 2, 3, "%02X", k[i]);
         snprintf(rh + i * 2, 3, "%02X", sRoster[0].key[i]);
     }
-    eh[48] = rh[48] = 0;
+    eh[80] = rh[80] = 0;
     return [NSString stringWithFormat:
         @"e=0x%llX match=%d ent=%s ros0=%s", addr, m, eh, rh];
 }
@@ -3843,7 +3849,7 @@ NSString *FFRosterKeyDiag(uint64_t addr) {   // #120 one-shot key compare
 
     uint64_t rawL[3] = {0, 0, 0}, rawD148 = 0;
     if (_matchObj) {
-        const int listOffs[3] = {0x158, 0x160, 0x570};
+        const int listOffs[3] = {0x158, 0x160, 0x570};  // 0x570 is NJOAGCAJNEE[] in v1.135.2 (not List<Player>)
         int listCnt[3] = {0, 0, 0};
         for (int li = 0; li < 3; li++) {
             uint64_t listObj = 0;
@@ -3942,13 +3948,10 @@ NSString *FFRosterKeyDiag(uint64_t addr) {   // #120 one-shot key compare
             if ([self readDict:pd entries:&pe count:&pc] && pe && pc > 0 && pc <= 512) {
                 dcnt[d] = pc;
                 // #99 dump.cs JMAGGLCNGIG: 0x128/130/140/150 are
-                // Dictionary<BEADLMGGGGL, Player> — key is a 24-byte
-                // STRUCT (uint,uint,byte,byte,pad,ulong) → Entry =
-                // hash4 + pad4 + key24 + value8 = stride 40 (36 if
-                // packed). The old {16,20,24} loop only hit the value
-                // slot by coincidence → ~half the roster never became
-                // candidates (BR "quét chỉ được gần nửa"), and modes
-                // with empty roster lists had NO ESP at all.
+                // Dictionary<HMGPJFPFGNN, Player> — key is a 40-byte
+                // STRUCT (ref@0x0, uint@0x10, uint@0x14, byte@0x18,
+                // byte@0x19, ulong@0x20) → Entry = hash4 + pad4 +
+                // key40 + value8 = stride 56 (48 if packed).
                 // 0x148 is Dictionary<byte,Player> → stride 16.
                 // Correct stride FIRST so real pushes precede garbage.
                 static int sPdStride[5] = {0, 0, 0, 0, 0};   // #100 cache
@@ -3966,7 +3969,10 @@ NSString *FFRosterKeyDiag(uint64_t addr) {   // #120 one-shot key compare
                         // = stride 24 (value@16) — il2cpp-correct FIRST.
                         strides[ns++] = 24; strides[ns++] = 16; strides[ns++] = 20;
                     } else {
-                        strides[ns++] = 40; strides[ns++] = 36; strides[ns++] = 24;
+                        // #135.2: 40-byte key → Entry = hash4 + pad4 + key40 + value8
+                        // = stride 56 (48 if packed). Old strides {40,36,24,20,16}
+                        // were for 24-byte keys — keep 24 as legacy fallback.
+                        strides[ns++] = 56; strides[ns++] = 48; strides[ns++] = 24;
                         strides[ns++] = 20; strides[ns++] = 16;
                     }
                     int pBest = 0, pBestN = -1;
@@ -4007,12 +4013,12 @@ NSString *FFRosterKeyDiag(uint64_t addr) {   // #120 one-shot key compare
         }
     }
 
-    // Second entity dict: m_LReplicationEntitis @MatchGame+0xC8 — count only
+    // Second entity dict: m_LReplicationEntitis @MatchGame+0xD0 — count only
     // (values are LReplicationEntity, not Player klass — diagnostic).
     int c8cnt = 0;
     if (_matchInstance) {
         uint64_t ld = 0;
-        [mem read:_matchInstance + 0xC8 to:&ld size:8];
+        [mem read:_matchInstance + OFF_MATCH_LREPLICATION to:&ld size:8];
         if (ld >= 0x100000000ULL && ld <= 0x800000000ULL) {
             uint64_t le = 0; int32_t lc = 0;
             if ([self readDict:ld entries:&le count:&lc] && le && lc > 0 && lc <= 1000)
@@ -4106,7 +4112,7 @@ NSString *FFRosterKeyDiag(uint64_t addr) {   // #120 one-shot key compare
                         // while their transforms carry the real positions at
                         // 0x58). Gate = a real player name on a known offset.
                         uint64_t np = 0;
-                        const int nOffs[5] = {0x498, 0x490, 0x520, 0x460, 0x468};
+                        const int nOffs[5] = {0x510, 0x508, 0x598, 0x4D8, 0x4E0};
                         for (int ni = 0; ni < 5 && !wn; ni++) {
                             if ([mem read:entity + (uint64_t)nOffs[ni] to:&np size:8] &&
                                 np > 0x100000000ULL && np < 0x800000000ULL) {
@@ -4147,7 +4153,7 @@ NSString *FFRosterKeyDiag(uint64_t addr) {   // #120 one-shot key compare
             [mem readU8:entity + OFF_ENTITY_RECYCLE to:&recycle];
             if (recycle) { recycled++; continue; }
             if (!fromWorld) {
-                // attr@0x768 is a Player field — meaningless on world klasses
+                // attr@0x7E8 is a Player field — meaningless on world klasses
                 uint64_t attr = 0;
                 [mem read:entity + OFF_PLAYER_ATTR to:&attr size:8];
                 if (attr < 0x100000000ULL || attr > 0x800000000ULL) { noAttr++; continue; }
@@ -4198,7 +4204,7 @@ NSString *FFRosterKeyDiag(uint64_t addr) {   // #120 one-shot key compare
                 // #111: profile+Region validity, GameObject.name chain
                 // (m_GameObject@0x10 → m_Name probe), raw ptrs when a
                 // string read fails (shows WHERE badptr points), and the
-                // remaining Player string fields (460/468/11D8/2430).
+                // remaining Player string fields (4D8/4E0/11E8).
                 uint64_t prof2 = 0, pn2 = 0;
                 NSString *psv = @"(noptr)";
                 if ([mem read:entity + OFF_PLAYER_PROFILE to:&prof2 size:8] &&
@@ -4217,10 +4223,10 @@ NSString *FFRosterKeyDiag(uint64_t addr) {   // #120 one-shot key compare
                 }
                 [dg appendFormat:@" prof=%@", psv];
                 // #113: probe Player's OWN GameObject fields (dump-verified
-                // 0x308/0x390/0x3A0) — entity+0x10 = m_CachedPtr (native);
+                // 0x328/0x358/0x380) — entity+0x10 = m_CachedPtr (native);
                 // the old `go=(nonm)` never tested the real GO chain.
                 NSString *gsv = @"(nogo)";
-                static const int goO[3] = {0x308, 0x390, 0x3A0};
+                static const int goO[3] = {0x328, 0x358, 0x380};
                 for (int g = 0; g < 3; g++) {
                     uint64_t go2 = 0;
                     if (![mem read:entity + (uint64_t)goO[g] to:&go2 size:8])
@@ -4246,8 +4252,8 @@ NSString *FFRosterKeyDiag(uint64_t addr) {   // #120 one-shot key compare
                     if (![gsv isEqualToString:@"(nonm)"]) break;   // name found
                 }
                 [dg appendFormat:@" go=%@", gsv];
-                for (int i = 0; i < 7; i++) {
-                    static const int co[7] = {0x498, 0x490, 0x520, 0x460, 0x468, 0x11D8, 0x2430};
+                for (int i = 0; i < 6; i++) {
+                    static const int co[6] = {0x510, 0x508, 0x598, 0x4D8, 0x4E0, 0x11E8};
                     uint64_t np2 = 0; NSString *sv = @"(nil)";
                     if ([mem read:entity + (uint64_t)co[i] to:&np2 size:8] &&
                         np2 > 0x100000000ULL && np2 < 0x800000000ULL) {
@@ -4366,7 +4372,7 @@ NSString *FFRosterKeyDiag(uint64_t addr) {   // #120 one-shot key compare
             }
             continue;
         }
-        // #111: the old "+0x498 failed string validation → not a player"
+        // #111: the old "+0x510 failed string validation → not a player"
         // gate is GONE — names are blank by design (#109/#110 junk guard)
         // and klass+transform+attr already prove the entity. Culling on
         // name emptied the final list (log: name=7 → 0 boxes everywhere).

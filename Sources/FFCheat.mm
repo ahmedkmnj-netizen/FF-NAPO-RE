@@ -448,14 +448,14 @@ static NSData *FFSilentWAVData(void) {
             return;
         }
 
-        // #129 bone mapping probe (rate-limited inside) — verifies the
-        // 0x6D0/0x6E0/0x6D8 head/chest/neck heights on the live body.
+        // #129 bone mapping probe (rate-limited inside). STALE v1.135.2 —
+        // bones are unresolvable; this only logs the 0x718-0x768 node scan.
         [reader boneMapDiag:best];
 
-        // #129 REAL BONES: refresh the target's bone cache at 5 Hz
-        // (aimTick 60 Hz / 12) and re-base by the live worldPos delta
-        // every tick — anatomically exact head/neck/chest with no extra
-        // reads per frame. Fallback = the old approx offsets.
+        // #129 REAL BONES (STALE v1.135.2 — always unresolved): refresh
+        // the target's bone cache at 5 Hz and re-base by the live
+        // worldPos delta every tick. Falls back to the old approx
+        // offsets (the approx path is the v1.135.2 reality).
         static uint64_t sBoneAddr = 0;
         static int sBonePhase = 0;
         if (best.address != sBoneAddr || (sBonePhase++ % 12) == 0) {
