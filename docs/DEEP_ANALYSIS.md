@@ -562,3 +562,85 @@ aim vẫn là aimlock/always-on.
 - Fix 3 (bonus, from log): pose-hold (1.5 s) cũng bị reject khi eye stale.
 
 **Notable:** hip góc center gate nay reject pose stale, fallback đúng eye; scope/hip behavior theo #142 giữ nguyên.
+
+### 7.11. Offset update to v1.135.2 (2026-12-15) — #144
+**Scope:** rewrite `Sources/FFOffsets.h` for the v1.135.2 dump
+(/tmp/new_extract, metadata v31.1). ESP/aimbot functionality NOT
+device-verified on this build — all reads below were verified against
+the dump's field layout only.
+
+**CRITICAL: several old offsets no longer point at the right fields.**
+The most dangerous was `UIInGameScene+0x758` (old m_FireController) —
+the new dump puts `m_AuxfireCtrl` there, and `+0x8D8` now holds an
+`UIHudPanelDynamic` Transform (old m_SightCtrl). Reading fire/ADS off
+those addresses would silently mis-detect triggers. Fixed to
+`0x7A8`/`0x938`/`0x790` (+ `IsButtonDown 0xAA`, `m_bSighting 0xC0`,
+`m_IsFiring 0x1AA`).
+
+**MatchGame dicts moved:** `m_ReplicationEntitis 0xC0→0xC8`,
+`m_LReplicationEntitis 0xC8→0xD0`, `m_CameraControllerManager 0xD8→0xE0`
+(verified in the new dump). `m_Match 0x90` unchanged; `HGLGCJPLLHH`
+(was JMAGGLCNGIG) keeps `m_Player` at `+0xD8`.
+
+**UIInGameScene / HUD (all verified against new dump):**
+`m_PlayerNames 0x2A0→0x2D0` (+0x2D8/0x2E0 for RoomOBFree/EnemyNames);
+`m_CrossHairCtrl 0x740→0x790`, `m_FireController 0x758→0x7A8`,
+`m_SightCtrl 0x8D8→0x938`;
+`UIHudButtonBaseController.IsButtonDown 0xA2→0xAA`;
+`UIHudFireController.m_View 0xB0→0xB8`, `m_HasRegistedButton→0xC0`,
+`m_DefaultPos 0xBC→0xC4`;
+`UIHudSightController.m_bSighting 0xB8→0xC0`, `weaponID 0xC0→0xC8`,
+`m_PendingHideAfterSightClose 0xC4→0xCC`;
+`UIHudCrosshairsController.m_IsFiring 0x18A→0x1AA`,
+`m_CurAimType 0x15C→0x17C`;
+`UIOBPlayerNamePlateBaseController.m_PlayerData 0xC8→0xD0`;
+`UIBaseScene.Instance statics +0x10→+0x20` (instance field, not
+Instance itself).
+
+**MatchGame/UIModel/GameFacade statics:** `GameFacade.m_UIModelMatch`
+static `0x318→0x320` (verified); `UIModelMatch.m_PlayerDataList`
+unchanged `@0x1F0`; `UIBaseScene.Instance statics 0x10→0x20`.
+
+**Player fields (verified in new dump; OLD VALUES STALE):**
+- `OriginalNickName 0x498→0x510`, `ELAEOPJOCGD 0x490→0x508` (fallback)
+- `<LJDLHECNAFP><>0x520→0x598` (UNVERIFIED — only +0x78 arithmetic)
+- `<MJNNBGIKMHG><>0x468→0x4E0`, `<JEJDLLGJOKH><>0x460→0x4D8`
+- `<AFLEJMDADNE><>0x440→0x4B8` (roster key struct itself is a different type)
+- `MainCameraTransform 0x3E8→0x460`
+- `TeamModeID 0x434→0x4AC`, `TeamColorStr 0x818→0x898`, `Speed 0x560→0x5D8`
+- `IsClientBot 0x4A0→0x518`, `IsKnockedDownBleed 0x1258→0x13C8`
+- `PlayerAttributes 0x768→0x7E8` (HP@0xE4/0xE8 UNCHANGED — verified)
+- `m_CurrentAimRotation 0x1A8C→0x1C94`, `m_CurrentRotateDirection 0x20A4→0x24EC`
+- `CallSetAimRotationCount 0x810→0x890`
+- `BaseProfileInfo 0x24D0→0x2930` (PlayerNetwork.HGIMJIOODHC; NickName@0x28 unchanged)
+
+**Roster keys:** `PlayerData.id` (HMGPJFPFGNN) struct grew from 24 to
+40 bytes (`ref@0x0, uint@0x10, uint@0x14, byte@0x18, byte@0x19,
+ulong@0x20`) — key reads in `FFGameReader.mm` now use offset 0x480
+(was 0x408) with 40-byte buffers. Dictionary entries in match object
+(0x128/0x130/0x140/0x150) are now stride 56 (48 packed) — scan loop
+updated. `PlayerData.player` unchanged @0x100; `isDead` unchanged @0x6C.
+
+**GameObject name fallback fields (new dump):**
+`EEFMMCLGEPM @0x328`, `EMOINDFBEDA @0x358`, `JIGBACJPILF @0x380` —
+all renamed/moved; OLD offsets {0x308,0x390,0x3A0} retire.
+`OCFNFFIFPDC @0x2430` is a GameObject (not a string) — REMOVED from
+the string fallback lists; `INBCKKKALDJ @0x11E8` is the closest
+replacement. 0x418 (EHDHNDKJPMO, unidentified) skipped.
+
+**Bones — STALE (explicitly unverified):** The 10 ITransformNode fields
+moved from `0x6B0..0x6F8` to `0x718..0x768`. Field semantics are
+UNKNOWN in v1.135.2 — no static name matches head/chest/neck, and
+label-sharing semantics (if any) are unverified. `refreshBones` /
+`boneMapDiag` updated to the new range; approx fallback retained.
+Bone-precise aimbot is UNSUPPORTED on this build — ESP boxes/HP/
+name/fire-trigger paths UNAFFECTED.
+
+**CALLERS updated:** `FFGameReader.mm` (dicts, nameplate, roster key,
+fire state, stats prints), `FFGame.mm` (name fallbacks, attr offset,
+entity-dict layout), `FFGameReader.h`/`FFGame.h`/`FFCheat.mm` (comments),
+`auto_offset.py` (defaults/version stamped; script now notes it is
+SUPERSEDED by the hand-written FFOffsets.h).
+
+**Verification:** compile/CI to be watched after push. ESP/aimbot
+NOT device-verified on v1.135.2.

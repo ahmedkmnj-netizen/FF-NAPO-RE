@@ -65,7 +65,7 @@ cd ff && zip -r ../output.ipa Payload
 ## Offsets
 
 ```bash
-python3 auto_offset.py dump.cs -o Sources/FFOffsets.h --version 1.133.0
+python3 auto_offset.py dump.cs -o Sources/FFOffsets.h --version 1.135.2
 ```
 
 ## Lỗi đã sửa (bản hiện tại)
