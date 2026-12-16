@@ -1914,16 +1914,19 @@ static BOOL FFVPish(const float *m) {
             return (tl < 1e12f);
         }
         float w = m[3] * lx + m[7] * ly + m[11] * lz + m[15];
-        // #150: local head at/behind the camera (lying down, TPS point-blank)
-        // cannot feed a 35% center gate — fall through to the multi-point agreement.
+        // #150/#151: the local head at/behind the camera (lying down,
+        // prone), or off-center (hard aim at a low target) must NOT hard-
+        // reject — fall through to the multi-point agreement check below,
+        // which is the real "matrix is trustworthy" test. Only reject when
+        // the local head projection is wildly off-screen — not a viable head.
         if (w >= 0.5f) {
             float sx = _screenW * 0.5f +
                        (m[0]*lx + m[4]*ly + m[8]*lz + m[12]) / w * (_screenW * 0.5f);
             float sy = _screenH * 0.5f -
                        (m[1]*lx + m[5]*ly + m[9]*lz + m[13]) / w * (_screenH * 0.5f);
-            if (!(isfinite(sx) && isfinite(sy) &&
-                  fabsf(sx - _screenW * 0.5f) < _screenW * 0.35f &&
-                  fabsf(sy - _screenH * 0.5f) < _screenH * 0.35f))
+            if (!isfinite(sx) || !isfinite(sy) ||
+                fabsf(sx - _screenW * 0.5f) >= _screenW * 1.5f ||
+                fabsf(sy - _screenH * 0.5f) >= _screenH * 1.5f)
                 return NO;
         }
         // #102: a wrong/secondary camera STILL frames the local player
@@ -2103,16 +2106,19 @@ static BOOL FFVPish(const float *m) {
             return (tl < 1e12f);
         }
         float w = m[3] * lx + m[7] * ly + m[11] * lz + m[15];
-        // #150: local head at/behind the camera (lying down, TPS point-blank)
-        // cannot feed a 35% center gate — fall through to the multi-point agreement.
+        // #150/#151: the local head at/behind the camera (lying down,
+        // prone), or off-center (hard aim at a low target) must NOT hard-
+        // reject — fall through to the multi-point agreement check below,
+        // which is the real "matrix is trustworthy" test. Only reject when
+        // the local head projection is wildly off-screen — not a viable head.
         if (w >= 0.5f) {
             float sx = _screenW * 0.5f +
                        (m[0]*lx + m[4]*ly + m[8]*lz + m[12]) / w * (_screenW * 0.5f);
             float sy = _screenH * 0.5f -
                        (m[1]*lx + m[5]*ly + m[9]*lz + m[13]) / w * (_screenH * 0.5f);
-            if (!(isfinite(sx) && isfinite(sy) &&
-                  fabsf(sx - _screenW * 0.5f) < _screenW * 0.35f &&
-                  fabsf(sy - _screenH * 0.5f) < _screenH * 0.35f))
+            if (!isfinite(sx) || !isfinite(sy) ||
+                fabsf(sx - _screenW * 0.5f) >= _screenW * 1.5f ||
+                fabsf(sy - _screenH * 0.5f) >= _screenH * 1.5f)
                 return NO;
         }
         int tot = 0, good = 0;
@@ -2419,12 +2425,17 @@ static BOOL FFVPish(const float *m) {
                        fabsf(sx - _screenW*0.5f) < _screenW*cx &&
                        fabsf(sy - _screenH*0.5f) < _screenH*cx;
             }
-            // #150 prone/close-camera: the local head at ~0 m depth (or
-            // behind the camera — prone/lying down, head at the camera)
-            // cannot feed a 35%-center gate — fall through to the
-            // multi-point agreement check instead of hard-rejecting the
-            // correct matrix (this is what blanked ESP while prone).
-            if (!good && w < 0.5f) good = YES;
+            // #151: the 35% center-gate (and even w<0.5) must NOT hard-reject
+            // the matrix. The local head's projection can legitimately be
+            // off-center (hard aim down at a low target, crouch/prone pose
+            // with the camera rolled, TPS swing — anything where the head is
+            // not centered), and w<0.5 (head behind/at the camera) is a
+            // KNOWN-GOOD case (lying down, prone) — not a bug. In all of
+            // these cases fall through to the multi-point agreement check
+            // below (the same 50% threshold probeVP uses), which is the real
+            // "matrix is trustworthy" test, instead of hard-rejecting into a
+            // lookAt fallback that flickers ESP off screen.
+            if (!good) good = YES;
         }
     }
     if (good && !scoped) {
