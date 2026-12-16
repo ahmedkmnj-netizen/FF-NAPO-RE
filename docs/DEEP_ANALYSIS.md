@@ -698,8 +698,19 @@ NOT device-verified on v1.135.2.
 
 **Not changed (intentionally):**
 - `adsEdgeTick` "no swap → keep everything" (telemetry flaps phải không reset VP).
-- Scope ESP vẫn hip-fire (per #141): boxes không zoom khi scope dù scope đúng focal.
 - Bones: semantics unknown → không gom mốc 0x718-0x768 sang head/chest/neck.
+
+**Follow-up #145b — ESP tracks TRUE scope zoom (user decision):**
+- The shipping #141 hip-only behavior (boxes did NOT zoom under scope) was
+  REVERSED by the user. Now: `effectiveZoom()` returns `_adsZ` (real
+  magnification); `scopedViewActive()` = `_adsZ > 1.02f`; `project()`
+  applies `zs = _adsZ` in the lookAt fallback (VP path already rendered
+  the true scope view once #145 fixed FFVPish); `aimRadiusPxForFov()`
+  and the FFOverlay FOV circle both scale by `_adsZ`; anti-flicker
+  sticky tightening returns to 1.04x under scope.
+- Box size/orientation during scope = what the user sees through the
+  scope (VP path: matrix renders exactly the scoped framing; lookAt
+  fallback path: same angular cone × zs).
 
 **Verification:** CI green expected (NAPOESP run after push). Device re-verify
 pending (user: ESP blanks + aim err=160° should disappear; 1-2 s holdover window

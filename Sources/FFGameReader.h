@@ -27,11 +27,10 @@
 - (void)refreshFrame:(NSArray<FFPlayer *> *)players;
 
 // --- scoped (ADS) view helpers -------------------------------------
-// #135: the projection focal CHANGES when the scope opens. Keeping a
-// separate scoped tan-half-angle lets project() reproduce the zoom
-// instead of squeezing every box toward the screen centre.
+// #135/#144: the projection focal CHANGES when the scope opens.
+// ESP tracks the TRUE scope magnification — boxes scale by _adsZ.
 - (float)effectiveZoom;                 // 1 = hip-fire, >1 = scope magnification
-- (BOOL)scopedViewActive;               // #141: always NO (hip ESP)
+- (BOOL)scopedViewActive;               // YES while scoped (|adsZ|>1.02)
 - (BOOL)adsActive;                    // ADS/scope flag
 // World-space look direction derived from the validated VP matrix
 // (negated row 3). Used to self-calibrate the aim-quaternion convention.

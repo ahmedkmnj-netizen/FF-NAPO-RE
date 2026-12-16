@@ -1745,13 +1745,11 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     float tanHalf = (_tanH > 0.35f && _tanH < 0.85f) ? _tanH
                     : tanf(65.f * 3.14159265f / 360.f);
     float aspect = _screenW / _screenH;
-    float ndcX = (x / z) / (tanHalf * aspect);
-    float ndcY = (y / z) / tanHalf;
-    // #141: NO zoom/shrink during scope — the ESP stays hip-fire even
-    // while the scope is open (the user wants no zoom/shrink at all).
-    float zs = 1.f;
-    // #135: kept for reference (hip path); the scope magnification is
-    // intentionally NOT applied to the ESP projection.
+    // #144/#135: apply the scoped magnification in the lookAt fallback
+    // too (the VP path already renders the true scope view via its
+    // matrix; when VP is dead/stale, zoomed boxes must still MATCH the
+    // real scope framing, which is what the user wants).
+    float zs = (_adsZ > 1.02f) ? _adsZ : 1.f;
     float ndcXs = ndcX * zs, ndcYs = ndcY * zs;
     if (ndcXs < -3.f || ndcXs > 3.f || ndcYs < -3.f || ndcYs > 3.f) {
         _projWhy = 8;
@@ -2413,13 +2411,20 @@ static BOOL FFVPish(const float *m) {
     return [self project:p];   // lookAt fallback (sets why on fail)
 }
 
-// ---- #135 scoped-view helpers --------------------------------------
-- (float)effectiveZoom { return 1.f; }  // #141 no scope zoom in ESP
+// ---- #135/#144 scoped-view helpers -----------------------------------
+- (float)effectiveZoom {
+    // #135: the scoped view magnification. The aim FOV cone and the
+    // overlay circle must scale by the same number the view shows, so
+    // "Z" in logs matches the real magnification (1 = hip-fire).
+    return (_adsZ > 1.f) ? _adsZ : 1.f;
+}
 
 - (BOOL)scopedViewActive {
-    // #141: ESP stays hip-fire while the scope is open — the scoped
-    // anti-flicker tightening (1.04f) no longer applies either.
-    return NO;
+    // #144: ESP tracks the TRUE scope magnification — project()/FOV
+    // circle/aim cone scale by _adsZ, and the scoped anti-flicker
+    // tightening (1.04x lock) applies. Restored from #141's hip-only
+    // no-zoom behavior.
+    return (_adsZ > 1.02f);
 }
 
 // ADS flag (scope/aim state) — for logic that must know the scope is
@@ -2445,10 +2450,13 @@ static BOOL FFVPish(const float *m) {
 // number or the aimbot fires outside the drawn circle.
 - (float)aimRadiusPxForFov:(float)fovDeg width:(float)w height:(float)h {
     float shortSide = MIN(w, h);
-    float r = MAX(fovDeg, 1.f) * shortSide / 90.f;
-    // #141: no scope-zoom magnification — the cone stays hip-fire even
-    // while scoped (the user wants no zoom/shrink at all).
-    float cap = shortSide * 0.48f;
+    // #144: the cone angle is the same whether hip-fire or scoped, but
+    // at scope the same angle covers zs× more pixels — the lock radius
+    // drawn by FFOverlay and the lock test here must use the same
+    // number (#135). Magnify by _adsZ and scale the cap proportionally.
+    float zs = (_adsZ > 1.f) ? _adsZ : 1.f;
+    float r = MAX(fovDeg, 1.f) * shortSide / 90.f * zs;
+    float cap = shortSide * 0.48f * zs;
     if (r > cap) r = cap;
     return r;
 }
