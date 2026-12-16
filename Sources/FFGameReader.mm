@@ -1684,9 +1684,18 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
                 centerOK = isfinite(sx) && isfinite(sy) &&
                     fabsf(sx - sw) < sw * 0.35f &&
                     fabsf(sy - sh) < sh * 0.35f;
+            } else if (lz > 0.f) {
+                // #152: the head is at/behind the camera (lying down,
+                // prone, close TPS) — the 35% center gate is impossible.
+                // Trust the pose (the pose-walk is already validated via
+                // poseUsable + the 25° quat guard above); the gate only
+                // exists to reject wrong-quat windows when the head is clearly
+                // in front of the camera. Falling back to the axis eye here
+                // is what blanked ESP entirely while the player is prone.
+                centerOK = YES;
             }
         }
-        if (!centerOK) { usePose = NO; _projWhy = 7; }
+        if (!centerOK && lz >= 0.5f) { usePose = NO; _projWhy = 7; }
     }
     if (!usePose) {
     // Fallback: aim-quat forward (#127). Targeting the local HEAD made
