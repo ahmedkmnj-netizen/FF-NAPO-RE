@@ -94,7 +94,9 @@
 // (portrait NAPO view = 414x736, FF landscape view = 736x414).
 - (void)setScreenW:(float)w h:(float)h;
 
-// #112: fill/refresh the roster nickname map (nameplate → PlayerData)
+// #112: fill/refresh the roster nickname map (nameplate → PlayerData).
+// Reads the shared sUIBKlass (fire path sets it via async classScan);
+// never scans synchronously on the scan queue (#148).
 - (void)rosterEnsure;
 
 @end
