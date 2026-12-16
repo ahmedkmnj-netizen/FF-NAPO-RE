@@ -3938,6 +3938,17 @@ NSString *FFRosterKeyDiag(uint64_t addr) {   // #120 one-shot key compare
             }
             if (eBestN > 0) { esCommit = eBest; sEntStride = eBest; }
         }
+        if (esCommit <= 0) {
+            // #149: the entity dict yielded no in-range value for ANY
+            // stride — log once per match so the failure mode is visible
+            // in the next device log (was silent: nEnt=0 → roster empty).
+            static BOOL sEntDiag = NO;
+            if (!sEntDiag) {
+                sEntDiag = YES;
+                [self log:[NSString stringWithFormat:
+                    @"entDict: no in-range value for strides {24,16,20} (count=%d) — entity dict unusable", count]];
+            }
+        }
         if (esCommit > 0) {
             for (int i = 0; i < count; i++) {
                 uint64_t pl = 0;
