@@ -1667,12 +1667,13 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
             if (acosf(d2) * 57.2958f > 25.f) { usePose = NO; _projWhy = 7; }
         }
         BOOL centerOK = NO;
+        float lz = 0.f;
         {
             float headY = (_camEyeY > 0.f ? _camEyeY : (_localPos[1] + 1.6f));
             // (head − eye)·f — the local head's depth in camera space.
-            float lz = (_localPos[0] - eye.x) * f.x +
-                       (headY - eye.y) * f.y +
-                       (_localPos[2] - eye.z) * f.z;
+            lz = (_localPos[0] - eye.x) * f.x +
+                 (headY - eye.y) * f.y +
+                 (_localPos[2] - eye.z) * f.z;
             if (lz >= 0.5f) {
                 float sw = _screenW * 0.5f, sh = _screenH * 0.5f;
                 float sx = sw + ((_localPos[0] - eye.x) * sv.x +
