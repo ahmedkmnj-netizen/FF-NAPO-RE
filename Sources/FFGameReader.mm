@@ -1745,6 +1745,8 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     float tanHalf = (_tanH > 0.35f && _tanH < 0.85f) ? _tanH
                     : tanf(65.f * 3.14159265f / 360.f);
     float aspect = _screenW / _screenH;
+    float ndcX = (x / z) / (tanHalf * aspect);
+    float ndcY = (y / z) / tanHalf;
     // #144/#135: apply the scoped magnification in the lookAt fallback
     // too (the VP path already renders the true scope view via its
     // matrix; when VP is dead/stale, zoomed boxes must still MATCH the
