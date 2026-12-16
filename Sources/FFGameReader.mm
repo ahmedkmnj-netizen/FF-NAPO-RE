@@ -2358,7 +2358,12 @@ static BOOL FFVPish(const float *m) {
     if (_vpStaleAt == 0) _vpStaleAt = now;
     // #132 never blacklist mid-scope — matrix-vs-lookAt agreement
     // legitimately fails while FOV changes; keep the lookAt path.
-    else if (now - _vpStaleAt > 2.0 && !_adsActive) {
+    // #146: a thin roster (lobby/startup, 0-1 players) is a vacuous
+    // "all boxes invalid" condition — dropping the VP there just
+    // blacklists a matrix that may be the right one (and the ESP has
+    // nothing to validate against anyway). Keep the matrix alive.
+    NSArray *players = [FFGame shared].players;
+    if (now - _vpStaleAt > 2.0 && !_adsActive && players.count >= 2) {
         _vpStaleAt = 0;
         [self dropVP];
     }

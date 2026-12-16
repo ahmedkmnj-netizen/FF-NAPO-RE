@@ -715,3 +715,19 @@ NOT device-verified on v1.135.2.
 **Verification:** CI green expected (NAPOESP run after push). Device re-verify
 pending (user: ESP blanks + aim err=160° should disappear; 1-2 s holdover window
 after each burst).
+
+### 7.13. Lobby/startup ESP noise — VP drop guard (2026-12-16) — #146
+**Symptom (log):** at app start (before a match loads) the ESP showed
+`VP dropped (all boxes invalid 2s) → lookAt fallback` + `VP probe: no usable
+matrix yet` — and the fire/ADS klass stayed 0 for ~20 s (`fireDiag: klass=0
+(classScan retrying 2s)`).
+**Root cause:** with 0-1 players to validate, the 2 s "all boxes invalid"
+drop condition is vacuous — the VP matrix (already probed/valid) was
+blacklisted anyway, then dropped, forcing lookAt fallback + re-probe
+without any players to validate against.
+**Fix:** in `beginFrameVP`, only run the dropVP path when
+`[FFGame shared].players.count >= 2`. Thin roster → keep the matrix; the ESP
+has nothing to draw anyway. Fire/ADS klass 0 (none) is a startup condition,
+not a bug — left unchanged.
+**Not changed:** ADS/fire resolution is left to its existing 8 s classScan
+retry; nothing about it should be specialized at startup.
