@@ -65,7 +65,15 @@ cd ff && zip -r ../output.ipa Payload
 ## Offsets
 
 ```bash
-python3 auto_offset.py dump.cs -o Sources/FFOffsets.h --version 1.135.2
+# Sources/FFOffsets.h is hand-written for v1.135.2 — DO NOT re-run
+# auto_offset.py; it is SUPERSEDED (renamed field names no longer match
+# its regexes) and would write stale values.
+# Manual regeneration workflow (per dump chain):
+#   1. git clone sharpdude/il2cppdumper; build; dump global-metadata.dat
+#   2. fetch the new build's dump.cs
+#   3. diff class layouts vs the previous build
+#   4. hand-edit Sources/FFOffsets.h for the changed fields
+#   5. commit + CI build + device-verify
 ```
 
 ## Lỗi đã sửa (bản hiện tại)
