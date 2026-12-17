@@ -17,7 +17,9 @@ NAPOESP_FILES = \
     Sources/FFTouch.mm \
     Sources/FFMenu.mm \
     Sources/FFConfig.mm \
-    Sources/FFAntiDetect.mm
+    Sources/FFAntiDetect.mm \
+    Sources/FFBone.mm \
+    Sources/FFAimMath.c
 
 NAPOESP_CFLAGS = -fobjc-arc -Wno-deprecated-declarations -Wno-unused-variable -Wno-unused-function
 NAPOESP_FRAMEWORKS = Foundation UIKit CoreGraphics CoreText QuartzCore IOKit CoreLocation
