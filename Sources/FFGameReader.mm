@@ -2251,14 +2251,25 @@ static BOOL FFVPish(const float *m) {
     }
 
     // ---- ADS/edge tracking (cheap: ~10 Hz) ----
+    // #152: raw ADS edges are CONFIRMED only after the flag holds stable
+    // for ~120 ms. The raw flag flaps on every recoil/semi-auto shot, and
+    // the old code dispatched the zoom-latch / camera-swap reset on every
+    // unconfirmed flap (30+ "edges" per session, 0 swaps — the latch
+    // noise the user saw, and the flash of hip-size ESP at scope open).
     int adsNow = _adsActive ? 1 : 0;
     static int sAdsTick = 0;
     if ((sAdsTick++ % 6) == 0) [self readFireState:&adsNow];
-    if ((adsNow ? YES : NO) != _adsActive) {
-        int adsOld = _adsActive ? 1 : 0;
-        _adsActive = adsNow ? YES : NO;
-        _scopeEdges++;
-        _vpHipM5 = 0;
+    {
+        static int sAdsRawVal = -1;
+        static CFAbsoluteTime sAdsRawSince = 0;
+        int want = adsNow ? 1 : 0;
+        if (want != sAdsRawVal) { sAdsRawVal = want; sAdsRawSince = CFAbsoluteTimeGetCurrent(); }
+        if (want != (_adsActive ? 1 : 0) &&
+            (CFAbsoluteTimeGetCurrent() - sAdsRawSince) >= 0.12f) {
+            int adsOld = _adsActive ? 1 : 0;
+            _adsActive = (want == 1);
+            _scopeEdges++;
+            _vpHipM5 = 0;
         if (_adsActive) {
             // scope OPENING — seed the latch from the persistent last
             // scoped zoom (if any) so the zoom never collapses in the
@@ -2272,7 +2283,7 @@ static BOOL FFVPish(const float *m) {
                 _scopeZoomHold = _lastScopedZoom;
                 _scopeLatchAt = now;
             }
-            [self adsEdgeTick];
+            [self adsEdgeTick:YES];
         } else {
             // scope CLOSED — release the zoom latch so the hip band
             // re-measures; keep the (valid) matrix alone. No forced
@@ -2282,9 +2293,10 @@ static BOOL FFVPish(const float *m) {
             _vpStaleAt = 0;
             _vpStale = NO;
         }
-        [self log:[NSString stringWithFormat:
-            @"ads edge: %d → %d (vpOK=%d stale=%d; matrix left to per-frame validation)",
-            adsOld, _adsActive ? 1 : 0, _vpOK ? 1 : 0, _vpStale ? 1 : 0]];
+            [self log:[NSString stringWithFormat:
+                @"ads edge: %d → %d (vpOK=%d stale=%d; matrix left to per-frame validation)",
+                adsOld, _adsActive ? 1 : 0, _vpOK ? 1 : 0, _vpStale ? 1 : 0]];
+        }
     }
 
     // ---- lazy probe, shortened throttle ----
@@ -2295,14 +2307,20 @@ static BOOL FFVPish(const float *m) {
                 [self probeVP];
         }
         if (!_vpOK) {
-            // Probe gap — NO matrix is alive, so the zoom must not be
-            // pinned to a latched value from a dead matrix: hold zoom
-            // at 1.0 (hip) so the lookAt fallback keeps boxes on screen.
+            // #152: probe gap — NO matrix is alive. When a scope zoom
+            // latch is alive (just-opened scope / camera swap), KEEP the
+            // latched zoom instead of collapsing to hip: the scoped
+            // matrix re-validates within the next few frames, and the
+            // hip-collapse flash is exactly the "ESP during scope
+            // momentarily mis-sizes" the user reports. When hip-fire or
+            // fully idle, hold zoom at 1.0 (lookAt fallback).
             _scopeFocalLive = NO;
             float holdZ = 1.f;
+            BOOL scopeLatched = (_adsActive || (now - _scopeLatchAt) < 2.5f);
+            if (scopeLatched && _scopeZoomHold > 1.02f) holdZ = _scopeZoomHold;
             if (_adsZ > 1.004f) _adsZ += (holdZ - _adsZ) * 0.22f;
-            else                _adsZ = 1.f;
-            if (fabsf(_adsZ - 1.f) < 0.004f) _adsZ = 1.f;
+            else _adsZ = 1.f;
+            if (fabsf(_adsZ - 1.f) < 0.004f && holdZ <= 1.02f) _adsZ = 1.f;
             return;
         }
     }
@@ -2313,14 +2331,15 @@ static BOOL FFVPish(const float *m) {
         if (![mem readFloat:_vpNat + _vpOff + (uint64_t)i * 4 to:&m[i]]) { ok = NO; break; }
     }
     if (!ok) {
-        // transient read fail → same zoom treatment as the probe-gap branch:
-        // no matrix is trusted, ease back to hip instead of holding a
-        // latched value.
+        // #152: transient read fail → same zoom treatment as the probe-gap
+        // branch (scoped keeps the latched zoom, not hip).
         _scopeFocalLive = NO;
         float holdZ = 1.f;
+        BOOL scopeLatched = (_adsActive || (now - _scopeLatchAt) < 2.5f);
+        if (scopeLatched && _scopeZoomHold > 1.02f) holdZ = _scopeZoomHold;
         if (_adsZ > 1.004f) _adsZ += (holdZ - _adsZ) * 0.22f;
-        else                _adsZ = 1.f;
-        if (fabsf(_adsZ - 1.f) < 0.004f) _adsZ = 1.f;
+        else _adsZ = 1.f;
+        if (fabsf(_adsZ - 1.f) < 0.004f && holdZ <= 1.02f) _adsZ = 1.f;
         return;
     }
     // ---- focal tracking ----
@@ -2491,7 +2510,12 @@ static BOOL FFVPish(const float *m) {
     // blacklists a matrix that may be the right one (and the ESP has
     // nothing to validate against anyway). Keep the matrix alive.
     NSArray *players = [FFGame shared].players;
-    if (now - _vpStaleAt > 2.0 && !_adsActive && players.count >= 2) {
+    // #152: never drop the VP while a scope zoom latch is alive — dropping
+    // it on the open edge was producing the 0x100→dropped→lookAt→0x30C
+    // re-accept cycles in the log. The lookAt fallback alone keeps the
+    // boxes on screen; the latch stays alive through the swap window.
+    BOOL zoomLatched = (_adsActive || (now - _scopeLatchAt) < 2.5f);
+    if (now - _vpStaleAt > 2.0 && !zoomLatched && players.count >= 2) {
         _vpStaleAt = 0;
         [self dropVP];
     }
@@ -2775,7 +2799,7 @@ static _Atomic(uint64_t) sUIBKlass = 0;
 // ("bật scope esp bị lock ở lúc chưa bật scope ... xoay tầm nhìn trong
 // scope bị lệch"). Re-walk mgr→controllers→transform on every
 // aim/ADS edge; on change, reset VP so the matrix re-probes (0.5 s).
-- (void)adsEdgeTick {
+- (void)adsEdgeTick:(BOOL)bypassConfirm {
     static int sLastAds = -1;
     // #132 telemetry: count flips and whether the camera transform really
     // swaps with them. A flip WITHOUT a transform change is telemetry,
@@ -2785,6 +2809,21 @@ static _Atomic(uint64_t) sUIBKlass = 0;
     static CFAbsoluteTime sUnchgAt = 0;
     int ads = 0;
     [self readFireState:&ads];
+    if (!bypassConfirm) {
+        // #152: raw flag flaps during semi-auto fire / recoil (32+ no-op
+        // edges per session). Confirm stability first — at most one real
+        // edge per 120 ms STABLE window. Raw value changes reset the window.
+        static int sConfirmRaw = -1;
+        static CFAbsoluteTime sConfirmAt = 0;
+        if (ads != sConfirmRaw) {
+            sConfirmRaw = ads;
+            sConfirmAt = CFAbsoluteTimeGetCurrent();
+            if (ads == sLastAds) return;   // raw differs but the CONFIRMED
+                                           // state is unchanged — nothing to do.
+        }
+        if (ads == sLastAds) return;
+        if (CFAbsoluteTimeGetCurrent() - sConfirmAt < 0.12f) return;
+    }
     if (ads == sLastAds) return;
     BOOL first = (sLastAds < 0);
     sLastAds = ads;
@@ -2860,6 +2899,7 @@ static _Atomic(uint64_t) sUIBKlass = 0;
     _scopeLogAt10s = (int64_t)(CFAbsoluteTimeGetCurrent() * 10.f);
     [self scopeDiag];
 }
+
 
 // #129 resolve + refresh the aim target's bone cache. Transform ptrs
 // are cached on FFPlayer (tr: 0=unresolved, 1=miss); world pos is
@@ -3095,7 +3135,7 @@ int FFRosterDeadForEntity(uint64_t addr);
 
     // #131 ADS/scope edge check at ~4 Hz (refreshFrame = 60 Hz).
     static int sAdsTick = 0;
-    if ((sAdsTick++ % 15) == 0) [self adsEdgeTick];
+    if ((sAdsTick++ % 15) == 0) [self adsEdgeTick:NO];
 
     // #135/#126: refresh cadence adapts to the roster. Every position
     // read is a vm_read_overwrite INTO the game process; at 60 players
@@ -4695,11 +4735,12 @@ NSString *FFRosterKeyDiag(uint64_t addr) {   // #120 one-shot key compare
             _localTeamColor ?: @"(nil)", _localTeam,
             cd[0], td[0], cd[1], td[1]]];
     }
-    if (final.count > 1) {
-        BOOL allMate = YES;
-        for (FFPlayer *mp in final) if (!mp.isTeammate) { allMate = NO; break; }
-        if (allMate) for (FFPlayer *mp in final) mp.isTeammate = NO;
-    }
+    // #152: teammates are NEVER cleared from the isTeammate flag here.
+    // The old all-mate reset drew teammates as enemies in an all-mate
+    // roster ("esp cứ vẽ cho đồng đội tôi"), and the ESP draws mates only
+    // when cfg.espTeammate is explicitly on (it is OFF by default). The
+    // all-mate aim case is handled independently in FFCheat.mm
+    // (allMateAim), so aiming still works in an all-mate roster.
 
     // Surface cleanup stats to the UI log — #99:6s + change-only (the
     // 3s repeat with live hp values spammed ~20 lines/min and lagged play)

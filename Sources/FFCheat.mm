@@ -219,15 +219,32 @@ static NSData *FFSilentWAVData(void) {
         // #143: aimbot engages ONLY while SHOOTING — the fire signal
         // (m_FireController.IsButtonDown + m_CrossHairCtrl.m_IsFiring),
         // never the ADS/scope flag (scoping alone must not aim), never
-        // always-on. A short firing-hold window keeps it stable across
-        // the recoil/telemetry flap (0.75 s) so a burst is never cut
-        // off mid-way. The old always-on default is gone (#143).
+        // always-on. A short firing-hold window rides through a single
+        // recoil/telemetry flap so a burst is never cut off mid-way —
+        // #152 shortens it to 0.30 s so the bot steers right up to the
+        // release and stops at the window boundary, never after. The old
+        // 1.25 s window was the reported "stuck after firing" cause.
+        // The old always-on default is gone (#143).
         int trigAim = 0;
         BOOL trigFire = NO;
-        static int sTrigTick = 0;
+        // #152: aim must STOP the moment the shot ends. Sample the fire
+        // signal EVERY tick while engaged (or within 1 s of the last
+        // live trigger) so the release is seen on the very next tick —
+        // the old 3-tick sample left 2-3 unseen ticks of always-on aiming.
+        // Only in a fully-idle streak (no live trigger in >1 s) do we
+        // slow the probe to 1-in-4 (the classScan-resolved klass is
+        // cheap to re-check but the read should not run every tick for
+        // no benefit).
         static BOOL sTrigFire = NO;
         static int sTrigAim = 0;
-        if ((sTrigTick++ % 3) == 0) {
+        static CFAbsoluteTime sLastTrigger = 0;
+        static CFAbsoluteTime sAimStart = 0;
+        static BOOL  sSawTrigger = NO;
+        static CFAbsoluteTime sAimIdleLog = 0;
+        static CFAbsoluteTime sFallbackLog = 0;
+        static int sIdleTick = 0;
+        BOOL engagedOrRecent = (nowT - sLastTrigger) < 1.0f;
+        if (engagedOrRecent || (sIdleTick++ % 4) == 0) {
             trigFire = [reader readFireState:&trigAim];
             sTrigFire = trigFire;
             sTrigAim = trigAim;
@@ -235,25 +252,17 @@ static NSData *FFSilentWAVData(void) {
             trigFire = sTrigFire;
             trigAim = sTrigAim;
         }
-        // Firing-hold window: after a live trigger, keep aiming even if
-        // the telemetry drops for a few frames (recoil / flap).
-        static CFAbsoluteTime sLastTrigger = 0;
-        static CFAbsoluteTime sAimStart = 0;
-        static BOOL  sSawTrigger = NO;
-        static CFAbsoluteTime sAimIdleLog = 0;
-        static CFAbsoluteTime sFallbackLog = 0;
         if (sAimStart == 0) { sAimStart = nowT; }
         BOOL liveTrigger = (trigFire);   // firing only — no always-on, no scope-open gate
         if (liveTrigger) {
             sLastTrigger = nowT;
             sSawTrigger = YES;
         }
-        // #144: firing-hold window 0.75 s → 1.25 s — the aimbot kept
-        // dropping its hold right as the user finished a shot, which
-        // read as "aimbot stopped immediately after firing". The
-        // recoil-hold (below) re-locks the target after the window, but
-        // the steering window itself now lasts longer.
-        BOOL firingWindow = (nowT - sLastTrigger) < 1.25f;
+        // #144: 1.25 s → 0.30 s. The old window kept the bot steering
+        // for a full 1.25 s after the trigger dropped, which the user
+        // read as "aim stuck after firing". 0.3 s rides through a
+        // single recoil/telemetry flap without exceeding the shot-end.
+        BOOL firingWindow = (nowT - sLastTrigger) < 0.30f;
         if (firingWindow) {
             // #143: aim is gated STRICTLY on the firing window — no
             // always-on mode. Inside the window the aimbot steers.
@@ -384,9 +393,16 @@ static NSData *FFSilentWAVData(void) {
             float wdz = p.worldPos.z - lp.headPos.z;
             float pDist = sqrtf(wdx * wdx + wdy * wdy + wdz * wdz);
             if (cfg.espMaxDistance > 0 && pDist > cfg.espMaxDistance) { rFar++; continue; }
-            // Project the head directly at aim rate — stored headScreen
-            // coords were scan-rate (0.5 s) and absent with ESP off.
-            CGPoint hs = [reader w2sX:p.headPos.x y:p.headPos.y z:p.headPos.z];
+            // Project at aim rate — stored headScreen coords were scan-rate
+            // (0.5 s) and absent with ESP off. #152: project the ESP-box
+            // center (worldPos + 0.8 m), NOT the head (worldPos + 1.6 m).
+            // Projecting the head degree-indexed a prone/crouched enemy
+            // way above its true body and pushed it out of the cone —
+            // exactly the reported "aim hits the head sometimes, elsewhere
+            // other times, worst while lying down". The quat is still
+            // aimed at the head; only the cone/screen-distance gate uses
+            // the box center (same number the ESP box draws).
+            CGPoint hs = [reader w2sX:p.worldPos.x y:p.worldPos.y + 0.8f z:p.worldPos.z];
             if (!isfinite(hs.x) || !isfinite(hs.y) || hs.x < -9990.f) { rOff++; continue; }
             float dx = (float)hs.x - (float)screenCenter.x;
             float dy = (float)hs.y - (float)screenCenter.y;
@@ -424,19 +440,19 @@ static NSData *FFSilentWAVData(void) {
         // target just outside the aim cone for a frame or two. Returning
         // immediately then reads as "the aimbot stopped after the shot".
         // Keep steering at the last locked target while it is still alive
-        // (0.5 s cap) instead of going silent.
+        // (short cap — #152: this must not defeat the stop-after-fire).
         static uint64_t sHoldAd = 0;
         static CFAbsoluteTime sHoldAt = 0;
         int heldTarget = 0;
         if (best) {
             sHoldAd = best.address;
             sHoldAt = nowT;
-        } else if (sHoldAd && nowT - sHoldAt <= 0.9f) {
+        } else if (sHoldAd && nowT - sHoldAt <= 0.40f) {
             for (FFPlayer *p in players) {
                 if (p.address == sHoldAd && p.alive) { best = p; heldTarget = 1; break; }
             }
             if (best) {
-                CGPoint hh = [reader w2sX:best.headPos.x y:best.headPos.y z:best.headPos.z];
+                CGPoint hh = [reader w2sX:best.worldPos.x y:best.worldPos.y + 0.8f z:best.worldPos.z];
                 if (isfinite(hh.x) && isfinite(hh.y) && hh.x > -9990.f)
                     bestDist = sqrtf((hh.x - screenCenter.x) * (hh.x - screenCenter.x) +
                                      (hh.y - screenCenter.y) * (hh.y - screenCenter.y));
@@ -688,7 +704,7 @@ static NSData *FFSilentWAVData(void) {
             sAimLogAt = nowT;
             BOOL scopedNow = [reader scopedViewActive];
             NSString *targetName = (best && best.name.length) ? best.name : @"?";
-            CGPoint hs2 = [reader w2sX:best ? best.headPos.x : 0.f y:best ? best.headPos.y : 0.f z:best ? best.headPos.z : 0.f];
+            CGPoint hs2 = [reader w2sX:best ? best.worldPos.x : 0.f y:best ? best.worldPos.y + 0.8f : 0.f z:best ? best.worldPos.z : 0.f];
             BOOL st = sAimStuck;
             BOOL co = [reader camEyeBoneSource];
             h([NSString stringWithFormat:
