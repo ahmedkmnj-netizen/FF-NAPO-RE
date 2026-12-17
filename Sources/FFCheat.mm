@@ -679,7 +679,7 @@ static NSData *FFSilentWAVData(void) {
             BOOL st = sAimStuck;
             BOOL co = [reader camEyeBoneSource];
             h([NSString stringWithFormat:
-                @"aim(150) lock: %@ addr=0x%llX tgt=[%.1f,%.1f,%.1f] aimT=[%.1f,%.1f,%.1f] eye=[%.1f,%.1f,%.1f] headBest=[%.1f,%.1f,%.1f] scr=(%.0f,%.0f) dist=%.0fm err=%.1fdeg q=(%.3f,%.3f,%.3f,%.3f) ps=%d f=%d a=%d wrote=%d stuck=%d offScr=%d scoped=%d zoom=%.2f vpOK=%d stale=%d alive=%d self=%d mate=%d far=%d off=%d cone=%d tgtMate=%d tgtKn=%d tgtHeadH=%.2f src=%s",
+                @"aim(150) lock: %@ addr=0x%llX tgt=[%.1f,%.1f,%.1f] aimT=[%.1f,%.1f,%.1f] eye=[%.1f,%.1f,%.1f] headBest=[%.1f,%.1f,%.1f] scr=(%.0f,%.0f) dist=%.0fm err=%.1fdeg q=(%.3f,%.3f,%.3f,%.3f) ps=%d f=%d a=%d wrote=%d stuck=%d offScr=%d scoped=%d zoom=%.2f vpOK=%d stale=%d alive=%d self=%d mate=%d far=%d off=%d cone=%d tgtMate=%d tgtKn=%d tgtHeadH=%.2f src=%@",
                 targetName, best ? best.address : 0ULL,
                 best ? best.worldPos.x : 0.f, best ? best.worldPos.y : 0.f, best ? best.worldPos.z : 0.f,
                 tgt.x, tgt.y, tgt.z,
