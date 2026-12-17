@@ -222,70 +222,26 @@ static NSData *FFSilentWAVData(void) {
         // always-on. A short firing-hold window rides through a single
         // recoil/telemetry flap so a burst is never cut off mid-way —
         // #152 shortens it to 0.30 s so the bot steers right up to the
-        // release and stops at the window boundary, never after. The old
-        // 1.25 s window was the reported "stuck after firing" cause.
-        // The old always-on default is gone (#143).
+        // #155: aim must STOP IMMEDIATELY when the shot ends — the
+        // trigger is read EVERY tick and the bot steers ONLY while the
+        // trigger is live. No firing-window, no recoil hold, no decay:
+        // the moment the release is observed the next tick returns and
+        // the crosshair is left to the game. The old 0.30 s window +
+        // 0.40 s recoil hold was exactly the "aim stuck after firing"
+        // the user kept reporting.
         int trigAim = 0;
-        BOOL trigFire = NO;
-        // #152: aim must STOP the moment the shot ends. Sample the fire
-        // signal EVERY tick while engaged (or within 1 s of the last
-        // live trigger) so the release is seen on the very next tick —
-        // the old 3-tick sample left 2-3 unseen ticks of always-on aiming.
-        // Only in a fully-idle streak (no live trigger in >1 s) do we
-        // slow the probe to 1-in-4 (the classScan-resolved klass is
-        // cheap to re-check but the read should not run every tick for
-        // no benefit).
-        static BOOL sTrigFire = NO;
-        static int sTrigAim = 0;
-        static CFAbsoluteTime sLastTrigger = 0;
-        static CFAbsoluteTime sAimStart = 0;
+        BOOL trigFire = [reader readFireState:&trigAim];
         static BOOL  sSawTrigger = NO;
         static CFAbsoluteTime sAimIdleLog = 0;
-        static CFAbsoluteTime sFallbackLog = 0;
-        static int sIdleTick = 0;
-        BOOL engagedOrRecent = (nowT - sLastTrigger) < 1.0f;
-        if (engagedOrRecent || (sIdleTick++ % 4) == 0) {
-            trigFire = [reader readFireState:&trigAim];
-            sTrigFire = trigFire;
-            sTrigAim = trigAim;
-        } else {
-            trigFire = sTrigFire;
-            trigAim = sTrigAim;
-        }
-        if (sAimStart == 0) { sAimStart = nowT; }
-        BOOL liveTrigger = (trigFire);   // firing only — no always-on, no scope-open gate
-        if (liveTrigger) {
-            sLastTrigger = nowT;
-            sSawTrigger = YES;
-        }
-        // #144: 1.25 s → 0.30 s. The old window kept the bot steering
-        // for a full 1.25 s after the trigger dropped, which the user
-        // read as "aim stuck after firing". 0.3 s rides through a
-        // single recoil/telemetry flap without exceeding the shot-end.
-        BOOL firingWindow = (nowT - sLastTrigger) < 0.30f;
-        if (firingWindow) {
-            // #143: aim is gated STRICTLY on the firing window — no
-            // always-on mode. Inside the window the aimbot steers.
-        } else {
-            // Idle: aim is GATED — it engages only while shooting. If the
-            // trigger probe is completely dead (no fire/ADS state ever
-            // observed, e.g. classScan never resolved), log loudly once so
-            // the user knows to check the scan — aim stays OFF rather
-            // than silently never-gated. This is the fix for "aim aimlock
-            // luôn bật".
-            if (!sSawTrigger && nowT - sAimStart > 3.0) {
-                if (nowT - sFallbackLog > 5.0) {
-                    sFallbackLog = nowT;
-                    void (^h)(NSString *) = reader.logHandler;
-                    if (h) h(@"aim: trigger probe never fired — staying gated (check classScan / install)");
-                }
-            } else {
-                if (nowT - sAimIdleLog > 1.0) {
-                    sAimIdleLog = nowT;
-                    void (^h)(NSString *) = reader.logHandler;
-                    if (h) h([NSString stringWithFormat:
-                        @"aim idle: fire=%d ads=%d (gated)", trigFire, trigAim]);
-                }
+        if (trigFire) sSawTrigger = YES;
+        if (!trigFire) {
+            // Idle: aim is hard-gated while the trigger is dead. Log a
+            // throttled idle line so the user can see the probe state.
+            if (sSawTrigger && (nowT - sAimIdleLog > 1.0)) {
+                sAimIdleLog = nowT;
+                void (^h)(NSString *) = reader.logHandler;
+                if (h) h([NSString stringWithFormat:
+                    @"aim idle: fire=%d ads=%d (gated)", trigFire, trigAim]);
             }
             return;
         }
@@ -363,12 +319,9 @@ static NSData *FFSilentWAVData(void) {
                                          width:(float)W
                                         height:(float)H];
 
-        // #104: all-mate guard (FFA/training share TeamColorStr).
-        BOOL allMateAim = (players.count > 1);
-        if (allMateAim) {
-            for (FFPlayer *ap in players) if (!ap.isTeammate) { allMateAim = NO; break; }
-        }
-
+        // #155: only enemies are ever locked — mates are SKIPPED even in
+        // FFA/training (where the game shares a TeamColorStr): the user
+        // wants the aimbot to hit enemies and skip teammates unconditionally.
         FFPlayer *best = nil;
         float bestDist = 1e9f;
         float bestWorld = 1e9f;
@@ -384,7 +337,7 @@ static NSData *FFSilentWAVData(void) {
         for (FFPlayer *p in players) {
             if (!p.alive) { rAlive++; continue; }
             if (p.address == lp.address) { rSelf++; continue; }   // never lock SELF
-            if (cfg.aimTeamCheck && p.isTeammate && !allMateAim) { rMate++; continue; }
+            if (p.isTeammate) { rMate++; continue; }   // #155: never a teammate
             // Eye→target distance recomputed from live positions (the
             // cached p.distance is only refreshed by the 2 Hz scan; a
             // stale value could pick the wrong of two close enemies).
@@ -393,16 +346,13 @@ static NSData *FFSilentWAVData(void) {
             float wdz = p.worldPos.z - lp.headPos.z;
             float pDist = sqrtf(wdx * wdx + wdy * wdy + wdz * wdz);
             if (cfg.espMaxDistance > 0 && pDist > cfg.espMaxDistance) { rFar++; continue; }
-            // Project at aim rate — stored headScreen coords were scan-rate
-            // (0.5 s) and absent with ESP off. #152: project the ESP-box
-            // center (worldPos + 0.8 m), NOT the head (worldPos + 1.6 m).
-            // Projecting the head degree-indexed a prone/crouched enemy
-            // way above its true body and pushed it out of the cone —
-            // exactly the reported "aim hits the head sometimes, elsewhere
-            // other times, worst while lying down". The quat is still
-            // aimed at the head; only the cone/screen-distance gate uses
-            // the box center (same number the ESP box draws).
-            CGPoint hs = [reader w2sX:p.worldPos.x y:p.worldPos.y + 0.8f z:p.worldPos.z];
+            // #155: project the REAL head target — knocked-aware (0.55 m
+            // prone / 1.6 m standing) — so the cone gate, the quat and the
+            // ESP box all agree on the same point. #152's 0.8 m box-center
+            // hack made the cone reject prone enemies whenever the offset
+            // drifted, while the aim itself flew at a different point.
+            float headH = p.knocked ? 0.55f : 1.6f;
+            CGPoint hs = [reader w2sX:p.worldPos.x y:p.worldPos.y + headH z:p.worldPos.z];
             if (!isfinite(hs.x) || !isfinite(hs.y) || hs.x < -9990.f) { rOff++; continue; }
             float dx = (float)hs.x - (float)screenCenter.x;
             float dy = (float)hs.y - (float)screenCenter.y;
@@ -436,28 +386,40 @@ static NSData *FFSilentWAVData(void) {
             best = lockP; bestDist = lockDist; bestWorld = lockWorld;
         }
         sAimLockAd = best ? best.address : 0;
-        // #137 recoil hold: a shot kicks the view down, which can push the
-        // target just outside the aim cone for a frame or two. Returning
-        // immediately then reads as "the aimbot stopped after the shot".
-        // Keep steering at the last locked target while it is still alive
-        // (short cap — #152: this must not defeat the stop-after-fire).
-        static uint64_t sHoldAd = 0;
-        static CFAbsoluteTime sHoldAt = 0;
-        int heldTarget = 0;
-        if (best) {
-            sHoldAd = best.address;
-            sHoldAt = nowT;
-        } else if (sHoldAd && nowT - sHoldAt <= 0.40f) {
-            for (FFPlayer *p in players) {
-                if (p.address == sHoldAd && p.alive) { best = p; heldTarget = 1; break; }
+        // #155: head-position refresh — the aim tick re-reads the CHOSEN
+        // target's world position at ~30 Hz on the aim queue (the same
+        // queue the aim write rides), decoupled from the ESP pump's 30 Hz
+        // pos phase. A running/strafing enemy is tracked at up to 30 Hz by
+        // aim regardless of how stale the ESP scan is; the ESP fps loop
+        // is left completely alone (one read per ~33 ms, not 60).
+        static CFAbsoluteTime sHeadRefreshAt = 0;
+        static CFAbsoluteTime sHeadLogAt = 0;
+        if (best && nowT - sHeadRefreshAt >= 1.0f / 30.f) {
+            sHeadRefreshAt = nowT;
+            FFPlayer *t = best;
+            FFPosCache pc = t.posCache;
+            FFVector3 wp = [reader readWorldPosC:t.address cache:&pc];
+            t.posCache = pc;
+            if (isfinite(wp.x) && isfinite(wp.y) && isfinite(wp.z) &&
+                !(wp.x == 0 && wp.y == 0 && wp.z == 0) && fabsf(wp.x) <= 2000.f && fabsf(wp.z) <= 2000.f) {
+                t.worldPos = wp;
+                float hh = t.knocked ? 0.55f : 1.6f;
+                t.headPos = (FFVector3){wp.x, wp.y + hh, wp.z};
+                float chh = t.knocked ? 0.45f : 1.15f;
+                t.chestPos = (FFVector3){wp.x, wp.y + chh, wp.z};
             }
-            if (best) {
-                CGPoint hh = [reader w2sX:best.worldPos.x y:best.worldPos.y + 0.8f z:best.worldPos.z];
-                if (isfinite(hh.x) && isfinite(hh.y) && hh.x > -9990.f)
-                    bestDist = sqrtf((hh.x - screenCenter.x) * (hh.x - screenCenter.x) +
-                                     (hh.y - screenCenter.y) * (hh.y - screenCenter.y));
+            // 1 line / 2 s answers "is the aim locking the real head".
+            if (nowT - sHeadLogAt > 2.0) {
+                sHeadLogAt = nowT;
+                void (^hh)(NSString *) = reader.logHandler;
+                if (hh) hh([NSString stringWithFormat:
+                    @"aimHead: %@ wp=(%.1f,%.1f,%.1f) head=(%.1f,%.1f,%.1f) tgt=%d kn=%d",
+                    t.name.length ? t.name : @"?", t.worldPos.x, t.worldPos.y, t.worldPos.z,
+                    t.headPos.x, t.headPos.y, t.headPos.z,
+                    cfg.aimBone, t.knocked ? 1 : 0]);
             }
         }
+
         if (!best) {
             // #100 visible diagnosis: why nothing locked (rate-limited)
             static CFAbsoluteTime sAimScanAt = 0;
@@ -486,7 +448,7 @@ static NSData *FFSilentWAVData(void) {
         int ab = cfg.aimBone;   // 0 head, 1 chest, 2 body, 3 neck
         if (ab == 2) {
             tgt = best.worldPos;
-            tgt.y += 0.9f;   // #131 body = torso height, not the feet
+            tgt.y += best.knocked ? 0.45f : 0.9f;   // #131 body = torso height, not the feet
         } else {
             int bi = (ab == 1) ? 1 : (ab == 3) ? 2 : 0;
             if (best.bones.ok[bi]) {
@@ -494,9 +456,9 @@ static NSData *FFSilentWAVData(void) {
                 tgt.y = best.bones.pos[bi].y + (best.worldPos.y - best.bones.ref.y);
                 tgt.z = best.bones.pos[bi].z + (best.worldPos.z - best.bones.ref.z);
             } else if (bi == 2) {
-                tgt = best.worldPos; tgt.y += 1.42f;   // neck approx
+                tgt = best.worldPos; tgt.y += best.knocked ? 0.55f : 1.42f;   // neck approx
             } else if (bi == 1) {
-                tgt = best.chestPos;                   // chest approx
+                tgt = best.chestPos;                   // chest approx (knocked-aware)
             }
         }
 
@@ -704,11 +666,12 @@ static NSData *FFSilentWAVData(void) {
             sAimLogAt = nowT;
             BOOL scopedNow = [reader scopedViewActive];
             NSString *targetName = (best && best.name.length) ? best.name : @"?";
-            CGPoint hs2 = [reader w2sX:best ? best.worldPos.x : 0.f y:best ? best.worldPos.y + 0.8f : 0.f z:best ? best.worldPos.z : 0.f];
+            float headH2 = best ? (best.knocked ? 0.55f : 1.6f) : 0.f;
+            CGPoint hs2 = [reader w2sX:best ? best.worldPos.x : 0.f y:best ? best.worldPos.y + headH2 : 0.f z:best ? best.worldPos.z : 0.f];
             BOOL st = sAimStuck;
             BOOL co = [reader camEyeBoneSource];
             h([NSString stringWithFormat:
-                @"aim(150) lock: %@ addr=0x%llX tgt=[%.1f,%.1f,%.1f] eye=[%.1f,%.1f,%.1f] headBest=[%.1f,%.1f,%.1f] scr=(%.0f,%.0f) dist=%.0fm err=%.1fdeg q=(%.3f,%.3f,%.3f,%.3f) ps=%d f=%d a=%d wrote=%d stuck=%d offScr=%d scoped=%d zoom=%.2f vpOK=%d stale=%d alive=%d self=%d mate=%d far=%d off=%d cone=%d",
+                @"aim(150) lock: %@ addr=0x%llX tgt=[%.1f,%.1f,%.1f] eye=[%.1f,%.1f,%.1f] headBest=[%.1f,%.1f,%.1f] scr=(%.0f,%.0f) dist=%.0fm err=%.1fdeg q=(%.3f,%.3f,%.3f,%.3f) ps=%d f=%d a=%d wrote=%d stuck=%d offScr=%d scoped=%d zoom=%.2f vpOK=%d stale=%d alive=%d self=%d mate=%d far=%d off=%d cone=%d tgtMate=%d tgtKn=%d tgtHeadH=%.2f",
                 targetName, best ? best.address : 0ULL,
                 best ? best.worldPos.x : 0.f, best ? best.worldPos.y : 0.f, best ? best.worldPos.z : 0.f,
                 lp.headPos.x, lp.headPos.y, lp.headPos.z,
@@ -718,7 +681,10 @@ static NSData *FFSilentWAVData(void) {
                 wroteThisTick, st ? 1 : 0, (hs2.x < -9000.f) ? 1 : 0,
                 scopedNow ? 1 : 0, (double)[reader effectiveZoom],
                 [reader vpOK] ? 1 : 0, [reader vpIsStale] ? 1 : 0,
-                rAlive, rSelf, rMate, rFar, rOff, rCone]);
+                rAlive, rSelf, rMate, rFar, rOff, rCone,
+                (best && best.isTeammate) ? 1 : 0,
+                (best && best.knocked) ? 1 : 0,
+                headH2]);
             // #150: candidate-gate summary, once per 6 log ticks — the
             // single number that answers "why is the aim not locking".
             if (nowT - sCandLogAt > 6.0) {

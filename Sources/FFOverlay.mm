@@ -72,6 +72,8 @@ typedef struct {
     float x, y, width, height;
     uint8_t mate;      // 1 = teammate (blue), 0 = enemy (red)
     uint8_t hasHp;
+    uint8_t knocked;   // #155 prone/down enemy (orange box + snapline)
+    uint8_t dead;      // #155 dead enemy (dimmed grey box, empty HP bar)
     float hpPct;
 } FFESPBox;
 
@@ -137,6 +139,8 @@ static uint64_t FFESPBoxHash(FFESPFrame *f, NSArray<FFPlayer *> *players) {
         }
         h = (h ^ (uint64_t)b.mate) * 1099511628211ULL;
         h = (h ^ (uint64_t)b.hasHp) * 1099511628211ULL;
+        h = (h ^ (uint64_t)b.knocked) * 1099511628211ULL;
+        h = (h ^ (uint64_t)b.dead) * 1099511628211ULL;
         int bucket = (int)(b.hpPct * 16.f);
         h = (h ^ (uint32_t)bucket) * 1099511628211ULL;
         if (i < players.count) {
@@ -248,7 +252,9 @@ static uint64_t FFESPBoxHash(FFESPFrame *f, NSArray<FFPlayer *> *players) {
     if (_frontCount == 0) return;
 
     CGMutablePathRef red  = CGPathCreateMutable();   // enemy boxes + snaplines
-    CGMutablePathRef blue = CGPathCreateMutable();   // teammate boxes
+    CGMutablePathRef blue = CGPathCreateMutable();   // teammate boxes (unused — hard-off)
+    CGMutablePathRef orange = CGPathCreateMutable(); // prone/knocked enemies
+    CGMutablePathRef dead = CGPathCreateMutable();   // dead enemies (dim grey + empty bar)
     CGMutablePathRef hpBg = CGPathCreateMutable();
     CGMutablePathRef hpG  = CGPathCreateMutable();
     CGMutablePathRef hpY  = CGPathCreateMutable();
@@ -272,26 +278,32 @@ static uint64_t FFESPBoxHash(FFESPFrame *f, NSArray<FFPlayer *> *players) {
         cr = MIN(cr, b.height * 0.5f);
         if (!(cr > 0.f)) continue;
 
-        CGMutablePathRef body = b.mate ? blue : red;
+        // #155: 3 box colours — red enemy, orange prone/knocked enemy,
+        // blue teammate, grey dead (empty HP bar). Snapline matches.
+        CGMutablePathRef body = b.mate ? blue : (b.dead ? dead : (b.knocked ? orange : red));
         CGPathAddRoundedRect(body, NULL,
             CGRectMake(b.x, b.y, b.width, b.height), cr, cr);
 
-        // snapline: screen bottom-centre → box bottom-centre (same red pass)
+        // snapline: screen bottom-centre → box bottom-centre (same colour pass)
         if (cfg.espSnapline) {
-            CGPathMoveToPoint(red, NULL, VW * 0.5f, VH);
-            CGPathAddLineToPoint(red, NULL, b.x + b.width * 0.5f, b.y + b.height);
+            CGPathMoveToPoint(body, NULL, VW * 0.5f, VH);
+            CGPathAddLineToPoint(body, NULL, b.x + b.width * 0.5f, b.y + b.height);
         }
 
-        // health bar (left of box): background + ratio-coloured fill
-        if (cfg.espHealth && p && b.hasHp && b.hpPct > 0.f) {
+        // health bar (left of box): background ALWAYS (empty bar), fill
+        // only when the enemy is alive with hp>0 — a dead enemy shows an
+        // empty bar, never a stale half one (reported "thanh máu cạn").
+        if (cfg.espHealth && p && b.hasHp) {
             CGFloat bx = b.x - 8.f, bw = 4.f;
             CGPathAddRect(hpBg, NULL, CGRectMake(bx, b.y, bw, b.height));
-            CGFloat fh = b.height * b.hpPct;
-            if (!isfinite(fh)) continue;
-            if (fh < 0.5f) fh = 0.5f;
-            if (fh > b.height) fh = b.height;
-            CGMutablePathRef fill = (b.hpPct > 0.5f) ? hpG : ((b.hpPct > 0.25f) ? hpY : hpR);
-            CGPathAddRect(fill, NULL, CGRectMake(bx, b.y + b.height - fh, bw, fh));
+            if (!b.dead && b.hpPct > 0.f) {
+                CGFloat fh = b.height * b.hpPct;
+                if (!isfinite(fh)) continue;
+                if (fh < 0.5f) fh = 0.5f;
+                if (fh > b.height) fh = b.height;
+                CGMutablePathRef fill = (b.hpPct > 0.5f) ? hpG : ((b.hpPct > 0.25f) ? hpY : hpR);
+                CGPathAddRect(fill, NULL, CGRectMake(bx, b.y + b.height - fh, bw, fh));
+            }
         }
     }
 
@@ -317,9 +329,21 @@ static uint64_t FFESPBoxHash(FFESPFrame *f, NSArray<FFPlayer *> *players) {
     [[UIColor colorWithRed:0 green:0.45 blue:1 alpha:0.85] setStroke];
     CGContextAddPath(ctx, blue);
     CGContextStrokePath(ctx);
+    // #155 prone enemy — orange (distinct from the red regular enemy)
+    [[UIColor colorWithRed:1 green:0.55 blue:0 alpha:0.9] setStroke];
+    CGContextSetLineWidth(ctx, 2.0);
+    CGContextAddPath(ctx, orange);
+    CGContextStrokePath(ctx);
+    // #155 dead enemy — dim grey (distinct from alive)
+    [[UIColor colorWithRed:0.45 green:0.45 blue:0.45 alpha:0.8] setStroke];
+    CGContextSetLineWidth(ctx, 1.5);
+    CGContextAddPath(ctx, dead);
+    CGContextStrokePath(ctx);
 
     CGPathRelease(red);
     CGPathRelease(blue);
+    CGPathRelease(orange);
+    CGPathRelease(dead);
     CGPathRelease(hpBg);
     CGPathRelease(hpG);
     CGPathRelease(hpY);
@@ -387,12 +411,6 @@ static uint64_t FFESPBoxHash(FFESPFrame *f, NSArray<FFPlayer *> *players) {
     // previous frame's.
     [reader beginFrameVP];
 
-    // #139: teammate drawing is opt-in (cfg.espTeammate, default OFF). The
-    // old allMateFrame logic drew mates ONLY while no enemy was present and
-    // switched to enemies the instant one appeared — the reported flicker
-    // ("địch và đồng đội bị đảo nhau"). Corruption guard now lives in
-    // FFGameReader (all-flagged-mate → cleared), so we simply gate here.
-
     [_scratch reset];
     NSMutableArray<FFPlayer *> *boxP = [NSMutableArray arrayWithCapacity:16];
 
@@ -409,16 +427,17 @@ static uint64_t FFESPBoxHash(FFESPFrame *f, NSArray<FFPlayer *> *players) {
     // #150: per-gate rejection counters for the ESP draw. The detailed
     // log lands in the 2 s cadence below — it answers "how is ESP drawn
     // and why is a box missing" for every frame.
-    int espDead = 0, espMate = 0, espNonFinite = 0, espOob = 0, espTiny = 0, espDrawn = 0;
+    int espDead = 0, espMate = 0, espNonFinite = 0, espOob = 0, espTiny = 0, espDrawn = 0, espProne = 0;
 
+    // #155: teammates are NEVER drawn — the user asked for "ESP + aim
+    // must not draw mates" — the espTeammate toggle is retained for
+    // config compat but ignored here (hard-off).
     if (cfg.espEnabled && players.count) {
         [reader refreshFrame:players];   // #98 positions/HP/death
         for (FFPlayer *p in players) {
-            if (!p.alive) { espDead++; continue; }
-            // #139: teammates are drawn only when explicitly enabled. They
-            // are never substituted for enemies, so they cannot flicker
-            // in/out as an enemy enters/leaves the draw radius.
-            if (p.isTeammate && !cfg.espTeammate) { espMate++; continue; }
+            if (p.isTeammate) { espMate++; continue; }
+            BOOL dead = !p.alive;
+            if (dead) espDead++;
             CGPoint h = [reader w2sX:p.headPos.x y:p.headPos.y z:p.headPos.z];
             CGPoint f = [reader w2sX:p.worldPos.x y:p.worldPos.y z:p.worldPos.z];
             if (!isfinite(h.x) || !isfinite(h.y) || !isfinite(f.x) || !isfinite(f.y)) {
@@ -437,6 +456,7 @@ static uint64_t FFESPBoxHash(FFESPFrame *f, NSArray<FFPlayer *> *players) {
             if (!isfinite(bh) || !isfinite(bw) || bh < 2) { espTiny++; continue; }
             if (bw > 300) bw = 300;
             espDrawn++;
+            if (!dead && p.knocked) espProne++;
 
             // #99: refresh aim target screen coords at render rate.
             p.headScreenX = (float)h.x;
@@ -447,9 +467,14 @@ static uint64_t FFESPBoxHash(FFESPFrame *f, NSArray<FFPlayer *> *players) {
             b.y = (float)h.y;
             b.width = bw;
             b.height = bh;
-            b.mate = (p.isTeammate && cfg.espTeammate) ? 1 : 0;
+            b.mate = 0;                      // mates never drawn (hard-off)
+            b.dead = dead ? 1 : 0;           // dead → dim box + empty bar
+            b.knocked = (!dead && p.knocked) ? 1 : 0;   // prone enemy → orange
             b.hasHp = (p.maxHp > 0) ? 1 : 0;
-            b.hpPct = (p.maxHp > 0) ? MIN(1.f, (float)p.hp / (float)p.maxHp) : 0.f;
+            // #155: a dead enemy ALWAYS drains to an empty bar — the
+            // survival PRI reset to 100 was the half-bar bug.
+            b.hpPct = dead ? 0.f :
+                ((p.maxHp > 0) ? MIN(1.f, (float)p.hp / (float)p.maxHp) : 0.f);
 
             [_scratch append:b];
             [boxP addObject:p];
@@ -509,9 +534,9 @@ static uint64_t FFESPBoxHash(FFESPFrame *f, NSArray<FFPlayer *> *players) {
     if (tNow - sDrawLogAt > 2.0) {
         sDrawLogAt = tNow;
         FFOLog([NSString stringWithFormat:
-            @"espDraw(150): boxes=%lu drawn=%d dead=%d mate=%d nFinite=%d oob=%d tiny=%d vp=%d/%d/%d zoom=%.2f tanH=%.2f eye=%.2f bone=%d vpNat=0x%llX vpOff=0x%X scr=(%.0f,%.0f)",
+            @"espDraw(150): boxes=%lu drawn=%d dead=%d mate=%d kn=%d nFinite=%d oob=%d tiny=%d vp=%d/%d/%d zoom=%.2f tanH=%.2f eye=%.2f bone=%d vpNat=0x%llX vpOff=0x%X scr=(%.0f,%.0f)",
             (unsigned long)_scratch.count, espDrawn, espDead, espMate,
-            espNonFinite, espOob, espTiny,
+            espProne, espNonFinite, espOob, espTiny,
             [reader vpOK] ? 1 : 0, [reader vpIsStale] ? 1 : 0, [reader projWhy],
             (double)[reader effectiveZoom], (double)[reader tanH],
             (double)[reader camEyeY], [reader camEyeBoneSource] ? 1 : 0,

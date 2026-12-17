@@ -2202,7 +2202,20 @@ static BOOL FFVPish(const float *m) {
     // lệch"). Falls back to localPos + 1.6 m when the bone is unreadable.
     {
         FFMemory *eyeMem = [FFMemory shared];
-        float eyeY = (_localPos[1] + 1.6f);
+        // #155: the fallback eye height is prone-aware — a lying-down /
+        // prone local player really does sit ~0.55 m above their feet, not
+        // the 1.6 m standing approx. The bone read stays authoritative when
+        // it works (it lowers the eye even when standing-normal); when it
+        // is dead we must NOT feed a 1.6 m eye into projection (that was
+        // the single source of "ESP lệch khi nằm xuống").
+        uint8_t localKnockedFlag = 0;
+        BOOL localKnocked = NO;
+        if (_localPlayer) {
+            [eyeMem readU8:_localPlayer + OFF_PLAYER_IS_KNOCKED to:&localKnockedFlag];
+            localKnocked = (localKnockedFlag != 0);
+        }
+        float fallbackEyeH = localKnocked ? 0.55f : 1.6f;
+        float eyeY = (_localPos[1] + fallbackEyeH);
         _camEyeBone = NO;
         _camEyeInvalid = NO;
         if (_localPlayer && _localPos[1] > 0.f) {
@@ -2217,11 +2230,12 @@ static BOOL FFVPish(const float *m) {
                         isfinite(hx + hy + hz) &&
                         (hx != 0.f || hy != 0.f || hz != 0.f)) {
                         // Sanity: a human head sits between ~0.3 m and
-                        // ~2.4 m above the local player's feet. Anything
-                        // outside that band is a stale/wrong bone read
-                        // (OFF_BONE_HEAD 0x6D0 is stale in v1.135.2) —
-                        // fall back to the 1.6 m approx instead of feeding
-                        // a garbage height into projection.
+                        // ~2.4 m above the local player's feet (a prone head
+                        // is ~0.55 m — inside the band). Anything outside
+                        // that band is a stale/wrong bone read (OFF_BONE_HEAD
+                        // 0x6D0 is stale in v1.135.2) — fall back to the
+                        // pose-aware approx instead of feeding a garbage
+                        // height into projection.
                         if (hy > 0.3f && hy < 2.4f) {
                             eyeY = hy;
                             _camEyeBone = YES;
@@ -2242,11 +2256,11 @@ static BOOL FFVPish(const float *m) {
         if (tEye - sEyeWarn > (wanted ? 2.0f : 8.0f) && _localPos[1] > 0.f) {
             sEyeWarn = tEye;
             NSString *why = _camEyeInvalid ? @"bone-read-invalid" :
-                (_camEyeBone ? @"bone-ok" : @"fallback-1.6m");
+                (_camEyeBone ? @"bone-ok" : (localKnocked ? @"fallback-prone-0.55m" : @"fallback-standing-1.6m"));
             [self log:[NSString stringWithFormat:
-                @"eye(150): y=%.2f boneSrc=%d invalid=%d (%@) fallback=%.2f",
+                @"eye(150): y=%.2f boneSrc=%d invalid=%d (%@) fallback=%.2f knocked=%d",
                 _camEyeY, _camEyeBone ? 1 : 0, _camEyeInvalid ? 1 : 0, why,
-                _localPos[1] + 1.6f]];
+                _localPos[1] + fallbackEyeH, localKnocked ? 1 : 0]];
         }
     }
 
@@ -2353,9 +2367,12 @@ static BOOL FFVPish(const float *m) {
         if (th > 0.80f) th = 0.80f;
         if (_tanH <= 0.f) _tanH = th;
         else _tanH += (th - _tanH) * 0.25f;
-        // Hip matrix seen → scope is CLOSED. Release the zoom latch so the
-        // zoom eases back to 1 even if the ADS flag lags the camera.
-        if (r1 < 1.95f) {
+        // #155: Hip matrix seen → scope is CLOSED. Release the zoom latch
+        // so the zoom eases back to 1 even if the ADS flag lags the camera —
+        // BUT only when the ADS flag itself is OFF. A transient hip read
+        // while the scope is open (flag on) must NOT collapse the hold,
+        // or ESP flickers hip-sized for a frame every x4 open.
+        if (r1 < 1.95f && !_adsActive) {
             _scopeZoomHold = 0.f;
             _scopeLatchAt = 0.f;
         }
@@ -2378,9 +2395,10 @@ static BOOL FFVPish(const float *m) {
             _scopeLatchAt = now;
         }
     }
+    // #155: while the ADS flag is on the latch stays alive indefinitely
+    // (the x4 matrix-read gap between scoped frames would otherwise expire
+    // the latch and collapse _adsZ to hip mid-scope).
     if (!_scopeFocalLive && (_adsActive || (now - _scopeLatchAt) < 2.5)) {
-        // No scoped focal this frame — keep whatever was measured last
-        // (matrix read gap / brief flap) instead of decaying to 1.
         if (_scopeZoomHold > 1.02f) wantZ = _scopeZoomHold;
     }
     float k = (wantZ > _adsZ) ? 0.45f : 0.22f;
@@ -3277,8 +3295,15 @@ int FFRosterDeadForEntity(uint64_t addr);
                   fabsf(wp.x) <= 2000.f && fabsf(wp.z) <= 2000.f;
         if (ok) {
             p.worldPos = wp;
-            FFVector3 h = wp; h.y = wp.y + 1.6f;
-            FFVector3 c = wp; c.y = wp.y + 1.15f;
+            FFVector3 h = wp;
+            FFVector3 c = wp;
+            if (p.knocked) {
+                h.y = wp.y + 0.55f;   // #155 prone: head ~0.55 m above feet
+                c.y = wp.y + 0.45f;   // prone chest
+            } else {
+                h.y = wp.y + 1.6f;
+                c.y = wp.y + 1.15f;
+            }
             p.headPos = h;
             p.chestPos = c;
         }
@@ -4444,13 +4469,13 @@ NSString *FFRosterKeyDiag(uint64_t addr) {   // #120 one-shot key compare
             if (fromWorld) {
                 // #96: entity is NOT a Player object — updateFromAddress's
                 // Player-field reads are garbage here → zero HP (alive rule
-                // unchanged). #109: only REAL string-field names display —
-                // klass tags ("PlayerNetwork"/"Player_Training…") were the
-                // placeholders the user rejected; blank beats wrong while
-                // nameDiag pins the true source.
+                // unchanged). #155: knocked is real Player data — zero it too,
+                // otherwise a training target renders as prone (orange box).
                 p.name = (wnField && wn.length >= 2) ? wn : @"";
                 p.hp = 0;
                 p.maxHp = 0;
+                p.knocked = NO;
+                p.isTeammate = NO;
             }
             // #109: NO klass-tag fallback for weak nicks (same reason).
             // nameDiag one-shot: raw name fields + klass tag for the first
@@ -4589,52 +4614,30 @@ NSString *FFRosterKeyDiag(uint64_t addr) {   // #120 one-shot key compare
     int skipDead = 0, skipName = 0, skipPos = 0, skipDist = 0;
     static int samples = 0;   // skip-reason budget per 3 s stats window
     for (FFPlayer *p in players) {
-        // Dead / despawned → auto-remove from scan list (6r-a)
+        // #155: dead players are NOT dropped from the list — they are
+        // drawn with an EMPTY HP bar and a dimmed box (the reported
+        // "half bar" bug was the survival PRI reset to 100/200 on death;
+        // never trust the repData HP alone — the roster isDead flag is
+        // authoritative). The roster-death re-check happens at scan time
+        // (2 Hz) so a corpse never shows a stale half bar and never
+        // flickers back to alive before the next HP tick.
+        BOOL rosterDeadNow = (FFRosterDeadForEntity(p.address) != 0);
+        if (rosterDeadNow && p.alive) {
+            p.alive = NO;
+            p.hp = 0;
+        }
         if (!p.alive) {
             skipDead++;
             if (samples < 2) { samples++;
                 [self log:[NSString stringWithFormat:
-                    @"skip dead: hp=%d max=%d name=%@ attr=0x%llX nmp=0x%llX",
+                    @"corpse: hp=%d max=%d name=%@ attr=0x%llX nmp=0x%llX",
                     p.hp, p.maxHp, p.name ?: @"(nil)", p.address,
                     ({ uint64_t _n = 0;
                        [[FFMemory shared] read:p.address + OFF_PLAYER_NAME to:&_n size:8];
                        _n; })]];
-                // Raw ints around the HP fields — proves whether hp sits
-                // at 0xE4/0xE8 or the offset is wrong (match-time check)
-                uint64_t attr = 0;
-                [[FFMemory shared] read:p.address + OFF_PLAYER_ATTR to:&attr size:8];
-                if (attr > 0x100000000ULL && attr < 0x800000000ULL) {
-                    int32_t raw[8] = {0};
-                    [[FFMemory shared] read:attr + 0xD8 to:raw size:32];
-                    [self log:[NSString stringWithFormat:
-                        @"attr+D8: %d %d %d %d | E4: %d %d %d %d",
-                        raw[0], raw[1], raw[2], raw[3],
-                        raw[4], raw[5], raw[6], raw[7]]];
-                }
-                // THIS entity's PRI pool vars — in-match one of them = hp
-                {
-                    FFMemory *mm = [FFMemory shared];
-                    uint64_t pool = 0, items = 0;
-                    [mm read:p.address + OFF_PRI_POOL to:&pool size:8];
-                    if (pool > 0x100000000ULL && pool < 0x800000000ULL)
-                        [mm read:pool + OFF_PRI_ITEMS to:&items size:8];
-                    if (items > 0x100000000ULL && items < 0x800000000ULL) {
-                        int32_t pv[6] = {0};
-                        const uint32_t pvi[6] = {PRI_VAR_HP, PRI_VAR_MAXHP, 112, 113, 136, 137};
-                        for (int i = 0; i < 6; i++) {
-                            uint64_t e = 0, val = 0;
-                            [mm read:items + 0x20 + (uint64_t)pvi[i] * 8 to:&e size:8];
-                            if (e > 0x100000000ULL && e < 0x800000000ULL)
-                                [mm read:e + OFF_REPL_DATA_VALUE to:&val size:8];
-                            pv[i] = (int32_t)(val & 0xFFFF);
-                        }
-                        [self log:[NSString stringWithFormat:
-                            @"epool: v23=%d v24=%d v112=%d v113=%d v136=%d v137=%d",
-                            pv[0], pv[1], pv[2], pv[3], pv[4], pv[5]]];
-                    }
-                }
             }
-            continue;
+            // Do NOT continue — dead players flow through to position
+            // resolution and are drawn by the ESP (empty bar, dimmed).
         }
         // #111: the old "+0x510 failed string validation → not a player"
         // gate is GONE — names are blank by design (#109/#110 junk guard)
@@ -4666,8 +4669,8 @@ NSString *FFRosterKeyDiag(uint64_t addr) {   // #120 one-shot key compare
             [p.name isEqualToString:_localName]) {
             _localPos[0] = wp.x; _localPos[1] = wp.y; _localPos[2] = wp.z;
         }
-        FFVector3 hp3 = wp; hp3.y = wp.y + 1.6f;
-        FFVector3 cp3 = wp; cp3.y = wp.y + 1.15f;
+        FFVector3 hp3 = wp; hp3.y = wp.y + (p.knocked ? 0.55f : 1.6f);
+        FFVector3 cp3 = wp; cp3.y = wp.y + (p.knocked ? 0.45f : 1.15f);
         p.headPos = hp3;
         p.chestPos = cp3;
 
@@ -4735,12 +4738,11 @@ NSString *FFRosterKeyDiag(uint64_t addr) {   // #120 one-shot key compare
             _localTeamColor ?: @"(nil)", _localTeam,
             cd[0], td[0], cd[1], td[1]]];
     }
-    // #152: teammates are NEVER cleared from the isTeammate flag here.
-    // The old all-mate reset drew teammates as enemies in an all-mate
-    // roster ("esp cứ vẽ cho đồng đội tôi"), and the ESP draws mates only
-    // when cfg.espTeammate is explicitly on (it is OFF by default). The
-    // all-mate aim case is handled independently in FFCheat.mm
-    // (allMateAim), so aiming still works in an all-mate roster.
+    // #155: teammates are NEVER cleared from the isTeammate flag here,
+    // and the ESP/aim never draw/lock a teammate (hard-off). The old
+    // all-mate reset would have re-flagged everyone as enemy in an all-mate
+    // roster ("esp cứ vẽ cho đồng đội tôi"); the user explicitly wants mates
+    // to be skipped entirely, so nothing in the scan or the aim overrides it.
 
     // Surface cleanup stats to the UI log — #99:6s + change-only (the
     // 3s repeat with live hp values spammed ~20 lines/min and lagged play)
@@ -4809,8 +4811,8 @@ NSString *FFRosterKeyDiag(uint64_t addr) {   // #120 one-shot key compare
         p.worldPos = wp;
     }
     if (p.worldPos.x != 0 || p.worldPos.y != 0 || p.worldPos.z != 0) {
-        FFVector3 h = p.worldPos; h.y = p.worldPos.y + 1.6f;
-        FFVector3 c = p.worldPos; c.y = p.worldPos.y + 1.15f;
+        FFVector3 h = p.worldPos; h.y = p.worldPos.y + (p.knocked ? 0.55f : 1.6f);
+        FFVector3 c = p.worldPos; c.y = p.worldPos.y + (p.knocked ? 0.45f : 1.15f);
         p.headPos = h;
         p.chestPos = c;
     }

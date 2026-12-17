@@ -54,14 +54,14 @@
     [self addToggle:@"Name" get:^BOOL{ return cfg.espName; } set:^(BOOL v){ cfg.espName = v; } atY:&y];
     [self addToggle:@"Distance" get:^BOOL{ return cfg.espDistance; } set:^(BOOL v){ cfg.espDistance = v; } atY:&y];
     [self addToggle:@"Snapline" get:^BOOL{ return cfg.espSnapline; } set:^(BOOL v){ cfg.espSnapline = v; } atY:&y];
-    // #139: explicitly opt-in to see teammates. Default OFF so they never
-    // flip into/out of the draw set when an enemy enters/leaves the radius.
-    [self addToggle:@"Teammates" get:^BOOL{ return cfg.espTeammate; } set:^(BOOL v){ cfg.espTeammate = v; } atY:&y];
+    // #155: teammate drawing is HARD-OFF (user requirement — ESP must
+    // never draw teammates). The toggle was removed; cfg.espTeammate is
+    // retained for config-compat but never read by the ESP.
     
     // AIM section
     [self addSection:@"AIMBOT" atY:&y];
     [self addToggle:@"Enabled" get:^BOOL{ return cfg.aimEnabled; } set:^(BOOL v){ cfg.aimEnabled = v; } atY:&y];
-    [self addToggle:@"Team Check" get:^BOOL{ return cfg.aimTeamCheck; } set:^(BOOL v){ cfg.aimTeamCheck = v; } atY:&y];
+    // #155: aim NEVER targets teammates — no toggle; all mates are skipped.
     [self addCycle:@"Bone" labels:@[@"Head", @"Neck", @"Chest", @"Body"]
              values:@[@0, @3, @1, @2]
                 get:^int{ return cfg.aimBone; }

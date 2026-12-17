@@ -9,6 +9,12 @@
 
 @class FFPlayer;
 
+// #126: calibrated per-entity world-position read (FFPosCache drives the
+// ext-walk/native-walk cache) — the aim tick calls this at aim rate for
+// the single chosen target so it tracks a running enemy tighter than
+// the 30 Hz ESP pos phase.
+#import "FFGame.h"
+
 @interface FFGameReader : NSObject
 
 // Log callback - set by UI to display logs
@@ -41,6 +47,9 @@
 
 // Get local player
 - (FFPlayer *)localPlayer;
+
+// #126 calibrated per-entity world position (fast chain, per-player cache)
+- (FFVector3)readWorldPosC:(uint64_t)entity cache:(FFPosCache *)c;
 
 // #126 camera eye copy — overlay ghost-hold guard
 - (void)camEye:(float *)xyz;
