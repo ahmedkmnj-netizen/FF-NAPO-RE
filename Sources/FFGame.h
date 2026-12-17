@@ -17,15 +17,14 @@ typedef struct {
     int      off;
 } FFPosCache;
 
-// #129 real bones for the aimbot — Player ITransformNode fields
-// (head@0x6D0, chest@0x6E0, neck@0x6D8) → node+0x10 Transform →
-// posExt world pos. STALE v1.135.2: fields moved to 0x718-0x768,
-// semantics unknown → refreshBones always reports unresolved and the
-// aimbot falls back to approx offsets. tr: 0=unresolved, 1=resolved-miss,
-// else ptr.
-// pos[] was captured with ref = worldPos at capture time; the aim
-// tick re-bases pos[] by the live worldPos delta every frame (pure
-// math, no reads) so a 5 Hz refresh still tracks strafing targets.
+// 2026-12-18: bones are RESOLVED now — the old fixed "head@0x6D0"
+// offsets were audited against dump.cs and are simply not bones
+// (0x6D0 is a bool, 0x6D8 a HashSet, 0x6E0 an EAimAssist enum).
+// The real source is Entity.m_cachedTransformNodeDic @0x48 —
+// Dictionary<string, ITransformNode> — where the game itself looks up
+// "Head"/"Neck"/"Spine" by name. FFBoneCache is kept only so older
+// call sites still compile; pos[]/ok[] are filled from the dictionary
+// lookup (index 0 = head, 1 = chest, 2 = neck).
 typedef struct {
     uint64_t  tr[3];
     FFVector3 pos[3];
@@ -49,7 +48,18 @@ typedef struct {
 @property (nonatomic, assign) int hpVarIdx;              // #100 PRI var idx of HP
 @property (nonatomic, assign) uint64_t priPool, priItems; // #100 cached for refresh
 @property (nonatomic, assign) FFPosCache posCache;         // #126
-@property (nonatomic, assign) FFBoneCache bones;           // #129 aim bones
+@property (nonatomic, assign) FFBoneCache bones;           // bone cache (head/chest/neck)
+
+// --- 2026-12-18 bone / stance / death state -------------------------
+@property (nonatomic, assign) uint64_t headNode;   // ITransformNode* "Head" (0 = unresolved)
+@property (nonatomic, assign) uint64_t headTr;     // its managed Transform*
+@property (nonatomic, assign) uint64_t chestNode;  // ITransformNode* chest/spine
+@property (nonatomic, assign) BOOL     headBoneOK; // headPos came from the live bone
+@property (nonatomic, assign) int      pose;       // JKLBHBEFFAI physx pose (-1 unknown)
+@property (nonatomic, assign) BOOL     stanceDown; // crouch / creep / sit / knockdown
+@property (nonatomic, assign) BOOL     charDead;   // authoritative death (roster OR hp OR pose)
+@property (nonatomic, assign) float    headHeight; // metres above feet this frame
+
 - (void)updateFromAddress:(uint64_t)addr;
 @end
 

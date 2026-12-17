@@ -238,9 +238,12 @@ static uint64_t FFESPBoxHash(FFESPFrame *f, NSArray<FFPlayer *> *players) {
     // #144/#135: the FOV circle matches the aim cone in
     // aimRadiusPxForFov — same angular cone, magnified by the
     // scoped zoom (1 = hip-fire).
-    float zs = [reader effectiveZoom];
-    CGFloat r = (cfg.aimFov / 90.f) * MIN(VW, VH) * zs;
-    if (r > MIN(VW, VH) * 0.48f * zs) r = MIN(VW, VH) * 0.48f * zs;
+    // 2026-12-18: the circle is computed with the SAME function the
+    // aimbot uses to decide whether a target is inside its FOV, so the
+    // drawn ring and the lock cone can never disagree (they did: the
+    // ring used a 90°-normalised guess × the _adsZ latch while the lock
+    // used the same guess × a different latch value).
+    CGFloat r = [reader aimRadiusPxForFov:cfg.aimFov width:(float)VW height:(float)VH];
     if (!isfinite(r) || r <= 0.f) r = 0.f;
     if (r > 1.f) {
         CGContextSetStrokeColorWithColor(ctx,
@@ -252,6 +255,7 @@ static uint64_t FFESPBoxHash(FFESPFrame *f, NSArray<FFPlayer *> *players) {
     if (_frontCount == 0) return;
 
     CGMutablePathRef red  = CGPathCreateMutable();   // enemy boxes + snaplines
+    CGMutablePathRef headDot = CGPathCreateMutable(); // exact aim point (head bone)
     CGMutablePathRef blue = CGPathCreateMutable();   // teammate boxes (unused — hard-off)
     CGMutablePathRef orange = CGPathCreateMutable(); // prone/knocked enemies
     CGMutablePathRef dead = CGPathCreateMutable();   // dead enemies (dim grey + empty bar)
@@ -288,6 +292,15 @@ static uint64_t FFESPBoxHash(FFESPFrame *f, NSArray<FFPlayer *> *players) {
         if (cfg.espSnapline) {
             CGPathMoveToPoint(body, NULL, VW * 0.5f, VH);
             CGPathAddLineToPoint(body, NULL, b.x + b.width * 0.5f, b.y + b.height);
+        }
+
+        // 2026-12-18: mark the exact point the aimbot steers at (the
+        // live Head bone + lift). If this dot is not on the head, the
+        // bone resolver is not locked yet — it is the one visual that
+        // makes "aim lệch đầu" immediately obvious.
+        if (!b.dead && !b.mate) {
+            CGPathAddEllipseInRect(headDot, NULL,
+                CGRectMake(b.x + b.width * 0.5f - 2.f, b.y - 2.f, 4.f, 4.f));
         }
 
         // health bar (left of box): background ALWAYS (empty bar), fill
@@ -334,6 +347,10 @@ static uint64_t FFESPBoxHash(FFESPFrame *f, NSArray<FFPlayer *> *players) {
     CGContextSetLineWidth(ctx, 2.0);
     CGContextAddPath(ctx, orange);
     CGContextStrokePath(ctx);
+    [[UIColor colorWithRed:1 green:1 blue:0 alpha:0.95] setFill];
+    CGContextAddPath(ctx, headDot);
+    CGContextFillPath(ctx);
+
     // #155 dead enemy — dim grey (distinct from alive)
     [[UIColor colorWithRed:0.45 green:0.45 blue:0.45 alpha:0.8] setStroke];
     CGContextSetLineWidth(ctx, 1.5);
@@ -341,6 +358,7 @@ static uint64_t FFESPBoxHash(FFESPFrame *f, NSArray<FFPlayer *> *players) {
     CGContextStrokePath(ctx);
 
     CGPathRelease(red);
+    CGPathRelease(headDot);
     CGPathRelease(blue);
     CGPathRelease(orange);
     CGPathRelease(dead);
@@ -468,13 +486,16 @@ static uint64_t FFESPBoxHash(FFESPFrame *f, NSArray<FFPlayer *> *players) {
             b.width = bw;
             b.height = bh;
             b.mate = 0;                      // mates never drawn (hard-off)
-            b.dead = dead ? 1 : 0;           // dead → dim box + empty bar
-            b.knocked = (!dead && p.knocked) ? 1 : 0;   // prone enemy → orange
+            // 2026-12-18: "dead" for the BAR comes from the authoritative
+            // corpse signal (roster isDead / posture KNOCKDOWN / hp 0),
+            // never from hp alone — survival resets hp to 100/200 on
+            // death, which is the "thanh máu còn một nửa" the user saw.
+            BOOL corpse = p.charDead || dead;
+            b.dead = corpse ? 1 : 0;         // dim box + empty bar
+            b.knocked = (!corpse && (p.stanceDown || p.knocked)) ? 1 : 0;
             b.hasHp = (p.maxHp > 0) ? 1 : 0;
-            // #155: a dead enemy ALWAYS drains to an empty bar — the
-            // survival PRI reset to 100 was the half-bar bug.
-            b.hpPct = dead ? 0.f :
-                ((p.maxHp > 0) ? MIN(1.f, (float)p.hp / (float)p.maxHp) : 0.f);
+            b.hpPct = corpse ? 0.f :
+                ((p.maxHp > 0) ? MIN(1.f, MAX(0.f, (float)p.hp / (float)p.maxHp)) : 0.f);
 
             [_scratch append:b];
             [boxP addObject:p];

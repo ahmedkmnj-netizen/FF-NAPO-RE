@@ -15,12 +15,11 @@
 // the 30 Hz ESP pos phase.
 #import "FFGame.h"
 
-// #157: single source of truth for the UNVERIFIED approx head/chest
-// heights (standing 1.6 m / prone 0.55 m — head; prone chest 0.45 m /
-// standing chest 1.15 m). UNVERIFIED until the bone probe (0x718-0x778)
-// identifies the real head node on device — never re-tuned by hand.
-float FFApproxHeadHeight(BOOL knocked);
-float FFApproxChestHeight(BOOL knocked);
+// 2026-12-18: stance-aware heights for a whole player. Uses the value
+// the bone resolver measured (p.headHeight) when it is fresh, otherwise
+// the pose table. NEVER a bare 1.6 m constant.
+float FFPlayerHeadHeight(FFPlayer *p);
+float FFPlayerChestHeight(FFPlayer *p);
 
 @interface FFGameReader : NSObject
 
@@ -90,14 +89,36 @@ float FFApproxChestHeight(BOOL knocked);
 // swaps off the transform, not off this flag.
 - (BOOL)readFireState:(int *)aimType;
 
-// #129 real bones for the aimbot — Player ITransformNode head@0x6D0 /
-// chest@0x6E0 / neck@0x6D8 → node+0x10 Transform → posExt world pos.
-// STALE v1.135.2: fields moved to 0x718-0x768 (semantics unknown, not
-// mappable by batch) — refreshBones always reports unresolved and the
-// aimbot falls back to approx offsets.
-// boneMapDiag logs the node heights (0x718..0x768) once/15 s.
+// ============================================================
+// BONES (2026-12-18) — real skeleton, resolved by NAME
+// ============================================================
+// Entity.m_cachedTransformNodeDic @0x48 is
+//     Dictionary<string, ITransformNode>
+// so every entity exposes its own bone map, the same one the game's
+// GetTransformNode(name) walks. Reading "Head"/"Neck"/chest out of it
+// is exact (no index guessing) and stance-agnostic: the node is the
+// live animated Transform, so crouch / prone / jump are handled by the
+// skeleton itself instead of a hard-coded 1.6 m offset.
+- (BOOL)boneNodeFor:(uint64_t)player
+               name:(NSString * (^)(NSString *key))match
+                out:(uint64_t *)outNode;
+// Resolve + cache the head/chest/neck nodes of a player (2 Hz scan).
 - (void)refreshBones:(FFPlayer *)p;
+// Cheap per-frame update: recompute headPos/chestPos from the cached
+// nodes (falls back to the stance-aware constant when the skeleton is
+// not readable). Returns YES when the head came from a real bone.
+- (BOOL)refreshHeadFor:(FFPlayer *)p;
+// JKLBHBEFFAI physx pose (-1 = unknown this frame).
+- (int)poseFor:(uint64_t)player;
+// One-shot: dump every bone key of the local/selected entity (lets the
+// build self-document which rig names this version uses).
 - (void)boneMapDiag:(FFPlayer *)p;
+// Live focal length in PIXELS of the current view (0.5*W*|m0|,
+// 0.5*H*|m5|). The aim solver needs it to turn a pixel error into an
+// angle. Returns NO when no matrix is available.
+- (BOOL)cameraFocalX:(float *)fx y:(float *)fy;
+// Why the last head read used the fallback (0 = bone ok).
+- (NSString *)boneStateFor:(FFPlayer *)p;
 
 // Get current match status
 - (int)matchStatus;
@@ -115,7 +136,6 @@ float FFApproxChestHeight(BOOL knocked);
 // 16-float matrix (probed once on the camera native); w2sX: uses it
 // when active, otherwise falls back to our lookAt project:.
 - (void)beginFrameVP;
-- (void)dropVP;
 - (BOOL)vpOK;
 - (float)tanH;     // hip tan-half currently used by project()
 - (uint64_t)vpNat; // camera-native VP slot being probed (0 = none)

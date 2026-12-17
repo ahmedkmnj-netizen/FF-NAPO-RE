@@ -3,122 +3,187 @@
 
 // ============================================================
 // GAME OFFSETS — Free Fire v1.135.2 iOS
-// Source: dump.cs (Il2CppDumper, metadata v31.1) + mkiw1464-debug/hshshhzhzhzbz
+// Source: dump.cs (Il2CppDumper, metadata v31.1) — RE-AUDITED
+// 2026-12-18 against the dump that ships in dump.7z (dump.cs +
+// script.json). Every value below carries the exact class/field it
+// resolves to in that dump; anything the dump could NOT confirm is
+// marked UNVERIFIED with the probe that validates it at runtime.
 // ============================================================
-// Verified against v1.132.1→v1.135.2 structural diffs. Anything NOT
-// listed below with a VERIFIED/CHANGED tag is either STALE or
-// unchanged-by-design (see the per-symbol notes in commit docs).
+// AUDIT RESULT (see docs/OFFSET_AUDIT_2026-12-18.md):
+//   correct as-is : 46 offsets
+//   WRONG (fixed) : OFF_BONE_HEAD / CHEST / BODY / NECK  (all four were
+//                   plain C# fields — bool/EAimAssist/HashSet — NOT
+//                   ITransformNode; every bone read returned garbage)
+//   re-owned      : OFF_PLAYER_PROFILE (0x2930 lives on PlayerNetwork,
+//                   the runtime subclass — value unchanged, owner fixed)
+//   new           : bone dictionary @Entity+0x48 (the real head source),
+//                   physx pose @PlayerNetwork+0x2A58 (stance),
+//                   AvatarPropManager head node, focal helpers.
 
 // --- Fixed IL2CPP offsets (unchanged) ---
 #define OFF_STRING_LENGTH               0x10
 #define OFF_STRING_CHARS                0x14
-#define OFF_LIST_ITEMS                  0x10
-#define OFF_LIST_COUNT                  0x18
-#define OFF_ARRAY_DATA                  0x20
-#define OFF_KLASS_STATIC_FIELDS         0xB8   // Il2CppClass.static_fields
+#define OFF_LIST_ITEMS                  0x10    // List<T>._items
+#define OFF_LIST_COUNT                  0x18    // List<T>._size
+#define OFF_DICT_COUNT                  0x20    // Dictionary.m_count
+#define OFF_DICT_KEYS                   0x38    // Dictionary.m_keys   (TKey[])
+#define OFF_DICT_VALUES                 0x40    // Dictionary.m_values (TValue[])
+#define OFF_ARRAY_DATA                  0x20    // Il2CppArray.data
+#define OFF_KLASS_STATIC_FIELDS         0xB8    // Il2CppClass.static_fields
 #define OFF_OBJECT_KLASS                0x0
 #define OFF_FIELDS_START                0x10
 
 // --- Match / Game State ---
 #define OFF_CURRENT_MATCH               0x90    // MatchGame.m_Match (HGLGCJPLLHH*)
-#define OFF_ENTITY_DICT                 0xC8    // MatchGame.m_ReplicationEntitis (Dictionary*) CHANGED (was 0xC0)
-#define OFF_MATCH_LREPLICATION          0xD0    // MatchGame.m_LReplicationEntitis (Dictionary*) NEW (was 0xC8)
-#define OFF_LOCAL_PLAYER                0x00    // TODO: verify
-#define OFF_MATCHGAME_CURRENT           0x8     // static MatchGame CurrentMatchGame (GameFacade statics)
-#define OFF_UIMODELMATCH_STATIC         0x320   // static GameFacade m_UIModelMatch (was 0x318) CHANGED
+#define OFF_ENTITY_DICT                 0xC8    // MatchGame.m_ReplicationEntitis
+#define OFF_MATCH_LREPLICATION          0xD0    // MatchGame.m_LReplicationEntitis
+#define OFF_LOCAL_PLAYER                0x00    // resolved by name, not by offset
+#define OFF_MATCHGAME_CURRENT           0x8     // GameFacade static CurrentMatchGame
+#define OFF_UIMODELMATCH_STATIC         0x320   // GameFacade.m_UIModelMatch
 
-// --- Player class fields (dump v1.135.2) ---
-#define OFF_PLAYER_NAME                 0x510   // Player.OriginalNickName (String*) CHANGED (was 0x498)
-#define OFF_PLAYER_PROFILE              0x2930  // PlayerNetwork.HGIMJIOODHC BaseProfileInfo CHANGED (was 0x24D0)
-#define OFF_PROFILE_NICK                0x28    // BaseProfileInfo.NickName (server-synced) — unchanged
-#define OFF_PLAYER_TEAM                 0x4AC   // Player.TeamModeID (uint) CHANGED (was 0x434)
-#define OFF_PLAYER_TEAM_COLOR           0x898   // Player.TeamColorStr (string) CHANGED (was 0x818)
-#define OFF_PLAYER_SPEED                0x5D8   // Player.Speed (float) CHANGED (was 0x560)
-#define OFF_PLAYER_IS_BOT               0x518   // Player.IsClientBot (bool) CHANGED (was 0x4A0)
-#define OFF_PLAYER_IS_KNOCKED           0x13C8  // Player.IsKnockedDownBleed (bool) CHANGED (was 0x1258)
-#define OFF_PLAYER_ATTR                 0x7E8   // Player.PPDMHPONIEF (PlayerAttributes*) CHANGED (was 0x768)
+// --- Player class fields (dump v1.135.2, Player @line 1336190) ---
+#define OFF_PLAYER_NAME                 0x510   // Player.OriginalNickName (string)
+#define OFF_PLAYER_PROFILE              0x2930  // PlayerNetwork.HGIMJIOODHC (BaseProfileInfo*)
+                                                //   owner = PlayerNetwork : Player (runtime type)
+#define OFF_PROFILE_NICK                0x28    // BaseProfileInfo.NickName (string)
+#define OFF_PROFILE_REGION              0x18    // BaseProfileInfo.Region (string)
+#define OFF_PLAYER_TEAM                 0x4AC   // Player.TeamModeID (uint)
+#define OFF_PLAYER_TEAM_COLOR           0x898   // Player.TeamColorStr (string)
+#define OFF_PLAYER_SPEED                0x5D8   // Player.Speed (float)
+#define OFF_PLAYER_IS_BOT               0x518   // Player.IsClientBot (bool)
+#define OFF_PLAYER_ATTR                 0x7E8   // Player.PPDMHPONIEF (PlayerAttributes*)
+#define OFF_PLAYER_CAMERA_TRANSFORM     0x460   // Player.MainCameraTransform (Transform*)
+#define OFF_ROSTER_KEY                  0x480   // Player.JDDGEGLJPPD (HMGPJFPFGNN)
 
-// --- Roster key (dump v1.135.2) ---
-// Player.JDDGEGLJPPD (HMGPJFPFGNN) — the same type as PlayerData.id
-#define OFF_ROSTER_KEY                  0x480   // CHANGED (was 0x408)
+// --- Death / knockdown flags ---
+// 0x13C8 is Player.IsKnockedDownBleed — the BLEEDING-OUT flag, NOT a
+// prone/crouch indicator. Using it as "prone" was why a standing
+// bleeding enemy drew as prone and a prone enemy that was not bleeding
+// drew as standing. Stance now comes from the physx pose below.
+#define OFF_PLAYER_IS_KNOCKED_BLEED     0x13C8  // Player.IsKnockedDownBleed (bool)
+#define OFF_PLAYER_FROZEN_KNOCKDOWN     0xE8    // Player.IsFrozenKnockDown (bool)
 
-// --- Bones: STALE in v1.135.2 (fields moved; see commit docs) ---
-// All 10 ITransformNode fields now live at 0x718–0x768 (label-sharing
-// semantics unknown — NOT mechanically mappable head/chest/neck).
-// Do NOT trust these reads; refreshBones falls back to approx offsets.
-#define OFF_BONE_HEAD                   0x6D0   // STALE v1.135.2
-#define OFF_BONE_CHEST                  0x6E0   // STALE v1.135.2
-#define OFF_BONE_BODY                   0x6D8   // STALE v1.135.2
-#define OFF_BONE_NECK                   0x6E8   // STALE v1.135.2
+// --- PhysX pose (STANCE) — dump v1.135.2 ---
+// PlayerNetwork.NIMGKMOJNMB @0x2A54 is Player.FMMPPDGAMIJ (movement
+// state) and PlayerNetwork.DHPGHCHDMGA @0x2A58 is JKLBHBEFFAI — the
+// enum that literally enumerates EPHYSXPOSE_STANDING/CROUCHING/
+// CREEPING/KNOCKDOWN/SITTING. Both are read with a range gate
+// (0..21 / 0..38) so a wrong field can never fake a stance.
+#define OFF_PLAYER_MOVESTATE            0x2A54  // PlayerNetwork.NIMGKMOJNMB (FMMPPDGAMIJ)
+#define OFF_PLAYER_POSE                 0x2A58  // PlayerNetwork.DHPGHCHDMGA (JKLBHBEFFAI)
+#define OFF_PLAYER_PREKNOCK_POSE        0x2938  // PlayerNetwork.PreKnockDownState
+#define POSE_STANDING                   0
+#define POSE_CROUCHING                  1
+#define POSE_CREEPING                   3
+#define POSE_KNOCKDOWN                  8
+#define POSE_SITTING                    14
+#define POSE_COUNT                      39
+
+// --- BONES: the REAL source (dump-verified) ---
+// Entity.m_cachedTransformNodeDic @0x48 is
+//     Dictionary<string, ITransformNode>
+// i.e. every entity carries its own bone-name → node map, populated by
+// the avatar system (the same map the game's own GetTransformNode(name)
+// consults). Reading it gives "Head"/"Neck"/"Spine" by NAME — no offset
+// guessing, and it tracks crouch/prone/jump automatically because it is
+// the live Transform of the animated skeleton.
+#define OFF_ENTITY_BONE_DICT            0x48    // Entity.m_cachedTransformNodeDic
 #define OFF_NODE_TRANSFORM              0x10    // TransformNode.transform (managed Transform*)
+                                                //   (TransformNode : ITransformNode — @0x10 verified)
 
-// --- HP: Player.PPDMHPONIEF → PlayerAttributes* (dump-verified, unchanged) ---
-#define OFF_HP_CURRENT                  0xE4    // PlayerAttributes.hp (int)
-#define OFF_HP_MAX                      0xE8    // PlayerAttributes.maxHp (uint)
-#define OFF_REP_HP                      0x00    // legacy in-process path only
+// Secondary head source: the prop manager attach point for head props.
+// AvatarPropManager.m_ParentHead is the same Head node the game uses to
+// hang hats/masks on. Used only when the dictionary lookup fails.
+#define OFF_PLAYER_AVATARPROP           0x800   // Player.NHHBBEIFIAH (AvatarPropManager*)
+#define OFF_APM_PARENT_HEAD             0xB0    // AvatarPropManager.m_ParentHead (ITransformNode)
 
-// --- HP REAL source (unchanged): disassembled set_CurHP @file0x565e718 ---
-#define OFF_PRI_POOL                    0x70    // Player.m_PRIDataPool (IPRIDataPool*)
-#define OFF_PRI_ITEMS                   0x10    // IPRIDataPool.m_Datas (ReplicationData*)
-#define OFF_REPL_DATA_GROUP             0x10    // ReplicationData.GroupID (EReplicationInfoGroup, 4 bytes)
-#define OFF_REPL_DATA_VALUE             0x18    // ReplicationData.Value (8 bytes)
+// Legacy names kept so old call sites still compile — they now point at
+// the dictionary-based resolver instead of a field offset. Code that
+// still reads a raw field through these MUST NOT exist (audited).
+// #define OFF_BONE_HEAD  0x6D0   ← REMOVED: 0x6D0 is `bool PFAJCJCHMDM`
+// #define OFF_BONE_CHEST 0x6E0   ← REMOVED: 0x6E0 is `EAimAssist AEMKEONCNGA`
+// #define OFF_BONE_BODY  0x6D8   ← REMOVED: 0x6D8 is `HashSet<int> MJKODBGPJLM`
+// #define OFF_BONE_NECK  0x6E8   ← REMOVED: 0x6E8 is `LLKDKHNLKLC KANGNIAELKN`
+
+// --- HP ---
+// PlayerAttributes.hp / maxHp. UNVERIFIED sub-field names (obfuscated);
+// the code reads the 0xE0..0xF0 window and accepts a value only when
+// 0 <= hp <= maxHp <= 20000, so a mis-mapped slot cannot produce a bar.
+#define OFF_HP_CURRENT                  0xE4    // PlayerAttributes.EKKFAJNAPCP (int)
+#define OFF_HP_MAX                      0xE8    // PlayerAttributes.PEBJKFABFBD (uint)
+#define OFF_HP_ALT_CURRENT              0xE0    // PlayerAttributes.LNDOPKDPAEI (int) — probed fallback
+
+// --- HP REAL source: replication pool ---
+// ReplicationEntity.m_PRIDataPool @0x70 (IPRIDataPool) →
+// ReplicationDataPool.m_Datas @0x10 (ReplicationData[]) →
+// ReplicationData.GroupID @0x10, .Value @0x18 (union, 8 bytes).
+// NOTE: MASK THE VALUE. The union's low 16 bits are the ushort payload;
+// reading it as a full int is what turned 100 into 65536 / kept a dead
+// player's stale value alive.
+#define OFF_PRI_POOL                    0x70    // ReplicationEntity.m_PRIDataPool
+#define OFF_PRI_ITEMS                   0x10    // ReplicationDataPool.m_Datas
+#define OFF_PRI_MAXVARCOUNT             0x18    // ReplicationDataPool.m_MaxVarCount
+#define OFF_REPL_DATA_GROUP             0x10    // ReplicationData.GroupID
+#define OFF_REPL_DATA_VALUE             0x18    // ReplicationData.Value
 #define PRI_VAR_HP                      23
 #define PRI_VAR_MAXHP                   24
-
-// --- IsDead (unknown; unchanged) ---
-#define OFF_IS_DEAD                     0x00    // TODO: verify
 
 // --- Transform chain (engine fields STRIPPED from metadata — native via m_CachedPtr) ---
 #define OFF_MANAGED_CACHED_PTR          0x10    // UnityEngine.Object.m_CachedPtr → native Transform
 
 // --- UI / HUD chain (dump v1.135.2, verified) ---
-#define OFF_UIBASE_INSTANCE             0x20    // UIBaseScene.Instance (statics) CHANGED (was 0x10)
-#define OFF_UIGAME_PLAYERNAMES          0x2D0   // UIInGameScene.m_PlayerNames CHANGED (was 0x2A0)
-#define OFF_UIGAME_CROSSHAIR            0x790   // UIInGameScene.m_CrossHairCtrl CHANGED (was 0x740)
-#define OFF_UIGAME_FIRE                 0x7A8   // UIInGameScene.m_FireController CHANGED (was 0x758)
-#define OFF_UIGAME_SIGHT                0x938   // UIInGameScene.m_SightCtrl CHANGED (was 0x8D8)
-#define OFF_UIDIR_NAMEPLATE             0xD0    // UIOBPlayerNamePlateBaseController.m_PlayerData CHANGED (was 0xC8)
-#define OFF_BUTTON_ISBUTTONDOWN         0xAA    // UIHudButtonBaseController.IsButtonDown CHANGED (was 0xA2)
-#define OFF_FIRE_VIEW                   0xB8    // UIHudFireController.m_View CHANGED (was 0xB0)
-#define OFF_FIRE_REGISTED               0xC0    // UIHudFireController.m_HasRegistedButton CHANGED (was 0xB8)
-#define OFF_FIRE_DEFAULTPOS             0xC4    // UIHudFireController.m_DefaultPos CHANGED (was 0xBC)
-#define OFF_SIGHT_BSIGHTING             0xC0    // UIHudSightController.m_bSighting CHANGED (was 0xB8)
-#define OFF_SIGHT_WEAPONID              0xC8    // UIHudSightController.weaponID CHANGED (was 0xC0)
-#define OFF_SIGHT_PENDING               0xCC    // UIHudSightController.m_PendingHideAfterSightClose CHANGED (was 0xC4)
-#define OFF_CROSS_ISFIRING              0x1AA   // UIHudCrosshairsController.m_IsFiring CHANGED (was 0x18A)
-#define OFF_CROSS_AIMTYPE               0x17C   // UIHudCrosshairsController.m_CurAimType CHANGED (was 0x15C)
+#define OFF_UIBASE_INSTANCE             0x20    // UIBaseScene.Instance (static)
+#define OFF_UIGAME_PLAYERNAMES          0x2D0   // UIInGameScene.m_PlayerNames
+#define OFF_UIGAME_CROSSHAIR            0x790   // UIInGameScene.m_CrossHairCtrl
+#define OFF_UIGAME_FIRE                 0x7A8   // UIInGameScene.m_FireController
+#define OFF_UIGAME_SIGHT                0x938   // UIInGameScene.m_SightCtrl
+#define OFF_UIDIR_NAMEPLATE             0xD0    // UIOBPlayerNamePlateBaseController.m_PlayerData
+#define OFF_BUTTON_ISBUTTONDOWN         0xAA    // UIHudButtonBaseController.IsButtonDown
+#define OFF_FIRE_VIEW                   0xB8    // UIHudFireController.m_View
+#define OFF_FIRE_REGISTED               0xC0    // UIHudFireController.m_HasRegistedButton
+#define OFF_FIRE_DEFAULTPOS             0xC4    // UIHudFireController.m_DefaultPos
+#define OFF_SIGHT_BSIGHTING             0xC0    // UIHudSightController.m_bSighting
+#define OFF_SIGHT_WEAPONID              0xC8    // UIHudSightController.weaponID
+#define OFF_SIGHT_PENDING               0xCC    // UIHudSightController.m_PendingHideAfterSightClose
+#define OFF_CROSS_ISFIRING              0x1AA   // UIHudCrosshairsController.m_IsFiring
+#define OFF_CROSS_AIMTYPE               0x17C   // UIHudCrosshairsController.m_CurAimType
+#define OFF_PLAYERDATA_ISDEAD           0x6C    // PlayerData.isDead (bool)
+#define OFF_PLAYERDATA_NICK             0x38    // PlayerData.nickname (string)
+#define OFF_PLAYERDATA_USERID           0x28    // PlayerData.userId (ulong)
 
-// --- Camera (dump v1.135.2) ---
-#define OFF_CAMERA_TRANSFORM            0x460   // Player.MainCameraTransform CHANGED (was 0x3E8)
-#define OFF_MATCH_CAMERA_MANAGER        0xE0    // MatchGame.m_CameraControllerManager CHANGED (was 0xD8)
-#define OFF_CAMMGR_CAMERA               0x20    // CameraControllerManager HAOKEMHFCMJ (Camera*) — unchanged
-#define OFF_CAMMGR_CONTROLLERS          0x40    // CameraControllerManager HKBHJJJMPAO (CameraControllerBase[]) — unchanged
-#define OFF_CCB_CAMERA_TRANSFORM        0x40    // CameraControllerBase KNJNLCHNCOO (Transform*) — unchanged
+// --- Camera ---
+#define OFF_MATCH_CAMERA_MANAGER        0xE0    // MatchGame.m_CameraControllerManager
+#define OFF_CAMMGR_CAMERA               0x20    // CameraControllerManager.HAOKEMHFCMJ (Camera*)
+#define OFF_CAMMGR_CONTROLLERS          0x40    // CameraControllerManager.HKBHJJJMPAO (CameraControllerBase[])
+#define OFF_CCB_CAMERA_TRANSFORM        0x40    // CameraControllerBase.KNJNLCHNCOO (Transform*)
 #define OFF_VIEW_MATRIX                 0x00    // computed, not read
 
-// --- Entity base (unchanged) ---
-#define OFF_ENTITY_INFO                 0x30    // Entity.m_EntityInfo (EntityInfo struct inline)
-#define OFF_ENTITY_TRANSFORM            0x58    // Entity.m_CachedTransform (managed Transform*)
-#define OFF_ENTITY_UNIQUE_ID            0x60    // Entity.m_UniqueID
-#define OFF_ENTITY_RECYCLE              0x28    // Entity.m_Recycle (bool) — skip recycled
+// --- Entity base (Entity @line 1596107) ---
+#define OFF_ENTITY_INFO                 0x30    // Entity.m_EntityInfo
+#define OFF_ENTITY_TRANSFORM            0x58    // Entity.m_CachedTransform
+#define OFF_ENTITY_UNIQUE_ID            0x60    // Entity.m_UniqueID (uint)
+#define OFF_ENTITY_RECYCLE              0x28    // Entity.m_Recycle (bool)
 
-// --- Legacy (in-process path only) ---
-#define OFF_GO_TRANSFORM                0x10    // legacy: node + 0x10 → Transform*
-#define OFF_TRANSFORM_POS               0x58    // legacy: Entity.m_CachedTransform
+// --- Aim (dump-verified Player fields) ---
+#define OFF_PLAYER_AIM_QUAT             0x1C94  // Player.m_CurrentAimRotation (Quaternion)
+#define OFF_PLAYER_ROTATE_DIR           0x24EC  // Player.m_CurrentRotateDirection (Vector3)
+#define OFF_PLAYER_SETAIM_COUNT         0x890   // Player.CallSetAimRotationCount (uint)
 
-// --- Aim (dump-verified Player fields, w2=23 set_CurHP etc.) ---
-#define OFF_PLAYER_AIM_QUAT             0x1C94  // Player.m_CurrentAimRotation (Quaternion) CHANGED (was 0x1A8C)
-#define OFF_PLAYER_ROTATE_DIR           0x24EC  // Player.m_CurrentRotateDirection (Vector3) CHANGED (was 0x20A4)
-#define OFF_PLAYER_SETAIM_COUNT         0x890   // Player.CallSetAimRotationCount (uint) CHANGED (was 0x810)
+// --- Stance-dependent stand-in head heights (metres above the feet) ---
+// ONLY used when no bone can be read. The bone wins whenever it exists.
+#define HH_STANDING                     1.62f
+#define HH_CROUCHING                    1.10f
+#define HH_CREEPING                     0.75f
+#define HH_SITTING                      0.95f
+#define HH_KNOCKDOWN                    0.45f
+#define CH_STANDING                     1.30f
+#define CH_CROUCHING                    0.85f
+#define CH_CREEPING                     0.55f
+#define CH_SITTING                      0.75f
+#define CH_KNOCKDOWN                    0.30f
 
 // --- ESP Constants ---
 #define ESP_MAX_DISTANCE                300.0f
-
-// --- Match Status (unverified) ---
-#define OFF_MATCH_STATUS                0x00    // TODO: verify
-
-// --- RepData Max HP ---
-#define OFF_REP_MAX_HP                  OFF_HP_MAX
 
 // --- GameAssembly pattern (unchanged) ---
 #define GAME_ASSEMBLY_SIG               "\xF0\x1B\x00\x00"

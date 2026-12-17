@@ -6,6 +6,8 @@
 #import "FFConfig.h"
 #import "FFOffsets.h"
 #import "FFAim.h"
+#include "FFAimMath.h"
+#include "FFBone.h"
 #import <AVFoundation/AVFoundation.h>
 #include <math.h>
 #include <unistd.h>
@@ -351,8 +353,11 @@ static NSData *FFSilentWAVData(void) {
             // ESP box all agree on the same point. #152's 0.8 m box-center
             // hack made the cone reject prone enemies whenever the offset
             // drifted, while the aim itself flew at a different point.
-            float headH = FFApproxHeadHeight(p.knocked);
-            CGPoint hs = [reader w2sX:p.worldPos.x y:p.worldPos.y + headH z:p.worldPos.z];
+            // 2026-12-18: the cone gate, the sticky-lock test and the aim
+            // point are the SAME point — the live head bone (headPos).
+            // Using worldPos + a constant here was the reason a crouching
+            // or knocked enemy never entered the cone at head height.
+            CGPoint hs = [reader w2sX:p.headPos.x y:p.headPos.y z:p.headPos.z];
             if (!isfinite(hs.x) || !isfinite(hs.y) || hs.x < -9990.f) { rOff++; continue; }
             float dx = (float)hs.x - (float)screenCenter.x;
             float dy = (float)hs.y - (float)screenCenter.y;
@@ -403,10 +408,12 @@ static NSData *FFSilentWAVData(void) {
             if (isfinite(wp.x) && isfinite(wp.y) && isfinite(wp.z) &&
                 !(wp.x == 0 && wp.y == 0 && wp.z == 0) && fabsf(wp.x) <= 2000.f && fabsf(wp.z) <= 2000.f) {
                 t.worldPos = wp;
-                float hh = FFApproxHeadHeight(t.knocked);
-                t.headPos = (FFVector3){wp.x, wp.y + hh, wp.z};
-                float chh = FFApproxChestHeight(t.knocked);
-                t.chestPos = (FFVector3){wp.x, wp.y + chh, wp.z};
+                // live skeleton first (jump/crouch/prone), pose table after
+                if (![reader refreshHeadFor:t]) {
+                    float hh = FFPlayerHeadHeight(t);
+                    t.headPos = (FFVector3){wp.x, wp.y + hh, wp.z};
+                    t.chestPos = (FFVector3){wp.x, wp.y + FFPlayerChestHeight(t), wp.z};
+                }
             }
             // 1 line / 2 s answers "is the aim locking the real head".
             if (nowT - sHeadLogAt > 2.0) {
@@ -436,60 +443,55 @@ static NSData *FFSilentWAVData(void) {
             return;
         }
 
-        // #157 bones UNSUPPORTED in v1.135.2 (semantics of the
-        // 0x718-0x778 ITransformNode fields unknown, no strings/IL in
-        // the dump) — boneMapDiag is the only way to find the head.
-        // Refresh bones are never dispatched; the approx offsets
-        // (+1.6 head / +1.15 chest / +1.42 neck) carry the aim and are
-        // logged every 2 s so the value is verifiable.
+        // ============================================================
+        // TARGET POINT  (2026-12-18)
+        // ============================================================
+        // headPos / chestPos now come from the LIVE SKELETON — the
+        // "Head" node resolved by name out of Entity+0x48's
+        // Dictionary<string, ITransformNode> (see
+        // FFBoneReader / refreshHeadFor). They follow crouch, crawl,
+        // sitting, knock-down and jumping by construction, which is
+        // exactly what the old "worldPos + 1.6 m" constant could not do
+        // ("địch ngồi/nằm aim không theo đầu", "lệch khi chênh độ cao").
         [reader boneMapDiag:best];
         FFVector3 tgt = best.headPos;
         int ab = cfg.aimBone;   // 0 head, 1 chest, 2 body, 3 neck
-        // #157: the head target must come from the same helper the ESP
-        // and the cone gate use — NEVER a hand-tuned constant. When bones
-        // are unresolvable (v1.135.2) the approx fallback is used and the
-        // head height is LOGGED each tick so the value can be verified.
         if (ab == 2) {
             tgt = best.worldPos;
-            tgt.y += best.knocked ? 0.45f : 0.9f;   // #131 body = torso height, not the feet
-        } else {
-            int bi = (ab == 1) ? 1 : (ab == 3) ? 2 : 0;
-            if (best.bones.ok[bi]) {
-                tgt.x = best.bones.pos[bi].x + (best.worldPos.x - best.bones.ref.x);
-                tgt.y = best.bones.pos[bi].y + (best.worldPos.y - best.bones.ref.y);
-                tgt.z = best.bones.pos[bi].z + (best.worldPos.z - best.bones.ref.z);
-            } else if (bi == 2) {
-                tgt = best.worldPos; tgt.y += best.knocked ? 0.55f : 1.42f;   // neck approx
-            } else if (bi == 1) {
-                tgt = best.chestPos;                   // chest approx (knocked-aware)
-            } else {
-                // head: the exact point the ESP box tops out at — NEVER the feet.
-                tgt = best.headPos;
-            }
+            tgt.y += best.knocked ? HH_KNOCKDOWN : 0.90f;   // torso, not feet
+        } else if (ab == 1) {
+            tgt = best.chestPos;
         }
+        // ab == 0 / 3 → headPos (chestPos is the neck when the head bone
+        // is unavailable, so aimBone 3 degrades gracefully).
 
-        // ---- direction + quaternion ------------------------------------
-        // #150: aim from the ACTUAL camera eye when the pose walk is valid
-        // (lying down / crouch / scope all read the same source the game's
-        // crosshair uses). worldPos+1.6 is kept only as the dead-pose fallback.
-        FFVector3 src = lp.headPos;   // eye level ≈ head
-        BOOL srcFromCamPose = NO;
-        if ([reader camPoseValid]) {
-            // camEye: writes a 3-float array (x,y,z).
-            float camXYZ[3] = {0.f, 0.f, 0.f};
-            [reader camEye:camXYZ];
-            if (isfinite(camXYZ[0]) && isfinite(camXYZ[1]) && isfinite(camXYZ[2]) &&
-                (fabsf(camXYZ[0]) > 0.01f || fabsf(camXYZ[1]) > 0.01f || fabsf(camXYZ[2]) > 0.01f)) {
-                src.x = camXYZ[0]; src.y = camXYZ[1]; src.z = camXYZ[2];
-                srcFromCamPose = YES;
-            }
-        }
-        FFAimVec3 dir = {tgt.x - src.x, tgt.y - src.y, tgt.z - src.z};
-        float fl = sqrtf(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);
-        if (fl < 0.5f) return;
-        dir.x /= fl; dir.y /= fl; dir.z /= fl;
-        float tq[4];
-        [FFAim quatFromDir:dir pitchSign:pitchSign out:tq];
+        // ============================================================
+        // STEERING  (2026-12-18 — closed loop in SCREEN space)
+        // ============================================================
+        // The old path built an ABSOLUTE quaternion from the world
+        // direction (eye → target) and slerped the game's quaternion
+        // toward it. That is exact only if the pivot the game rotates
+        // about is bit-for-bit the point we call "eye" and the target is
+        // exactly the point the game hit-tests. Every discrepancy shows
+        // up as an angular offset — and because the offset is multiplied
+        // by the elevation difference, the visible result was
+        // "địch cao hơn → aim xuống dưới; địch thấp hơn → aim lên trên".
+        // Jumping moved the pivot, so the aim slid off the body again.
+        //
+        // The new step is INCREMENTAL and self-measuring: the target is
+        // projected through the SAME VP matrix the ESP draws with, the
+        // pixel error from the crosshair is converted to an angle with
+        // the live focal, and that exact angle is applied to the aim
+        // quaternion the game currently holds. Whatever the pivot, the
+        // scope offset or the FOV, the residual is re-measured every
+        // tick and driven to zero — and a sign convention that is wrong
+        // for this build is detected and flipped at runtime instead of
+        // being latched once per session from a possibly-stale matrix.
+        CGPoint tScr = [reader w2sX:tgt.x y:tgt.y z:tgt.z];
+        BOOL haveScreen = isfinite(tScr.x) && isfinite(tScr.y) && tScr.x > -9990.f;
+        float focalX = 0.f, focalY = 0.f;
+        BOOL haveFocal = [reader cameraFocalX:&focalX y:&focalY] &&
+                         focalX > 1.f && focalY > 1.f;
 
         FFMemory *mem = [FFMemory shared];
         uint64_t aimAddr = lp.address + OFF_PLAYER_AIM_QUAT;
@@ -506,28 +508,117 @@ static NSData *FFSilentWAVData(void) {
         }
         float cn = sqrtf(cur[0]*cur[0] + cur[1]*cur[1] + cur[2]*cur[2] + cur[3]*cur[3]);
         if (!(cn > 0.5f && cn < 2.f)) { cur[0] = 0.f; cur[1] = 0.f; cur[2] = 0.f; cur[3] = 1.f; }
+        else { for (int i = 0; i < 4; i++) cur[i] /= cn; }
 
-        // ---- smoothing: slerp, capped turn rate, snap deadband --------
+        // ---- smoothing / rate limit ------------------------------------
         static CFAbsoluteTime sAimLast = 0;
         float dt = nowT - sAimLast;
         sAimLast = nowT;
         if (dt < 1.f / 240.f) dt = 1.f / 240.f;
         if (dt > 1.f / 20.f) dt = 1.f / 20.f;
 
-        float err = [FFAim angleBetween:cur target:tq];
-        // "Smooth" = fraction of the remaining angle closed per tick
-        // (1/3 with the default 3.0 — same as before the fix).
-        float step = err / MAX(cfg.aimSmooth, 1.f);
-        // Hard turn-rate ceiling: a single huge delta is what makes aim
-        // visibly "teleport" and then snap back (game clamps it).
-        float cap = cfg.aimMaxTurnRate * 3.14159265358979f / 180.f * dt;
-        if (step > cap) step = cap;
-        // Deadband: once inside the snap radius, write the target exactly
-        // — this is what stops the aim from orbiting a head.
-        if (err <= cfg.aimSnapDeg * 3.14159265358979f / 180.f)
-            step = err + 0.0005f;
+        // "smooth" = how many ticks the whole turn is spread over; the
+        // closed loop re-measures anyway, so the gain only shapes the
+        // feel. It never drops below 0.25 or the loop could stall.
+        float gain = 1.f / MAX(cfg.aimSmooth, 1.f);
+        if (gain < 0.25f) gain = 0.25f;
+        if (gain > 1.f) gain = 1.f;
+        if (cfg.aimSnapDeg > 0.f) {
+            // deadband: once the target is inside the snap radius we
+            // land on it in one tick (stops the aim orbiting a head)
+            if (haveScreen) {
+                float snapPx = (focalY > 1.f)
+                    ? focalY * tanf(cfg.aimSnapDeg * 3.14159265f / 180.f)
+                    : 3.f;
+                float dxs = (float)tScr.x - (float)screenCenter.x;
+                float dys = (float)tScr.y - (float)screenCenter.y;
+                if (sqrtf(dxs * dxs + dys * dys) <= snapPx) gain = 1.f;
+            }
+        }
+        float maxStepRad = cfg.aimMaxTurnRate * 3.14159265f / 180.f * dt;
+        if (maxStepRad < 0.02f) maxStepRad = 0.02f;   // ≥1.1° per tick
+
+        // ---- learned sign conventions ----------------------------------
+        // A build whose quaternion pitch axis is inverted would make the
+        // loop diverge; instead of trusting a one-shot calibration taken
+        // against a possibly stale matrix, watch the residual: if it keeps
+        // GROWING while we steer, flip. This is the self-heal for
+        // "aim ngược lên/xuống khi chênh độ cao".
+        static int sSignYaw = 1, sSignPitch = 1;
+        static float sPrevErrPx = -1.f;
+        static int   sWorseTicks = 0;
+        static CFAbsoluteTime sSignLogAt = 0;
+
+        float errPx = 0.f;
+        if (haveScreen) {
+            float dxs = (float)tScr.x - (float)screenCenter.x;
+            float dys = (float)tScr.y - (float)screenCenter.y;
+            errPx = sqrtf(dxs * dxs + dys * dys);
+            if (sPrevErrPx > 0.f) {
+                if (errPx > sPrevErrPx + 6.f) sWorseTicks++;
+                else if (errPx < sPrevErrPx - 2.f) sWorseTicks = 0;
+            }
+            sPrevErrPx = errPx;
+            if (sWorseTicks >= 12) {
+                sWorseTicks = 0;
+                sSignYaw = -sSignYaw;
+                sSignPitch = -sSignPitch;
+                sPrevErrPx = -1.f;
+                if (nowT - sSignLogAt > 2.0) {
+                    sSignLogAt = nowT;
+                    void (^hS)(NSString *) = reader.logHandler;
+                    if (hS) hS([NSString stringWithFormat:
+                        @"aim: residual growing → flipped aim convention (yaw=%d pitch=%d)",
+                        sSignYaw, sSignPitch]);
+                }
+            }
+        } else {
+            sPrevErrPx = -1.f;
+        }
+
+        // ---- aim source + world direction -------------------------------
+        // Used by (a) the cold-start absolute solve and (b) the
+        // rotate-direction fallback channel. The camera eye is preferred
+        // when the pose walk is valid; the local head bone is the
+        // second choice (it also tracks jump / crouch / prone).
+        FFVector3 aimSrc = lp.headPos;
+        BOOL srcFromCamPose = NO;
+        if ([reader camPoseValid]) {
+            float camXYZ[3] = {0.f, 0.f, 0.f};
+            [reader camEye:camXYZ];
+            if (isfinite(camXYZ[0]) && isfinite(camXYZ[1]) && isfinite(camXYZ[2]) &&
+                (fabsf(camXYZ[0]) > 0.01f || fabsf(camXYZ[1]) > 0.01f ||
+                 fabsf(camXYZ[2]) > 0.01f)) {
+                aimSrc.x = camXYZ[0]; aimSrc.y = camXYZ[1]; aimSrc.z = camXYZ[2];
+                srcFromCamPose = YES;
+            }
+        }
+        FFAimVec3 dir = {tgt.x - aimSrc.x, tgt.y - aimSrc.y, tgt.z - aimSrc.z};
+        float fl = sqrtf(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);
+        if (fl < 0.3f) return;
+        dir.x /= fl; dir.y /= fl; dir.z /= fl;
+
+        // ---- the step ---------------------------------------------------
         float q[4];
-        [FFAim slerpStep:cur target:tq maxStep:step out:q];
+        float err = 0.f;                 // telemetry: applied step (rad)
+        if (haveScreen && haveFocal) {
+            FFAimStepScreen(cur, (float)tScr.x, (float)tScr.y,
+                            (float)screenCenter.x, (float)screenCenter.y,
+                            focalX, focalY, gain, maxStepRad,
+                            sSignYaw, sSignPitch, q);
+            err = FFQuatAngle(cur, q);
+        } else {
+            // No matrix yet (cold start) → absolute solve from the real
+            // eye, which is still correct enough to acquire the target;
+            // the closed loop takes over as soon as VP validates.
+            float d3f[3] = {dir.x, dir.y, dir.z};
+            float tq[4];
+            FFQuatFromDir(d3f, pitchSign, tq);
+            err = FFQuatAngle(cur, tq);
+            float step = err / MAX(cfg.aimSmooth, 1.f);
+            if (step > maxStepRad) step = maxStepRad;
+            FFQuatSlerpStep(cur, tq, step, q);
+        }
 
         // ---- write + verify -------------------------------------------
         static uint64_t sAimAddr = 0;
@@ -674,7 +765,7 @@ static NSData *FFSilentWAVData(void) {
             sAimLogAt = nowT;
             BOOL scopedNow = [reader scopedViewActive];
             NSString *targetName = (best && best.name.length) ? best.name : @"?";
-            float headH2 = best ? FFApproxHeadHeight(best.knocked) : 0.f;
+            float headH2 = best ? FFPlayerHeadHeight(best) : 0.f;
             CGPoint hs2 = [reader w2sX:best ? best.worldPos.x : 0.f y:best ? best.worldPos.y + headH2 : 0.f z:best ? best.worldPos.z : 0.f];
             BOOL st = sAimStuck;
             BOOL co = [reader camEyeBoneSource];

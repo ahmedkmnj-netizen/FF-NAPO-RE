@@ -3,6 +3,7 @@
 #import "FFCore.h"
 #import "FFMemory.h"
 #import "FFOffsets.h"
+#import "FFBone.h"
 #import "FFGameReader.h"
 #include <math.h>
 #include <string.h>
@@ -220,8 +221,9 @@ static BOOL FFNameFake(NSString *s) {
     uint8_t flags = 0;
     [mem readU8:addr + OFF_PLAYER_IS_BOT to:&flags];
     self.visible = (flags == 0);
-    [mem readU8:addr + OFF_PLAYER_IS_KNOCKED to:&flags];
-    self.knocked = (flags != 0);
+    // Knockdown is a pose (EPhysXPose), not IsKnockedDownBleed @0x13C8.
+    // FFGameReader replaces this neutral default with poseFor:.
+    self.knocked = NO;
 
     // Positions are filled by FFGameReader (chain:
     // Entity.m_CachedTransform@0x58 → m_CachedPtr@0x10 → native → calibrated offset).
@@ -332,62 +334,55 @@ static BOOL FFNameFake(NSString *s) {
         // Read team
         p.team = (int)FFRead32(player + OFF_PLAYER_TEAM);
         
-        // Read HP via RepData
-        uint64_t repData = FFRead64(player + OFF_REP_HP);
-        if (repData) {
-            p.hp = (int)FFRead32(repData + OFF_HP_CURRENT);
-            p.maxHp = (int)FFRead32(repData + OFF_HP_MAX);
-        }
-        
-        // Read flags — same unknown-hp rule as updateFromAddress:
-        // no repData (hp=max=0) → alive unless IS_DEAD says otherwise.
-        p.alive = (p.hp > 0 || p.maxHp <= 0) &&
-                  !FFReadBOOL(player + OFF_IS_DEAD);
-        p.knocked = FFReadBOOL(player + OFF_PLAYER_IS_KNOCKED);
-        
-        // Read position from bone transform
-        uint64_t headNode = FFRead64(player + OFF_BONE_HEAD);
-        if (headNode) {
-            uint64_t transform = FFRead64(headNode + OFF_GO_TRANSFORM);
-            if (transform) {
-                FFVector3 hp = p.headPos;
-                hp.x = FFReadF32(transform + OFF_TRANSFORM_POS);
-                hp.y = FFReadF32(transform + OFF_TRANSFORM_POS + 4);
-                hp.z = FFReadF32(transform + OFF_TRANSFORM_POS + 8);
-                p.headPos = hp;
+        // ---- HP (2026-12-18) -------------------------------------------
+        // PlayerAttributes (@0x7E8 → hp@0xE4 / maxHp@0xE8) is the value
+        // the game's own HUD draws. The old code read a "RepData" pointer
+        // at the legacy zero-offset read (= 0x00!) and then indexed it with the attribute
+        // offsets — i.e. it dereferenced the Player object itself and
+        // reported nonsense HP. The replication-var path (tolerant of
+        // remote players with no attributes) lives in FFGameReader.
+        {
+            int32_t hp = 0;
+            uint32_t mhp = 0;
+            uint64_t attr = FFRead64(player + OFF_PLAYER_ATTR);
+            if (attr > 0x100000000ULL && attr < 0x800000000ULL) {
+                hp = (int32_t)FFRead32(attr + OFF_HP_CURRENT);
+                mhp = FFRead32(attr + OFF_HP_MAX);
             }
-        }
-        
-        // Read chest bone
-        uint64_t chestNode = FFRead64(player + OFF_BONE_CHEST);
-        if (chestNode) {
-            uint64_t transform = FFRead64(chestNode + OFF_GO_TRANSFORM);
-            if (transform) {
-                FFVector3 cp = p.chestPos;
-                cp.x = FFReadF32(transform + OFF_TRANSFORM_POS);
-                cp.y = FFReadF32(transform + OFF_TRANSFORM_POS + 4);
-                cp.z = FFReadF32(transform + OFF_TRANSFORM_POS + 8);
-                p.chestPos = cp;
+            if (hp < 0 || hp > 20000 || mhp < 1 || mhp > 20000 || hp > (int32_t)mhp) {
+                hp = 0; mhp = 0;
             }
+            p.hp = hp;
+            p.maxHp = (int32_t)mhp;
+            p.alive = (hp > 0) || (mhp == 0);
         }
-        
-        // World position (approximate from head)
-        p.worldPos = p.headPos;
-        
-        // Distance to local player
+
+        // ---- posture (2026-12-18) --------------------------------------
+        // 0x13C8 is IsKnockedDownBleed (bleeding out), NOT "prone". The
+        // stance comes from the physx pose enum.
+        {
+            int32_t pose = -1;
+            if (player > 0x100000000ULL && player < 0x800000000ULL)
+                pose = (int32_t)FFRead32(player + OFF_PLAYER_POSE);
+            p.pose = FFBonePoseValid(pose) ? pose : -1;
+            p.stanceDown = (p.pose >= 0) ? (FFBonePoseIsDown(p.pose) ? YES : NO) : NO;
+            p.knocked = (p.pose == POSE_KNOCKDOWN);
+            p.charDead = (!p.alive || p.knocked);
+            p.headHeight = FFBoneHeadHeightForPose(p.pose);
+            if (!p.alive) p.hp = 0;
+        }
+
+        // ---- positions --------------------------------------------------
+        // worldPos / headPos / chestPos are filled by FFGameReader from
+        // Entity.m_CachedTransform + the live skeleton; the old code read
+        // Player+0x6D0 (a bool in this build) as a "head node" and then
+        // two legacy transform offsets, so headPos was never the head.
+        //
+        // Distance to the local avatar, when both are known.
         if (_localPlayer) {
-            uint64_t localHead = FFRead64(_localPlayer + OFF_BONE_HEAD);
-            if (localHead) {
-                uint64_t lt = FFRead64(localHead + OFF_GO_TRANSFORM);
-                if (lt) {
-                    _localPos.x = FFReadF32(lt + OFF_TRANSFORM_POS);
-                    _localPos.y = FFReadF32(lt + OFF_TRANSFORM_POS + 4);
-                    _localPos.z = FFReadF32(lt + OFF_TRANSFORM_POS + 8);
-                }
-            }
             _localTeam = (int)FFRead32(_localPlayer + OFF_PLAYER_TEAM);
         }
-        
+
         float dx = p.worldPos.x - _localPos.x;
         float dy = p.worldPos.y - _localPos.y;
         float dz = p.worldPos.z - _localPos.z;
