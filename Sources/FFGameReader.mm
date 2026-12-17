@@ -1628,12 +1628,21 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
         (_localPos[0] - eye.x) * (_localPos[0] - eye.x) +
         (_localPos[1] - eye.y) * (_localPos[1] - eye.y) +
         (_localPos[2] - eye.z) * (_localPos[2] - eye.z));
+    // #157: a frozen walk-derived eye must never be projected from
+    // (the log line already promised "→ derived eye (axis)" but the
+    // code kept using the frozen _camPos). Stale + derived below.
+    BOOL usePose = [self poseUsable] && (lDist <= 15.f) && !_camEyeStale;
+    // #157: in the fallback, prefer the walk-derived _camPos when it is
+    // near the local player (the 8 m-back approximation is wrong for
+    // prone/crouched cameras, where the real eye is close to the ground
+    // and NOT 8 m behind the head). Fall back to the approximation only
+    // when the walk eye is stale or far away.
+    BOOL keepRealEye = (!_camEyeStale && lDist <= 20.f);
     // The hip pose path stays valid while scoping (the camera
     // transform itself is not replaced); the SCOPE ZOOM is applied
     // afterwards via _adsZ, which project() derives from the measured
     // scoped focal. Falling back to the hip pose while scoped keeps
     // the boxes glued to the aim-quat direction instead of freezing.
-    BOOL usePose = [self poseUsable] && (lDist <= 15.f);
     if (usePose) {
         // #107 PRIMARY: full camera pose — basis from the camera
         // transform's world rotation composed up its hierarchy (the
@@ -1669,7 +1678,7 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
         BOOL centerOK = NO;
         float lz = 0.f;
         {
-            float headY = (_camEyeY > 0.f ? _camEyeY : (_localPos[1] + 1.6f));
+            float headY = (_camEyeY > 0.f ? _camEyeY : (_localPos[1] + FFApproxHeadHeight(NO)));
             // (head − eye)·f — the local head's depth in camera space.
             lz = (_localPos[0] - eye.x) * f.x +
                  (headY - eye.y) * f.y +
@@ -1705,9 +1714,17 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     // player → blank w2s=15 off=0 with near players "missing". The
     // aim quat IS the camera/crosshair direction — use it directly.
     if (_eyeFwdOK) {
-        eye.x = _localPos[0] - _eyeFwd[0] * 8.f;
-        eye.y = (_camEyeY > 0.f ? _camEyeY : (_localPos[1] + 1.6f)) - _eyeFwd[1] * 8.f;
-        eye.z = _localPos[2] - _eyeFwd[2] * 8.f;
+        // #157: keep the real walk-derived eye when it is valid and
+        // near the local player (prone/crouched TPS cams are NOT 8 m
+        // behind the head — the 8 m-back approximation is the bug that
+        // made ESP slide off screen when lying down).
+        if (keepRealEye) {
+            eye.x = _camPos.x; eye.y = _camPos.y; eye.z = _camPos.z;
+        } else {
+            eye.x = _localPos[0] - _eyeFwd[0] * 8.f;
+            eye.y = (_camEyeY > 0.f ? _camEyeY : (_localPos[1] + FFApproxHeadHeight(NO))) - _eyeFwd[1] * 8.f;
+            eye.z = _localPos[2] - _eyeFwd[2] * 8.f;
+        }
         static BOOL sFwdLog = NO;
         if (!sFwdLog) {
             sFwdLog = YES;
@@ -1734,7 +1751,7 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
         u.z = f.x * sv.y - f.y * sv.x;
     } else {
     FFVector3 tgt = {_localPos[0], _localPos[1], _localPos[2]};
-    tgt.y += 1.6f;
+    tgt.y += FFApproxHeadHeight(NO);
     f.x = tgt.x - eye.x; f.y = tgt.y - eye.y; f.z = tgt.z - eye.z;
     float fl = sqrtf(f.x * f.x + f.y * f.y + f.z * f.z);
     if (fl < 0.01f) { _projWhy = 4; return out; }
@@ -1889,7 +1906,7 @@ static BOOL FFVPish(const float *m) {
     // #150: crouch/prone — the live bone-derived head height (_camEyeY),
     // NEVER the hardcoded 1.6 m fallback (which is what skewed ESP while
     // the player is crouched/prone).
-    float ly = (_camEyeY > 0.f ? _camEyeY : (_localPos[1] + 1.6f));
+    float ly = (_camEyeY > 0.f ? _camEyeY : (_localPos[1] + FFApproxHeadHeight(NO)));
     float lx = _localPos[0], lz = _localPos[2];
     auto usable = [&](const float *m) -> BOOL {
         if (!FFVPish(m)) return NO;
@@ -1959,7 +1976,7 @@ static BOOL FFVPish(const float *m) {
             // wrong-SCALE matrix keeps everyone on-screen but compresses
             // boxes to bh<2 → update_data culls ALL of them (the 2 s
             // accept→blank→drop cycle in the 11:46 log).
-            float hy = wp.y + 1.6f;
+            float hy = wp.y + FFApproxHeadHeight(NO);
             float hw = m[3]*wp.x + m[7]*hy + m[11]*wp.z + m[15];
             BOOL hOK = NO;
             if (hw >= 0.5f) {
@@ -2024,7 +2041,7 @@ static BOOL FFVPish(const float *m) {
             if (ok && ni == 0 && pref[pi] == 0xD8 && !_vpD8Logged) {
                 _vpD8Logged = YES;
                 BOOL vpish = FFVPish(m);
-                float lx = _localPos[0], ly = (_camEyeY > 0.f ? _camEyeY : (_localPos[1] + 1.6f)), lz = _localPos[2];
+                float lx = _localPos[0], ly = (_camEyeY > 0.f ? _camEyeY : (_localPos[1] + FFApproxHeadHeight(NO))), lz = _localPos[2];
                 float w8 = m[3]*lx + m[7]*ly + m[11]*lz + m[15];
                 float sx8 = 0, sy8 = 0;
                 if (w8 >= 0.5f) {
@@ -2077,7 +2094,7 @@ static BOOL FFVPish(const float *m) {
     // alive by the __block strong ref in the dispatching block).
     FFMemory *mem = [FFMemory shared];
     float lx = _localPos[0];
-    float ly = (_camEyeY > 0.f ? _camEyeY : (_localPos[1] + 1.6f));
+    float ly = (_camEyeY > 0.f ? _camEyeY : (_localPos[1] + FFApproxHeadHeight(NO)));
     float lz = _localPos[2];
     auto bl = [&](uint64_t nat, uint32_t off) -> BOOL {
         CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
@@ -2144,7 +2161,7 @@ static BOOL FFVPish(const float *m) {
                 (m[0]*wp.x + m[4]*wp.y + m[8]*wp.z + m[12]) / pw * (_screenW * 0.5f);
             float py = _screenH * 0.5f -
                 (m[1]*wp.x + m[5]*wp.y + m[9]*wp.z + m[13]) / pw * (_screenH * 0.5f);
-            float hy = wp.y + 1.6f;
+            float hy = wp.y + FFApproxHeadHeight(NO);
             float hw = m[3]*wp.x + m[7]*hy + m[11]*wp.z + m[15];
             BOOL hOK = NO;
             if (hw >= 0.5f) {
@@ -2214,7 +2231,7 @@ static BOOL FFVPish(const float *m) {
             [eyeMem readU8:_localPlayer + OFF_PLAYER_IS_KNOCKED to:&localKnockedFlag];
             localKnocked = (localKnockedFlag != 0);
         }
-        float fallbackEyeH = localKnocked ? 0.55f : 1.6f;
+        float fallbackEyeH = FFApproxHeadHeight(localKnocked);
         float eyeY = (_localPos[1] + fallbackEyeH);
         _camEyeBone = NO;
         _camEyeInvalid = NO;
@@ -2462,7 +2479,7 @@ static BOOL FFVPish(const float *m) {
                 good = (tl < 1e12f);
             }
         } else {
-            float lx = _localPos[0], ly = (_camEyeY > 0.f ? _camEyeY : (_localPos[1] + 1.6f)), lz = _localPos[2];
+            float lx = _localPos[0], ly = (_camEyeY > 0.f ? _camEyeY : (_localPos[1] + FFApproxHeadHeight(NO))), lz = _localPos[2];
             float w = m[3]*lx + m[7]*ly + m[11]*lz + m[15];
             if (w >= 0.5f && lx != 0.f) {
                 float sx = _screenW*0.5f + (m[0]*lx + m[4]*ly + m[8]*lz + m[12])/w*(_screenW*0.5f);
@@ -2919,10 +2936,21 @@ static _Atomic(uint64_t) sUIBKlass = 0;
 }
 
 
-// #129 resolve + refresh the aim target's bone cache. Transform ptrs
-// are cached on FFPlayer (tr: 0=unresolved, 1=miss); world pos is
-// re-read per call (5 Hz from the aim tick) with a sanity gate so a
-// bad node can never feed the aimbot garbage.
+
+// #157: single source of truth for the UNVERIFIED approx head/chest
+// heights. The values are UNVERIFIED (never hand-tuned) — the bone probe
+// (0x718-0x778) is the only honest source for the real head offset; until
+// it identifies the node on device, every consumer uses ONE of these.
+float FFApproxHeadHeight(BOOL knocked) {
+    return knocked ? 0.55f : 1.6f;
+}
+float FFApproxChestHeight(BOOL knocked) {
+    return knocked ? 0.45f : 1.15f;
+}
+
+// #129 resolve + refresh the aim target's bone cache. Kept as a
+// documented no-op — v1.135.2 bones (0x718-0x778) are unresolvable.
+// find head via boneMapDiag instead.
 - (void)refreshBones:(FFPlayer *)p {
     if (!p.address) return;
     // #144: bones are UNSUPPORTED in v1.135.2 — the 10 ITransformNode
@@ -2945,27 +2973,26 @@ static _Atomic(uint64_t) sUIBKlass = 0;
     return;
 }
 
-// #129 bone mapping probe — heights of ALL 10 ITransformNode fields
-// STALE v1.135.2: the old 0x6B0..0x6F8 scan range no longer maps to
-// the 10 ITransformNode fields (now 0x718..0x768). Kept only as a
-// diagnostic no-op; bone-precise aim is UNSUPPORTED in v1.135.2.
-// Head must read ≈+1.6, neck ≈+1.4, chest ≈+1.15; anything else
-// means the mapping is wrong.
+// #157 bone probe — finds the REAL head node from the 13 unlabeled
+// ITransformNode fields at 0x718..0x778 (all 13, not the old 10).
+// Runs every 2 s for the aim target on the aim queue. The head is the
+// field whose world height sits at ~+1.6 m standing (~+0.5 m prone);
+// the neck sits ~+1.4 m, the chest ~+1.15 m. Once identified on device,
+// the exact offset + node type are wired explicitly (never re-tuned).
+// Bones are UNSUPPORTED (semantics unknown) — this only PROBES, never
+// feeds the aim.
 - (void)boneMapDiag:(FFPlayer *)p {
     static CFAbsoluteTime sBmAt = 0;
-    static BOOL sBoneDiagLogged = NO;
     CFAbsoluteTime t = CFAbsoluteTimeGetCurrent();
-    if (t - sBmAt < 15.0) return;
+    if (t - sBmAt < 2.0) return;
     sBmAt = t;
-    if (!p.address) return;
-    // #144: bones are UNSUPPORTED in v1.135.2 — log once and stop.
-    if (sBoneDiagLogged) return;
-    sBoneDiagLogged = YES;
+    if (!p.address || !p.alive) return;
     FFMemory *mem = [FFMemory shared];
-    NSMutableString *s = [NSMutableString stringWithString:@"boneMap:"];
-    for (uint64_t off = 0x718; off <= 0x768; off += 8) {
+    NSMutableString *s = [NSMutableString stringWithString:@"bones13:"];
+    float worst = 1e9f, worstOff = 0;
+    for (uint64_t off = 0x718; off <= 0x778; off += 8) {
         uint64_t node = 0, tr = 0;
-        float h = 999.f;
+        float h = -1.f;
         if ([mem read:p.address + off to:&node size:8] &&
             node > 0x100000000ULL && node < 0x800000000ULL &&
             [mem read:node + 0x10 to:&tr size:8] &&
@@ -2975,51 +3002,17 @@ static _Atomic(uint64_t) sUIBKlass = 0;
                 h = w.y - p.worldPos.y;
         }
         [s appendFormat:@" %llX=%.2f", (unsigned long long)off, h];
-    }
-    // #131/#132 node ptrs + chain dump: identical node ptrs across
-    // 0x718-0x768 → the fields wrap ONE transform (not per-bone) →
-    // bone approach via +0x10 is dead; chain dump shows WHERE the
-    // posExt walk lands (entry/parent local pos).
-    NSMutableString *ns = [NSMutableString stringWithString:@"boneN:"];
-    for (uint64_t off = 0x718; off <= 0x768; off += 8) {
-        uint64_t nd = 0;
-        [mem read:p.address + off to:&nd size:8];
-        [ns appendFormat:@" %llX=%llX", (unsigned long long)off, nd];
-    }
-    uint64_t n6 = 0, t6 = 0;
-    [mem read:p.address + 0x718 to:&n6 size:8];
-    if (n6 > 0x100000000ULL && n6 < 0x800000000ULL)
-        [mem read:n6 + 0x10 to:&t6 size:8];
-    [self log:[NSString stringWithFormat:
-        @"%@[6D0 n=0x%llX tr=0x%llX]", s, n6, t6]];
-    [self log:ns];
-    uint64_t nat6 = 0, mtx6 = 0, lst6 = 0, ids6 = 0;
-    uint32_t idx6 = 0;
-    int32_t par6 = -1;
-    float e0[4] = {0, 0, 0, 0}, pe[4] = {0, 0, 0, 0};
-    if (t6 > 0x100000000ULL && t6 < 0x800000000ULL) {
-        [mem read:t6 + OFF_MANAGED_CACHED_PTR to:&nat6 size:8];
-        if (nat6 > 0x100000000ULL && nat6 < 0x800000000ULL) {
-            [mem read:nat6 + 0x38 to:&mtx6 size:8];
-            [mem read:nat6 + 0x40 to:&idx6 size:4];
-            if (mtx6 > 0x100000000ULL && mtx6 < 0x800000000ULL) {
-                [mem read:mtx6 + 0x18 to:&lst6 size:8];
-                [mem read:mtx6 + 0x20 to:&ids6 size:8];
-                if (lst6 > 0x100000000ULL && ids6 > 0x100000000ULL &&
-                    idx6 < 100000) {
-                    [mem read:lst6 + 48ULL * idx6 to:e0 size:16];
-                    [mem read:ids6 + 4ULL * idx6 to:&par6 size:4];
-                    if (par6 >= 0 && par6 < 100000)
-                        [mem read:lst6 + 48ULL * par6 to:pe size:16];
-                }
-            }
+        // Track the field that looks head-shaped: 0.9 <= h <= 2.2 (standing)
+        if (h >= 0.9f && h <= 2.2f && fabsf(h - 1.6f) < worst) {
+            worst = fabsf(h - 1.6f); worstOff = (float)off;
         }
     }
-    [self log:[NSString stringWithFormat:
-        @"boneCh: nat=0x%llX mtx=0x%llX idx=%u e0=(%.2f,%.2f,%.2f) "
-        @"par=%d pe=(%.2f,%.2f,%.2f)",
-        nat6, mtx6, idx6, e0[0], e0[1], e0[2],
-        par6, pe[0], pe[1], pe[2]]];
+    [self log:[NSString stringWithFormat:@"%@ | kn=%d", s, p.knocked ? 1 : 0]];
+    if (worstOff > 0) {
+        [self log:[NSString stringWithFormat:
+            @"bones13: head-candidate @0x%llX (h~1.6m) kn=%d — verify on device",
+            (unsigned long long)worstOff, p.knocked ? 1 : 0]];
+    }
 }
 
 - (void)refreshCamPos {
@@ -3297,13 +3290,9 @@ int FFRosterDeadForEntity(uint64_t addr);
             p.worldPos = wp;
             FFVector3 h = wp;
             FFVector3 c = wp;
-            if (p.knocked) {
-                h.y = wp.y + 0.55f;   // #155 prone: head ~0.55 m above feet
-                c.y = wp.y + 0.45f;   // prone chest
-            } else {
-                h.y = wp.y + 1.6f;
-                c.y = wp.y + 1.15f;
-            }
+            // #157: single source of truth for the approx head/chest heights.
+            h.y = wp.y + FFApproxHeadHeight(p.knocked);
+            c.y = wp.y + FFApproxChestHeight(p.knocked);
             p.headPos = h;
             p.chestPos = c;
         }
@@ -4669,8 +4658,8 @@ NSString *FFRosterKeyDiag(uint64_t addr) {   // #120 one-shot key compare
             [p.name isEqualToString:_localName]) {
             _localPos[0] = wp.x; _localPos[1] = wp.y; _localPos[2] = wp.z;
         }
-        FFVector3 hp3 = wp; hp3.y = wp.y + (p.knocked ? 0.55f : 1.6f);
-        FFVector3 cp3 = wp; cp3.y = wp.y + (p.knocked ? 0.45f : 1.15f);
+        FFVector3 hp3 = wp; hp3.y = wp.y + FFApproxHeadHeight(p.knocked);
+        FFVector3 cp3 = wp; cp3.y = wp.y + FFApproxChestHeight(p.knocked);
         p.headPos = hp3;
         p.chestPos = cp3;
 
@@ -4811,8 +4800,8 @@ NSString *FFRosterKeyDiag(uint64_t addr) {   // #120 one-shot key compare
         p.worldPos = wp;
     }
     if (p.worldPos.x != 0 || p.worldPos.y != 0 || p.worldPos.z != 0) {
-        FFVector3 h = p.worldPos; h.y = p.worldPos.y + (p.knocked ? 0.55f : 1.6f);
-        FFVector3 c = p.worldPos; c.y = p.worldPos.y + (p.knocked ? 0.45f : 1.15f);
+        FFVector3 h = p.worldPos; h.y = p.worldPos.y + FFApproxHeadHeight(p.knocked);
+        FFVector3 c = p.worldPos; c.y = p.worldPos.y + FFApproxChestHeight(p.knocked);
         p.headPos = h;
         p.chestPos = c;
     }

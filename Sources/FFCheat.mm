@@ -351,7 +351,7 @@ static NSData *FFSilentWAVData(void) {
             // ESP box all agree on the same point. #152's 0.8 m box-center
             // hack made the cone reject prone enemies whenever the offset
             // drifted, while the aim itself flew at a different point.
-            float headH = p.knocked ? 0.55f : 1.6f;
+            float headH = FFApproxHeadHeight(p.knocked);
             CGPoint hs = [reader w2sX:p.worldPos.x y:p.worldPos.y + headH z:p.worldPos.z];
             if (!isfinite(hs.x) || !isfinite(hs.y) || hs.x < -9990.f) { rOff++; continue; }
             float dx = (float)hs.x - (float)screenCenter.x;
@@ -403,9 +403,9 @@ static NSData *FFSilentWAVData(void) {
             if (isfinite(wp.x) && isfinite(wp.y) && isfinite(wp.z) &&
                 !(wp.x == 0 && wp.y == 0 && wp.z == 0) && fabsf(wp.x) <= 2000.f && fabsf(wp.z) <= 2000.f) {
                 t.worldPos = wp;
-                float hh = t.knocked ? 0.55f : 1.6f;
+                float hh = FFApproxHeadHeight(t.knocked);
                 t.headPos = (FFVector3){wp.x, wp.y + hh, wp.z};
-                float chh = t.knocked ? 0.45f : 1.15f;
+                float chh = FFApproxChestHeight(t.knocked);
                 t.chestPos = (FFVector3){wp.x, wp.y + chh, wp.z};
             }
             // 1 line / 2 s answers "is the aim locking the real head".
@@ -436,16 +436,19 @@ static NSData *FFSilentWAVData(void) {
             return;
         }
 
-        // #144 bones UNSUPPORTED in v1.135.2 (semantics of the
-        // 0x718-0x768 ITransformNode fields unknown) — boneMapDiag /
-        // refreshBones are one-time stubs (they log once per session,
-        // then no-op). The approx offsets (+1.6 head / +1.15 chest /
-        // +1.42 neck) carry the aim.
+        // #157 bones UNSUPPORTED in v1.135.2 (semantics of the
+        // 0x718-0x778 ITransformNode fields unknown, no strings/IL in
+        // the dump) — boneMapDiag is the only way to find the head.
+        // Refresh bones are never dispatched; the approx offsets
+        // (+1.6 head / +1.15 chest / +1.42 neck) carry the aim and are
+        // logged every 2 s so the value is verifiable.
         [reader boneMapDiag:best];
-        // (refreshBones intentionally not dispatched — v1.135.2 bones are
-        // unresolvable; see refreshBones in FFGameReader.mm)
         FFVector3 tgt = best.headPos;
         int ab = cfg.aimBone;   // 0 head, 1 chest, 2 body, 3 neck
+        // #157: the head target must come from the same helper the ESP
+        // and the cone gate use — NEVER a hand-tuned constant. When bones
+        // are unresolvable (v1.135.2) the approx fallback is used and the
+        // head height is LOGGED each tick so the value can be verified.
         if (ab == 2) {
             tgt = best.worldPos;
             tgt.y += best.knocked ? 0.45f : 0.9f;   // #131 body = torso height, not the feet
@@ -459,6 +462,9 @@ static NSData *FFSilentWAVData(void) {
                 tgt = best.worldPos; tgt.y += best.knocked ? 0.55f : 1.42f;   // neck approx
             } else if (bi == 1) {
                 tgt = best.chestPos;                   // chest approx (knocked-aware)
+            } else {
+                // head: the exact point the ESP box tops out at — NEVER the feet.
+                tgt = best.headPos;
             }
         }
 
@@ -467,6 +473,7 @@ static NSData *FFSilentWAVData(void) {
         // (lying down / crouch / scope all read the same source the game's
         // crosshair uses). worldPos+1.6 is kept only as the dead-pose fallback.
         FFVector3 src = lp.headPos;   // eye level ≈ head
+        BOOL srcFromCamPose = NO;
         if ([reader camPoseValid]) {
             // camEye: writes a 3-float array (x,y,z).
             float camXYZ[3] = {0.f, 0.f, 0.f};
@@ -474,6 +481,7 @@ static NSData *FFSilentWAVData(void) {
             if (isfinite(camXYZ[0]) && isfinite(camXYZ[1]) && isfinite(camXYZ[2]) &&
                 (fabsf(camXYZ[0]) > 0.01f || fabsf(camXYZ[1]) > 0.01f || fabsf(camXYZ[2]) > 0.01f)) {
                 src.x = camXYZ[0]; src.y = camXYZ[1]; src.z = camXYZ[2];
+                srcFromCamPose = YES;
             }
         }
         FFAimVec3 dir = {tgt.x - src.x, tgt.y - src.y, tgt.z - src.z};
@@ -666,14 +674,15 @@ static NSData *FFSilentWAVData(void) {
             sAimLogAt = nowT;
             BOOL scopedNow = [reader scopedViewActive];
             NSString *targetName = (best && best.name.length) ? best.name : @"?";
-            float headH2 = best ? (best.knocked ? 0.55f : 1.6f) : 0.f;
+            float headH2 = best ? FFApproxHeadHeight(best.knocked) : 0.f;
             CGPoint hs2 = [reader w2sX:best ? best.worldPos.x : 0.f y:best ? best.worldPos.y + headH2 : 0.f z:best ? best.worldPos.z : 0.f];
             BOOL st = sAimStuck;
             BOOL co = [reader camEyeBoneSource];
             h([NSString stringWithFormat:
-                @"aim(150) lock: %@ addr=0x%llX tgt=[%.1f,%.1f,%.1f] eye=[%.1f,%.1f,%.1f] headBest=[%.1f,%.1f,%.1f] scr=(%.0f,%.0f) dist=%.0fm err=%.1fdeg q=(%.3f,%.3f,%.3f,%.3f) ps=%d f=%d a=%d wrote=%d stuck=%d offScr=%d scoped=%d zoom=%.2f vpOK=%d stale=%d alive=%d self=%d mate=%d far=%d off=%d cone=%d tgtMate=%d tgtKn=%d tgtHeadH=%.2f",
+                @"aim(150) lock: %@ addr=0x%llX tgt=[%.1f,%.1f,%.1f] aimT=[%.1f,%.1f,%.1f] eye=[%.1f,%.1f,%.1f] headBest=[%.1f,%.1f,%.1f] scr=(%.0f,%.0f) dist=%.0fm err=%.1fdeg q=(%.3f,%.3f,%.3f,%.3f) ps=%d f=%d a=%d wrote=%d stuck=%d offScr=%d scoped=%d zoom=%.2f vpOK=%d stale=%d alive=%d self=%d mate=%d far=%d off=%d cone=%d tgtMate=%d tgtKn=%d tgtHeadH=%.2f src=%s",
                 targetName, best ? best.address : 0ULL,
                 best ? best.worldPos.x : 0.f, best ? best.worldPos.y : 0.f, best ? best.worldPos.z : 0.f,
+                tgt.x, tgt.y, tgt.z,
                 lp.headPos.x, lp.headPos.y, lp.headPos.z,
                 best ? best.headPos.x : 0.f, best ? best.headPos.y : 0.f, best ? best.headPos.z : 0.f,
                 hs2.x, hs2.y, fl, err * 57.2958f,
@@ -684,7 +693,7 @@ static NSData *FFSilentWAVData(void) {
                 rAlive, rSelf, rMate, rFar, rOff, rCone,
                 (best && best.isTeammate) ? 1 : 0,
                 (best && best.knocked) ? 1 : 0,
-                headH2]);
+                headH2, srcFromCamPose ? @"camPose" : @"headPos"]);
             // #150: candidate-gate summary, once per 6 log ticks — the
             // single number that answers "why is the aim not locking".
             if (nowT - sCandLogAt > 6.0) {

@@ -15,6 +15,13 @@
 // the 30 Hz ESP pos phase.
 #import "FFGame.h"
 
+// #157: single source of truth for the UNVERIFIED approx head/chest
+// heights (standing 1.6 m / prone 0.55 m — head; prone chest 0.45 m /
+// standing chest 1.15 m). UNVERIFIED until the bone probe (0x718-0x778)
+// identifies the real head node on device — never re-tuned by hand.
+float FFApproxHeadHeight(BOOL knocked);
+float FFApproxChestHeight(BOOL knocked);
+
 @interface FFGameReader : NSObject
 
 // Log callback - set by UI to display logs
