@@ -140,6 +140,10 @@ float FFPlayerChestHeight(FFPlayer *p);
 - (float)tanH;     // hip tan-half currently used by project()
 - (float)screenW;  // projection target size (aim focal fallback)
 - (float)screenH;
+// |m0| and |m5| of the live VP: the horizontal / vertical focal terms.
+// m0/m5 must equal 1/aspect — when a scope makes them disagree the
+// projection is anamorphic and the ESP has to be corrected PER AXIS.
+- (BOOL)vpFocalTermsM0:(float *)m0 m5:(float *)m5;
 - (uint64_t)vpNat; // camera-native VP slot being probed (0 = none)
 - (uint32_t)vpOff; // offset of the matrix inside the native
        // #150: VP matrix probed and applied this frame (vs lookAt fallback)

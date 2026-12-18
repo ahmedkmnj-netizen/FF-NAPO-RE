@@ -1849,6 +1849,14 @@ static BOOL FFVPish(const float *m) {
 - (BOOL)vpOK { return _vpOK; }
 - (float)tanH { return _tanH; }
 - (float)screenW { return _screenW; }
+- (BOOL)vpFocalTermsM0:(float *)m0 m5:(float *)m5 {
+    if (!_vpOK || _vpStale) return NO;
+    float a = fabsf(_vpCur[0]), b = fabsf(_vpCur[5]);
+    if (!(a > 0.02f) || !(b > 0.02f)) return NO;
+    if (m0) *m0 = a;
+    if (m5) *m5 = b;
+    return YES;
+}
 - (float)screenH { return _screenH; }
 - (uint64_t)vpNat { return _vpNat; }
 - (uint32_t)vpOff { return _vpOff; }
