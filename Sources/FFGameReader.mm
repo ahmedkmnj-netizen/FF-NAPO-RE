@@ -3172,10 +3172,29 @@ static BOOL sSkelScanLocked = NO;  // stop scanning once an offset was found
     FFMemory *mem = [FFMemory shared];
     int32_t v = -1;
     _poseReadTotal++;
-    if ([mem read:player + OFF_PLAYER_POSE to:&v size:4] && FFBonePoseValid(v)) {
+    // 1) the direct field — non-zero means it really is a stance
+    if ([mem read:player + OFF_PLAYER_POSE to:&v size:4] &&
+        FFBonePoseValid(v) && v != 0) {
         _poseReadOK++;
         return (int)v;
     }
+    // 2) 2026-12-18: THE answer. PlayerNetwork.DHPGHCHDMGA@0x2A58 reads 0
+    // for every remote avatar (the user's logs: pose=0 even for a corpse),
+    // because the posture the game RENDERS comes from the replication
+    // shadow state: PlayerNetwork.m_ShadowState@0x2908 → FNIOKOCMLBN, pose
+    // at +0x80, movement state at +0x7C (both dump-verified). This is what
+    // makes the aim height follow crouch / crawl / sit / knockdown.
+    uint64_t sh = 0;
+    if ([mem read:player + OFF_PLAYER_SHADOW_STATE to:&sh size:8] &&
+        sh > 0x100000000ULL && sh < 0x800000000ULL) {
+        int32_t s = -1;
+        if ([mem read:sh + OFF_SHADOW_POSE to:&s size:4] && FFBonePoseValid(s)) {
+            _poseReadOK++;
+            return (int)s;
+        }
+    }
+    // 3) a valid 0 from the direct field is still a legal answer (standing)
+    if (FFBonePoseValid(v)) { _poseReadOK++; return (int)v; }
     return -1;
 }
 
@@ -3799,14 +3818,21 @@ static BOOL sSkelScanLocked = NO;  // stop scanning once an offset was found
         // pose field probe: 0x2A58 (PlayerNetwork) reads 0 for every
         // remote avatar in this build, so log the three pose candidates
         // side by side — the next build can latch the one that moves.
-        int32_t q1 = -999, q2 = -999, q3 = -999;
+        int32_t q1 = -999, q2 = -999, q3 = -999, q4 = -999, q5 = -999;
         [mem read:p.address + OFF_PLAYER_FLIGHT_POSE to:&q1 size:4];
         [mem read:p.address + OFF_PLAYER_POSE to:&q2 size:4];
         [mem read:p.address + OFF_PLAYER_PREKNOCK_POSE to:&q3 size:4];
+        uint64_t sh = 0;
+        [mem read:p.address + OFF_PLAYER_SHADOW_STATE to:&sh size:8];
+        if (sh > 0x100000000ULL && sh < 0x800000000ULL) {
+            [mem read:sh + OFF_SHADOW_POSE to:&q4 size:4];
+            [mem read:sh + OFF_SHADOW_MOVE to:&q5 size:4];
+        }
         [self log:[NSString stringWithFormat:
-            @"boneMapDiag: dict=0 @0x%llX → %@ pose[flight=%d net=%d preknock=%d] hp=%d/%d",
+            @"boneMapDiag: dict=0 @0x%llX → %@ pose[flight=%d net=%d preknock=%d shadow=0x%llX pose=%d move=%d] hp=%d/%d h=%.2f",
             (unsigned long long)p.address, [self boneStateFor:p],
-            q1, q2, q3, p.hp, p.maxHp]];
+            q1, q2, q3, (unsigned long long)sh, q4, q5, p.hp, p.maxHp,
+            FFPlayerHeadHeight(p)]];
         return;
     }
     NSMutableArray<NSString *> *keys = [NSMutableArray array];

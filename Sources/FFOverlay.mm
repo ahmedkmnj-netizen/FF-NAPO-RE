@@ -460,6 +460,12 @@ static CGPoint FFESPProject(FFGameReader *reader, FFVector3 w,
     if (!(kx > 0.f) || !(ky > 0.f) || kx > 1.6f || ky > 1.6f) {
         kx = ky = 1.f / zoom;                   // fallback: uniform
     }
+    // A stale/torn matrix makes the row query fail for a frame or two; the
+    // correction must not snap back to 1.000 there (log: r0=0.00 with
+    // zoom>1 → boxes jumped to full hip size for one frame).
+    static float sLastKx = 1.f, sLastKy = 1.f;
+    if (!terms && zoom > 1.02f && sLastKx < 0.99f) { kx = sLastKx; ky = sLastKy; }
+    else { sLastKx = kx; sLastKy = ky; }
     if (kx < 0.06f) kx = 0.06f;
     if (ky < 0.06f) ky = 0.06f;
     if (kx > 1.f) kx = 1.f;

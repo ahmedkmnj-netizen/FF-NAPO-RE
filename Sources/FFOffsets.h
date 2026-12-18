@@ -121,6 +121,20 @@
 #define OFF_PLAYER_POSE                 0x2A58  // PlayerNetwork.DHPGHCHDMGA (JKLBHBEFFAI)
 #define OFF_PLAYER_PREKNOCK_POSE        0x2938  // PlayerNetwork.PreKnockDownState
 #define OFF_PLAYER_FLIGHT_POSE          0x24A4  // Player.FlightMonoPose (JKLBHBEFFAI)
+// 2026-12-18 — THE replicated posture. PlayerNetwork.m_ShadowState@0x2908
+// points at PlayerNetwork.FNIOKOCMLBN : ShadowStateBase, the state the game
+// actually renders remote avatars from (dump, 0x24..0xB8):
+//   NKJJDGNCAMB@0x24 Vector3, ANAIGJIFOAK@0x30 Vector3,
+//   NAOHCOCPGBI@0x3C Quaternion, EENNOFPPBCF@0x4C Quaternion,
+//   BMBGKBKAGEL@0x5C / ANGAOLADDGK@0x6C Quaternion,
+//   HHDLLIIBKFA@0x7C Player.FMMPPDGAMIJ (movement state),
+//   IJICOAMBKOM@0x80 JKLBHBEFFAI          (POSE — STANDING..SITTING…)
+// 0x2A58 (PlayerNetwork.DHPGHCHDMGA) reads 0 for every remote avatar, which
+// is why the stance — and therefore the aim height — never changed.
+#define OFF_PLAYER_SHADOW_STATE         0x2908
+#define OFF_SHADOW_POSE                 0x80    // FNIOKOCMLBN.IJICOAMBKOM
+#define OFF_SHADOW_MOVE                 0x7C    // FNIOKOCMLBN.HHDLLIIBKFA
+#define OFF_SHADOW_POS                  0x24    // FNIOKOCMLBN.NKJJDGNCAMB
 #define POSE_STANDING                   0
 #define POSE_CROUCHING                  1
 #define POSE_CREEPING                   3
