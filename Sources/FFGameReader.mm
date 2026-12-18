@@ -3142,6 +3142,97 @@ static FFBoneSlot *FFBoneSlotFor(uint64_t ent, BOOL create) {
     }
 }
 
+// 2026-12-18 — bone fallback #2 (the one that actually exists in 1.135.2).
+// Entity+0x48 (m_cachedTransformNodeDic) is NULL for every remote avatar
+// in the user's matches (log: "bones: no head node @0x14C0DDE60 (dict=0)"
+// on 3-4 fixed addresses, every frame), so the name-keyed dictionary path
+// can never fire. Player however keeps 11 ITransformNode pointers of its
+// own at +0x2580..+0x25C0 (dump COW.GamePlay.Player). Taking the HIGHEST
+// node that sits inside the body envelope gives the head for standing,
+// crouching, sitting and knocked-down alike — the pose table is not
+// involved, which is what the user needs ("địch nằm/ngồi aim vẫn 1 chỗ").
+- (BOOL)ffHeadFromPlayerNodes:(FFPlayer *)p
+                      outHead:(FFVector3 *)outHead
+                     outChest:(FFVector3 *)outChest
+                       slots:(int *)slotsOut {
+    if (slotsOut) *slotsOut = 0;
+    if (!p || !p.address) return NO;
+    // 20 Hz per-entity cache: refreshBones/refreshHeadFor run for every
+    // candidate on every frame, and 11 node + 11 transform walks × 16
+    // players × 60 Hz would burn the reader. A stance change takes ~0.3 s,
+    // so 50 ms is invisible while the read cost drops 3×.
+    typedef struct { uint64_t ent; CFAbsoluteTime at; FFVector3 h, c; int ok, slots; } FFNodeHit;
+    static FFNodeHit sNH[64];
+    static int sNHn = 0;
+    CFAbsoluteTime tNow = CFAbsoluteTimeGetCurrent();
+    for (int i = 0; i < sNHn; i++) {
+        if (sNH[i].ent == p.address && tNow - sNH[i].at < 0.05) {
+            if (!sNH[i].ok) return NO;
+            if (outHead)  *outHead  = sNH[i].h;
+            if (outChest) *outChest = sNH[i].c;
+            if (slotsOut) *slotsOut = sNH[i].slots;
+            return YES;
+        }
+    }
+    FFMemory *mem = [FFMemory shared];
+    FFVector3 wp = p.worldPos;
+    FFVector3 best = {0, 0, 0}, second = {0, 0, 0};
+    float bestY = -1e9f, secondY = -1e9f;
+    int good = 0, nonNull = 0;
+    for (int i = 0; i < OFF_PLAYER_BONE_NODE_COUNT; i++) {
+        uint64_t node = 0;
+        if (![mem read:p.address + OFF_PLAYER_BONE_NODE0 + (uint64_t)i * 8
+                    to:&node size:8]) continue;
+        if (node < 0x100000000ULL || node > 0x800000000ULL) continue;
+        nonNull++;
+        FFVector3 bp;
+        if (![self ffNodeWorld:node out:&bp]) continue;
+        float dy = bp.y - wp.y;
+        // envelope: a bone may not be under the feet nor above 2.6 m,
+        // and must stay within a 1.3 m column (a weapon tip pointing
+        // sideways is rejected, the head never is).
+        if (dy < -0.70f || dy > 2.60f) continue;
+        if (fabsf(bp.x - wp.x) > 1.30f || fabsf(bp.z - wp.z) > 1.30f) continue;
+        good++;
+        if (bp.y > bestY) { secondY = bestY; second = best; bestY = bp.y; best = bp; }
+        else if (bp.y > secondY) { secondY = bp.y; second = bp; }
+    }
+    if (slotsOut) *slotsOut = nonNull;
+    BOOL ok = (good >= 2 && (bestY - wp.y) >= 0.25f);   // something above the knees
+    FFVector3 head = best, chest = wp;
+    if (ok) {
+        head.y += 0.10f;                      // skull base → hit centre
+        // chest = 72 % of the measured head height above the feet: this
+        // follows a crouch/prone body without needing a second bone. A
+        // second node wins only when it is genuinely between the two.
+        float hh = bestY - wp.y;
+        chest.y = wp.y + hh * 0.72f;
+        if (secondY - wp.y > 0.20f && (bestY - secondY) < 0.60f &&
+            fabsf(second.x - wp.x) < 1.30f && fabsf(second.z - wp.z) < 1.30f)
+            chest = second;
+    }
+    {   // cache store (misses included — a NULL slot set is worth caching)
+        int idx = -1;
+        for (int i = 0; i < sNHn; i++) if (sNH[i].ent == p.address) { idx = i; break; }
+        if (idx < 0) {
+            if (sNHn < 64) idx = sNHn++;
+            else idx = (int)(p.address & 63);
+        }
+        if (idx >= 0) {
+            sNH[idx].ent = p.address;
+            sNH[idx].at = tNow;
+            sNH[idx].slots = nonNull;
+            sNH[idx].ok = ok ? 1 : 0;
+            sNH[idx].h = head;
+            sNH[idx].c = chest;
+        }
+    }
+    if (!ok) return NO;
+    if (outHead) *outHead = head;
+    if (outChest) *outChest = chest;
+    return YES;
+}
+
 - (BOOL)refreshHeadFor:(FFPlayer *)p {
     if (!p || !p.address) return NO;
     FFVector3 wp = p.worldPos;
@@ -3188,6 +3279,40 @@ static FFBoneSlot *FFBoneSlotFor(uint64_t ent, BOOL create) {
                 return YES;
             }
             p.headNode = 0;   // stale → re-resolve on the next scan
+        }
+    }
+
+    // ---- fallback: Player's own ITransformNode slots (see above) -------
+    {
+        FFVector3 nh = {0, 0, 0}, nc = {0, 0, 0};
+        int slots = 0;
+        if ([self ffHeadFromPlayerNodes:p outHead:&nh outChest:&nc slots:&slots]) {
+            p.headPos   = nh;
+            p.chestPos  = nc;
+            p.headHeight = nh.y - wp.y;
+            p.headBoneOK = YES;
+            {
+                FFBoneCache bc = p.bones;
+                bc.pos[0] = nh;
+                bc.pos[1] = nc;
+                bc.ok[0] = 1;
+                bc.ok[1] = 1;
+                bc.ref = wp;
+                p.bones = bc;
+            }
+            // measured stance: the ESP "knocked" tint and the aim bone now
+            // come from the real skeleton, not from a pose id that reads 0
+            // for every remote player in this build.
+            float hhR = p.headHeight;
+            if (hhR > 0.15f && hhR < 2.40f) p.stanceDown = (hhR < 1.35f);
+            static uint64_t sNodeLogEnt = 0;
+            if (sNodeLogEnt != p.address) {
+                sNodeLogEnt = p.address;
+                [self log:[NSString stringWithFormat:
+                    @"bones: head from Player nodes @0x%llX (slots=%d/11) h=%.2fm down=%d",
+                    (unsigned long long)p.address, slots, hhR, p.stanceDown ? 1 : 0]];
+            }
+            return YES;
         }
     }
     return NO;
@@ -3271,9 +3396,13 @@ static FFBoneSlot *FFBoneSlotFor(uint64_t ent, BOOL create) {
                     }                                                          \
                 }                                                              \
                 _r; })
-            int hpIdx = (p.hpVarIdx >= 0) ? p.hpVarIdx : 0;
-            int32_t a = FF_RD_VAR(hpIdx);
-            if (a < 0) a = FF_RD_VAR(PRI_VAR_HP);
+            // 2026-12-18: v0 is THE slot. The old code trusted
+            // p.hpVarIdx, a value cached by the 2 Hz roster scan — a
+            // stale 23 carried over from a previous match made this read
+            // return 0 (= dead) for a full-health enemy, on alternating
+            // frames, which is exactly the flicker the user logged.
+            int32_t a = FF_RD_VAR(PRI_VAR_HP);
+            if (a < 0) a = FF_RD_VAR(23);          // legacy slot, read-only fallback
             if (a >= 0) php = a;
             int32_t b1 = FF_RD_VAR(1);
             if (b1 >= 0) pmax = b1;
@@ -3283,9 +3412,23 @@ static FFBoneSlot *FFBoneSlotFor(uint64_t ent, BOOL create) {
     }
 
     // ---- decide -------------------------------------------------------
-    // HP for the bar: prefer the HUD source, fall back to replication.
-    int32_t hp = (ahp >= 0) ? ahp : php;
-    int32_t mx = (amax > 0) ? (int32_t)amax : (pmax > 0 ? pmax : 0);
+    // 2026-12-18 (log 16:04:42): the REPLICATION POOL is authoritative.
+    // The old "attr first" order preferred PlayerAttributes 0xE0..0xE8,
+    // which for a live remote avatar holds a constant 100 — while the
+    // pool's var 0 was the real HP (167 -> 48 -> 196). Result: the bar
+    // sat at half and flipped between half and full whenever the attr
+    // read failed for a frame ("thanh máu chập chờn ẩn-hiện").
+    // Order now: pool v0/v1 -> pool legacy -> attributes -> last good.
+    int32_t hp = -1, mx = 0;
+    if (php >= 0) {
+        hp = php;
+        if (pmax > 0) mx = (int32_t)pmax;
+    }
+    if (hp < 0 && ahp >= 0) {
+        hp = ahp;
+        if (amax > 0) mx = (int32_t)amax;
+    }
+    if (mx <= 0) mx = (amax > 0) ? (int32_t)amax : (pmax > 0 ? pmax : 0);
     if (hp < 0) hp = p.hp;              // transient read failure → keep last
     if (mx <= 0) mx = p.maxHp;
     if (mx > 0 && hp > mx) mx = hp;     // never a >100% bar
@@ -3325,11 +3468,32 @@ static FFBoneSlot *FFBoneSlotFor(uint64_t ent, BOOL create) {
 // live player so the name matcher can be extended without a new build.
 - (void)boneMapDiag:(FFPlayer *)p {
     if (!p || !p.address) return;
+    // 2026-12-18: the aim tick called this EVERY frame for the locked
+    // target, so the log filled with "no head node … (dict=0)" lines at
+    // 60 Hz and hid everything else. One line per entity per 10 s.
+    static uint64_t sDiagEnt = 0;
+    static CFAbsoluteTime sDiagAt = 0;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (sDiagEnt == p.address && now - sDiagAt < 10.0) return;
+    if (now - sDiagAt < 1.0) return;      // global floor: never more than 1 Hz
+    sDiagEnt = p.address;
+    sDiagAt = now;
+
     FFMemory *mem = [FFMemory shared];
     uint64_t dict = 0;
     if (![mem read:p.address + OFF_ENTITY_BONE_DICT to:&dict size:8] ||
         dict < 0x100000000ULL || dict > 0x800000000ULL) {
-        [self log:@"boneMapDiag: no bone dictionary on this entity"];
+        // pose field probe: 0x2A58 (PlayerNetwork) reads 0 for every
+        // remote avatar in this build, so log the three pose candidates
+        // side by side — the next build can latch the one that moves.
+        int32_t q1 = -999, q2 = -999, q3 = -999;
+        [mem read:p.address + OFF_PLAYER_FLIGHT_POSE to:&q1 size:4];
+        [mem read:p.address + OFF_PLAYER_POSE to:&q2 size:4];
+        [mem read:p.address + OFF_PLAYER_PREKNOCK_POSE to:&q3 size:4];
+        [self log:[NSString stringWithFormat:
+            @"boneMapDiag: dict=0 @0x%llX → %@ pose[flight=%d net=%d preknock=%d] hp=%d/%d",
+            (unsigned long long)p.address, [self boneStateFor:p],
+            q1, q2, q3, p.hp, p.maxHp]];
         return;
     }
     NSMutableArray<NSString *> *keys = [NSMutableArray array];

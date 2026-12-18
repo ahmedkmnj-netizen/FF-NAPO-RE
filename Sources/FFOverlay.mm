@@ -414,6 +414,28 @@ static uint64_t FFESPBoxHash(FFESPFrame *f, NSArray<FFPlayer *> *players) {
     }
 }
 
+// 2026-12-18 (#156) — ESP WORLD→SCREEN WITH THE SCOPE REMOVED.
+// The VP matrix already contains the scope magnification, so every box
+// grew by the zoom factor (1.00 → 3.76 in the user's log) the instant a
+// scope opened: "ESP tự đổi kích thước khi mở scope". The fix is exact,
+// not a fudge: screen offset ∝ focal ∝ zoom, therefore dividing the
+// offset from the screen centre by `effectiveZoom` restores the pixel
+// geometry the ESP had at hip FOV. Aim keeps using w2sX (it must follow
+// the real camera), only the DRAW goes through this.
+static CGPoint FFESPProject(FFGameReader *reader, FFVector3 w,
+                            CGFloat VW, CGFloat VH) {
+    CGPoint s = [reader w2sX:w.x y:w.y z:w.z];
+    if (!isfinite(s.x) || !isfinite(s.y) || s.x <= -9990.f) return s;
+    float zoom = [reader effectiveZoom];
+    if (!(zoom > 1.02f)) return s;              // hip fire → untouched
+    float k = 1.f / zoom;
+    if (k < 0.08f) k = 0.08f;                   // 12.5× scope max correction
+    CGFloat cx = VW * 0.5f, cy = VH * 0.5f;
+    s.x = cx + (s.x - cx) * k;
+    s.y = cy + (s.y - cy) * k;
+    return s;
+}
+
 // ---- update_data: build the frame on FFESPQueue, paint on main --------
 - (void)update_data {
     CFAbsoluteTime tUp0 = CFAbsoluteTimeGetCurrent();   // #126 perf
@@ -456,8 +478,10 @@ static uint64_t FFESPBoxHash(FFESPFrame *f, NSArray<FFPlayer *> *players) {
             if (p.isTeammate) { espMate++; continue; }
             BOOL dead = !p.alive;
             if (dead) espDead++;
-            CGPoint h = [reader w2sX:p.headPos.x y:p.headPos.y z:p.headPos.z];
-            CGPoint f = [reader w2sX:p.worldPos.x y:p.worldPos.y z:p.worldPos.z];
+            // #156: scope-compensated projection — the box keeps the
+            // size/position it had at hip FOV.
+            CGPoint h = FFESPProject(reader, p.headPos, VW, VH);
+            CGPoint f = FFESPProject(reader, p.worldPos, VW, VH);
             if (!isfinite(h.x) || !isfinite(h.y) || !isfinite(f.x) || !isfinite(f.y)) {
                 espNonFinite++; continue;
             }

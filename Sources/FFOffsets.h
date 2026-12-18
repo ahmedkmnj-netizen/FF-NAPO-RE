@@ -120,6 +120,7 @@
 #define OFF_PLAYER_MOVESTATE            0x2A54  // PlayerNetwork.NIMGKMOJNMB (FMMPPDGAMIJ)
 #define OFF_PLAYER_POSE                 0x2A58  // PlayerNetwork.DHPGHCHDMGA (JKLBHBEFFAI)
 #define OFF_PLAYER_PREKNOCK_POSE        0x2938  // PlayerNetwork.PreKnockDownState
+#define OFF_PLAYER_FLIGHT_POSE          0x24A4  // Player.FlightMonoPose (JKLBHBEFFAI)
 #define POSE_STANDING                   0
 #define POSE_CROUCHING                  1
 #define POSE_CREEPING                   3
@@ -173,8 +174,20 @@
 #define OFF_PRI_MAXVARCOUNT             0x18    // ReplicationDataPool.m_MaxVarCount
 #define OFF_REPL_DATA_GROUP             0x10    // ReplicationData.GroupID
 #define OFF_REPL_DATA_VALUE             0x18    // ReplicationData.Value
-#define PRI_VAR_HP                      23
-#define PRI_VAR_MAXHP                   24
+// 2026-12-18 (log 16:04:42): the replication pool's LIVE hp/max slots are
+// var 0 / var 1 — v0 tracked real damage (167 -> 48 -> 196 -> 200) while
+// v1 stayed 200 (max), and the old 23/24 pair read a constant 0. The
+// off-by-23 index is the whole "thanh máu nửa cây / cạn thanh" report.
+#define PRI_VAR_HP                      0
+#define PRI_VAR_MAXHP                   1
+
+// 2026-12-18: Player caches 11 ITransformNode pointers right before the
+// root Transform (dump: COW.GamePlay.Player -> NAOBLNFAEJC 0x2580 …
+// KLKFBKEJOCK 0x25C0, DEMCFCGEGFM Transform 0x25C8). Used as the bone
+// fallback when Entity+0x48 (m_cachedTransformNodeDic) is NULL.
+#define OFF_PLAYER_BONE_NODE0           0x2580
+#define OFF_PLAYER_BONE_NODE_COUNT      11
+#define OFF_PLAYER_BONE_ROOT_TRANSFORM  0x25C8
 
 // --- Transform chain (engine fields STRIPPED from metadata — native via m_CachedPtr) ---
 #define OFF_MANAGED_CACHED_PTR          0x10    // UnityEngine.Object.m_CachedPtr → native Transform

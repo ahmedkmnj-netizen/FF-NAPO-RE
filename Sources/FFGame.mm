@@ -168,8 +168,10 @@ static BOOL FFNameFake(NSString *s) {
             // The old 23-first order picked constant-100 stats → always-full
             // bars. var0/1 first, old candidates as fallback.
             self.priPool = pool; self.priItems = items;   // #100 frame-refresh cache
-            static const int hpIdx[6]  = {0, PRI_VAR_HP, 113, 136, 112, 50};
-            static const int maxIdx[7] = {1, PRI_VAR_MAXHP, 137, 138, 52, 112, 113};
+            // 2026-12-18: PRI_VAR_HP/MAXHP are now 0/1 (log-proven), the
+            // legacy duplicate index is kept only as the last resort.
+            static const int hpIdx[6]  = {PRI_VAR_HP, 113, 136, 112, 50, 23};
+            static const int maxIdx[7] = {PRI_VAR_MAXHP, 1, 112, 113, 137, 138, 52};
             for (int i = 0; i < 6 && hp == 0; i++) {
                 if (hpIdx[i] >= alen) continue;
                 uint64_t e = 0;
@@ -365,7 +367,12 @@ static BOOL FFNameFake(NSString *s) {
             if (player > 0x100000000ULL && player < 0x800000000ULL)
                 pose = (int32_t)FFRead32(player + OFF_PLAYER_POSE);
             p.pose = FFBonePoseValid(pose) ? pose : -1;
-            p.stanceDown = (p.pose >= 0) ? (FFBonePoseIsDown(p.pose) ? YES : NO) : NO;
+            // 2026-12-18: the pose enum reads 0 (STANDING) for every
+            // remote avatar in this build, so the MEASURED stance from the
+            // live skeleton (refreshHeadFor) must survive this 2 Hz rescan
+            // instead of being overwritten with "standing" every scan.
+            if (!p.headBoneOK)
+                p.stanceDown = (p.pose >= 0) ? (FFBonePoseIsDown(p.pose) ? YES : NO) : NO;
             p.knocked = (p.pose == POSE_KNOCKDOWN);
             p.charDead = (!p.alive || p.knocked);
             p.headHeight = FFBoneHeadHeightForPose(p.pose);

@@ -399,7 +399,11 @@ static NSData *FFSilentWAVData(void) {
         // is left completely alone (one read per ~33 ms, not 60).
         static CFAbsoluteTime sHeadRefreshAt = 0;
         static CFAbsoluteTime sHeadLogAt = 0;
-        if (best && nowT - sHeadRefreshAt >= 1.0f / 30.f) {
+        // #156 (log 16:04): 30 Hz target refresh is half the aim rate, so
+        // half of the 60 Hz ticks steered toward a position that was up to
+        // 33 ms old — a running enemy outran the loop ("aim bắt không
+        // kịp"). The chosen target is now re-read on EVERY aim tick.
+        if (best && nowT - sHeadRefreshAt >= 1.0f / 60.f) {
             sHeadRefreshAt = nowT;
             FFPlayer *t = best;
             FFPosCache pc = t.posCache;
@@ -453,7 +457,13 @@ static NSData *FFSilentWAVData(void) {
         // sitting, knock-down and jumping by construction, which is
         // exactly what the old "worldPos + 1.6 m" constant could not do
         // ("địch ngồi/nằm aim không theo đầu", "lệch khi chênh độ cao").
-        [reader boneMapDiag:best];
+        {   // #156: one diagnostic line per target per 10 s, not per tick
+            static CFAbsoluteTime sBoneDiagAt2 = 0;
+            if (nowT - sBoneDiagAt2 > 10.0) {
+                sBoneDiagAt2 = nowT;
+                [reader boneMapDiag:best];
+            }
+        }
         FFVector3 tgt = best.headPos;
         int ab = cfg.aimBone;   // 0 head, 1 chest, 2 body, 3 neck
         if (ab == 2) {
@@ -535,8 +545,24 @@ static NSData *FFSilentWAVData(void) {
                 if (sqrtf(dxs * dxs + dys * dys) <= snapPx) gain = 1.f;
             }
         }
+        // #156: the fixed gain (1/smooth = 0.33) closes a third of the
+        // residual per tick while a moving target keeps re-opening it, so
+        // the lock trailed a walking/strafing enemy forever and the
+        // telemetry stayed at err=5…17°. Scale the gain with the residual:
+        // small corrections keep the smooth anti-jitter feel, anything
+        // bigger than ~5 % of the focal snaps hard (the rate limit below
+        // still bounds the angular speed).
+        if (haveScreen) {
+            float ddx = (float)tScr.x - (float)screenCenter.x;
+            float ddy = (float)tScr.y - (float)screenCenter.y;
+            float e0 = sqrtf(ddx * ddx + ddy * ddy);
+            float band = MAX((focalY > 1.f ? focalY * 0.05f : 16.f), 16.f);
+            if (e0 > band * 4.f)      gain = 1.f;
+            else if (e0 > band)       gain = MAX(gain, 0.65f);
+            else if (e0 > band * 0.4f) gain = MAX(gain, 0.45f);
+        }
         float maxStepRad = cfg.aimMaxTurnRate * 3.14159265f / 180.f * dt;
-        if (maxStepRad < 0.02f) maxStepRad = 0.02f;   // ≥1.1° per tick
+        if (maxStepRad < 0.05f) maxStepRad = 0.05f;   // ≥2.9° per tick (~170°/s)
 
         // ---- learned sign conventions ----------------------------------
         // A build whose quaternion pitch axis is inverted would make the
