@@ -3144,6 +3144,61 @@ static BOOL sSkelScanLocked = NO;  // stop scanning once an offset was found
     return YES;
 }
 
+// #166 — BONE world position. The posExtFull tree walk lands on the
+// avatar ROOT for every bone transform (device log #165: dy=0.00,
+// dx≈0.00 for ALL entities — bone natives are not entries of that
+// matrix tree). The native Transform DOES carry a direct position
+// field — the same layout the entity/camera paths already use
+// (_posOffset = 0x58 in this build, run77/run86) — so read it and
+// validate against the FEET: only a bone-height result is accepted,
+// which also discriminates world (dy≈1.6) from local (dy≈-8) fields.
+// Tries both node shapes: ITransformNode (+0x10 managed Transform →
+// native) and a raw managed Transform (→ native directly).
+- (BOOL)ffBoneWorld:(uint64_t)node feet:(FFVector3)feet out:(FFVector3 *)out {
+    if (!out || node < 0x100000000ULL || node > 0x800000000ULL) return NO;
+    FFMemory *mem = [FFMemory shared];
+    // _posOffset first (the build's proven Transform position field),
+    // then the same class's other plausible Vector3 slots.
+    int offs[7]; int nOff = 0;
+    if (_posOffset > 0 && _posOffset < 0x1000) offs[nOff++] = _posOffset;
+    static const int kMore[6] = {0x58, 0xD0, 0x4C, 0x50, 0x54, 0x60};
+    for (int i = 0; i < 6; i++) {
+        int o = kMore[i];
+        int dup = 0;
+        for (int j = 0; j < nOff; j++) if (offs[j] == o) dup = 1;
+        if (!dup && nOff < 7) offs[nOff++] = o;
+    }
+    uint64_t x = 0;
+    if (![mem read:node + OFF_NODE_TRANSFORM to:&x size:8]) return NO;
+    if (x < 0x100000000ULL || x > 0x800000000ULL) return NO;
+    uint64_t nats[2] = {0, 0};
+    uint64_t n1 = 0;                       // interpretation A: x = Transform
+    if ([mem read:x + OFF_MANAGED_CACHED_PTR to:&n1 size:8] &&
+        n1 > 0x100000000ULL && n1 < 0x800000000ULL)
+        nats[0] = n1;
+    nats[1] = x;                           // interpretation B: x = native
+    for (int ni = 0; ni < 2; ni++) {
+        uint64_t nat = nats[ni];
+        if (!nat) continue;
+        for (int oi = 0; oi < nOff; oi++) {
+            float f3[3] = {0, 0, 0};
+            if (![mem read:nat + (uint64_t)offs[oi] to:f3 size:12]) continue;
+            if (!isfinite(f3[0]) || !isfinite(f3[1]) || !isfinite(f3[2])) continue;
+            if (fabsf(f3[0]) > 2000.f || fabsf(f3[2]) > 2000.f) continue;
+            if (f3[1] < -100.f || f3[1] > 2000.f) continue;
+            if (f3[0] == 0.f && f3[1] == 0.f && f3[2] == 0.f) continue;
+            float dy = f3[1] - feet.y;
+            float dx = f3[0] - feet.x, dz = f3[2] - feet.z;
+            if (dy > 0.10f && dy < 2.50f &&
+                fabsf(dx) < 1.80f && fabsf(dz) < 1.80f) {
+                *out = (FFVector3){f3[0], f3[1], f3[2]};
+                return YES;
+            }
+        }
+    }
+    return NO;
+}
+
 // ============================================================================
 // 2026-12-18 — HEAD-NODE AUTO-RESOLVER.
 // The user asked for this explicitly: if no bone offset is known, the source
@@ -3169,7 +3224,8 @@ static BOOL sSkelScanLocked = NO;  // stop scanning once an offset was found
     if (![[FFMemory shared] read:e + off to:&node size:8]) return 0;
     if (node < 0x100000000ULL || node > 0x800000000ULL) return 0;
     FFVector3 bp;
-    if (![self ffNodeWorld:node out:&bp]) return 0;
+    // #166: bone conversion (tree walk returns the root for bones)
+    if (![self ffBoneWorld:node feet:feet out:&bp]) return 0;
     float h = bp.y - feet.y;
     float dx = bp.x - feet.x, dz = bp.z - feet.z;
     float dxz = sqrtf(dx * dx + dz * dz);
@@ -4211,15 +4267,10 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
             if (node < 0x100000000ULL || node > 0x800000000ULL) continue;
             nonNull++;
             FFVector3 bp;
-            if (![self ffNodeWorld:node out:&bp]) {
-                // raw Transform field (or a node ffNodeWorld rejected):
-                // interpret the pointer itself as a managed Transform
-                if (![self posExtFull:node pos:&bp rot:NULL]) continue;
-                if (!isfinite(bp.x) || !isfinite(bp.y) || !isfinite(bp.z) ||
-                    fabsf(bp.x) > 2000.f || fabsf(bp.z) > 2000.f ||
-                    bp.y < -100.f || bp.y > 2000.f ||
-                    (bp.x == 0.f && bp.y == 0.f && bp.z == 0.f)) continue;
-            }
+            // #166: bone conversion only — ffNodeWorld/posExtFull returns
+            // the avatar root for every bone (log #165), which never
+            // satisfies the height envelope below.
+            if (![self ffBoneWorld:node feet:wp out:&bp]) continue;
             float dy = bp.y - wp.y;
             if (fabsf(bp.x - wp.x) > 1.30f || fabsf(bp.z - wp.z) > 1.30f) continue;
             if (candN < 32) {
@@ -4299,7 +4350,11 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
     }
     if (p.headNode) {
         FFVector3 bp;
-        if ([self ffNodeWorld:p.headNode out:&bp]) {
+        // #166: bone-specific conversion — ffNodeWorld/posExtFull returns
+        // the avatar ROOT for every bone (log #165: dy=0.00 everywhere),
+        // which can never pass the envelope below. ffBoneWorld reads the
+        // native Transform's direct position field instead.
+        if ([self ffBoneWorld:p.headNode feet:wp out:&bp]) {
             float dy = bp.y - wp.y;
             // The head bone must live inside the body's height envelope
             // and stay roughly above the feet. A node left over from a
@@ -4323,7 +4378,7 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
                     bc.pos[0] = bp;
                     if (p.chestNode) {
                         FFVector3 cp;
-                        if ([self ffNodeWorld:p.chestNode out:&cp] &&
+                        if ([self ffBoneWorld:p.chestNode feet:wp out:&cp] &&
                             (cp.y - wp.y) > 0.15f && (cp.y - wp.y) < 1.80f &&
                             fabsf(cp.x - wp.x) < 1.30f && fabsf(cp.z - wp.z) < 1.30f) {
                             p.chestPos = cp;
@@ -4342,12 +4397,11 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
             // (dy≈0 → the matrix walk landed on the avatar root;
             // dy≈wp+… → double-compose; ffN=0 → the walk itself broke).
             {
-                static uint64_t sRejEnt = 0;
                 static CFAbsoluteTime sRejAt = 0;
                 CFAbsoluteTime tRej = CFAbsoluteTimeGetCurrent();
-                if (sRejEnt != p.address || tRej - sRejAt > 10.0) {
-                    sRejEnt = p.address; sRejAt = tRej;
-                    [self log:[NSString stringWithFormat:
+                if (tRej - sRejAt > 10.0) {   // global rate — the first
+                    sRejAt = tRej;            // build spammed one line
+                    [self log:[NSString stringWithFormat:   // per entity
                         @"headNode reject: ent=0x%llX node=0x%llX dy=%.2f dx=%.2f dz=%.2f wp=(%.1f,%.1f,%.1f)",
                         (unsigned long long)p.address,
                         (unsigned long long)p.headNode, dy,
@@ -4356,7 +4410,7 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
             }
             p.headNode = 0;   // stale → re-resolve on the next scan
         } else {
-            // ffNodeWorld could not convert the node at all — say so
+            // ffBoneWorld could not convert the node at all — say so
             // (rate-limited) instead of failing silently every tick.
             static uint64_t sFwEnt = 0;
             static CFAbsoluteTime sFwAt = 0;
@@ -4364,7 +4418,7 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
             if (sFwEnt != p.address || tFw - sFwAt > 10.0) {
                 sFwEnt = p.address; sFwAt = tFw;
                 [self log:[NSString stringWithFormat:
-                    @"headNode ffNodeWorld FAIL: ent=0x%llX node=0x%llX",
+                    @"headNode bone-world FAIL: ent=0x%llX node=0x%llX",
                     (unsigned long long)p.address,
                     (unsigned long long)p.headNode]];
             }
@@ -4377,7 +4431,8 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
         if ([[FFMemory shared] read:p.address + sHeadNodeOff to:&node size:8] &&
             node > 0x100000000ULL && node < 0x800000000ULL) {
             FFVector3 hp2;
-            if ([self ffNodeWorld:node out:&hp2]) {
+            // #166: same bone conversion as everywhere else
+            if ([self ffBoneWorld:node feet:wp out:&hp2]) {
                 float dy = hp2.y - wp.y;
                 // #163: same tightened head envelope as above — the old
                 // −0.80…2.80 m window accepted knees and overhead props.
@@ -4766,18 +4821,30 @@ void FFDeathLatchClearAll(void) {
                 ([self posExtFull:g0 pos:&gp rot:NULL] && isfinite(gp.y)))
                 gdy = gp.y - p.worldPos.y;
         }
-        // #165: walk the dict's head VALUE (h2) and the first three
-        // 0x718-group slots through ffNodeWorld — the dy values decide
-        // the next fix: dy≈0 for everything ⇒ the native matrix walk
-        // lands on the avatar root for every bone; real dys ⇒ the
-        // problem is only in refreshHeadFor's gate.
+        // #166: walk the dict's head VALUE (h2) and the first three
+        // 0x718-group slots with the BONE conversion — plus the raw
+        // float3 at the native position field (r58) so a local-vs-world
+        // read is visible even when the gate rejects it.
         float hdy = -999.f;
         int hFn = 0;
+        NSString *r58 = @"-";
         if (h2 > 0x100000000ULL && h2 < 0x800000000ULL) {
             FFVector3 hp = {0, 0, 0};
-            if ([self ffNodeWorld:h2 out:&hp]) {
+            if ([self ffBoneWorld:h2 feet:p.worldPos out:&hp]) {
                 hFn = 1;
                 hdy = hp.y - p.worldPos.y;
+            } else {
+                uint64_t tr = 0, nat = 0;
+                if ([mem read:h2 + OFF_NODE_TRANSFORM to:&tr size:8] &&
+                    tr > 0x100000000ULL && tr < 0x800000000ULL &&
+                    [mem read:tr + OFF_MANAGED_CACHED_PTR to:&nat size:8] &&
+                    nat > 0x100000000ULL && nat < 0x800000000ULL) {
+                    float f3[3] = {0, 0, 0};
+                    int ro = (_posOffset > 0) ? _posOffset : 0x58;
+                    if ([mem read:nat + (uint64_t)ro to:f3 size:12])
+                        r58 = [NSString stringWithFormat:@"(%.2f,%.2f,%.2f)",
+                               f3[0], f3[1], f3[2]];
+                }
             }
         }
         float gd3[3] = {-999.f, -999.f, -999.f};
@@ -4787,7 +4854,7 @@ void FFDeathLatchClearAll(void) {
                     to:&gn size:8];
             if (gn < 0x100000000ULL || gn > 0x800000000ULL) continue;
             FFVector3 gp = {0, 0, 0};
-            if ([self ffNodeWorld:gn out:&gp])
+            if ([self ffBoneWorld:gn feet:p.worldPos out:&gp])
                 gd3[gi] = gp.y - p.worldPos.y;
         }
         uint8_t kb2 = 0;
@@ -4795,13 +4862,13 @@ void FFDeathLatchClearAll(void) {
         [self log:[NSString stringWithFormat:
             @"boneMapDiag: dict=0 @0x%llX → %@ pose[flight=%d net=%d preknock=%d shadow=0x%llX pose=%d move=%d] hp=%d/%d h=%.2f | "
             @"hlp=0x%llX d2=0x%llX k2=[%@] h2=0x%llX g718=0x%llX dy=%.2f kb=%d | "
-            @"hd2=%d/%.2f g3=[%.2f,%.2f,%.2f]",
+            @"hd2=%d/%.2f g3=[%.2f,%.2f,%.2f] r58=%@",
             (unsigned long long)p.address, [self boneStateFor:p],
             q1, q2, q3, (unsigned long long)sh, q4, q5, p.hp, p.maxHp,
             FFPlayerHeadHeight(p),
             (unsigned long long)helper, (unsigned long long)dict2, keys2s,
             (unsigned long long)h2, (unsigned long long)g0, gdy, kb2,
-            hFn, hdy, gd3[0], gd3[1], gd3[2]]];
+            hFn, hdy, gd3[0], gd3[1], gd3[2], r58]];
         return;
     }
     NSMutableArray<NSString *> *keys = [NSMutableArray array];
