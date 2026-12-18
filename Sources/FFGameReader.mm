@@ -821,7 +821,7 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag,
 // transform's local quat is FROZEN (C flt 48/4C/50/54 identical across
 // matches) while its parent rotates live — the composition yields the
 // LIVE camera orientation. outQ = zeros on rotation failure.
-- (BOOL)posExtFull:(uint64_t)transManaged pos:(FFVector3 *)outPos rot:(float *)outQ {
+- (BOOL)posExtIdx:(uint64_t)transManaged index:(int)forceIdx pos:(FFVector3 *)outPos rot:(float *)outQ {
     FFVector3 bad = {0, 0, 0};
     if (outPos) *outPos = bad;
     if (outQ) { outQ[0] = outQ[1] = outQ[2] = outQ[3] = 0; }
@@ -842,7 +842,8 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag,
         [mem read:nat + (uint64_t)mo to:&matrix size:8];
         [mem read:nat + (uint64_t)io to:&index size:4];
         if (matrix < 0x100000000ULL || matrix > 0x800000000ULL) continue;
-        if (index > 100000) continue;
+        if (forceIdx >= 0) index = (uint32_t)forceIdx;
+        else if (index > 100000) continue;
         [mem read:matrix + 0x18 to:&list size:8];
         [mem read:matrix + 0x20 to:&idxs size:8];
         if (list  < 0x100000000ULL || list  > 0x800000000ULL) continue;
@@ -850,6 +851,12 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag,
 
         float p4[4] = {0, 0, 0, 0};
         if (![mem read:list + (uint64_t)48 * index to:p4 size:16]) continue;
+        if (forceIdx >= 0) {                 // forced entry: quat guard so
+            float sq[4];                     // unused/garbage slots cannot
+            if (![mem read:list + (uint64_t)48 * index + 16 to:sq size:16]) continue;
+            float qn0 = sq[0]*sq[0] + sq[1]*sq[1] + sq[2]*sq[2] + sq[3]*sq[3];
+            if (!(qn0 > 0.5f && qn0 < 1.5f)) continue;
+        }
         FFVector3 result = {p4[0], p4[1], p4[2]};
         int32_t ti = 0;
         if (![mem read:idxs + (uint64_t)4 * index to:&ti size:4]) continue;
@@ -931,6 +938,10 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag,
         return YES;
     }
     return NO;
+}
+
+- (BOOL)posExtFull:(uint64_t)transManaged pos:(FFVector3 *)outPos rot:(float *)outQ {
+    return [self posExtIdx:transManaged index:-1 pos:outPos rot:outQ];
 }
 
 - (FFVector3)posExt:(uint64_t)transManaged {
@@ -3207,6 +3218,62 @@ static BOOL sSkelScanLocked = NO;  // stop scanning once an offset was found
                 *out = (FFVector3){f3[0], f3[1], f3[2]};
                 return YES;
             }
+        }
+    }
+    // #169: SKELETON-ENTRY SCAN — the avatar's shared skeleton matrix
+    // (posExtFull's container) holds EVERY bone's local transform, but a
+    // bone's own index field resolves to the ROOT entry (posExtFull on
+    // head nodes returned dy=0.00). Enumerate entries 0..47 through the
+    // SAME validated compose path and keep the HIGHEST point inside the
+    // head window over these feet (head/hat beat hands by dy; col<1.0
+    // kills outstretched limbs). Per-node cache: full scan at most every
+    // 0.35 s, single-entry re-compose between (fresh bone locals).
+    {
+        static struct { uint64_t node; CFAbsoluteTime t; int32_t idx; } sSkl[8];
+        static int sSklN = 0;
+        CFAbsoluteTime tSk = CFAbsoluteTimeGetCurrent();
+        int slot = -1;
+        for (int ci = 0; ci < sSklN; ci++)
+            if (sSkl[ci].node == node) { slot = ci; break; }
+        if (slot >= 0 && tSk - sSkl[slot].t < 0.35) {
+            if (sSkl[slot].idx >= 0) {
+                FFVector3 w = {0, 0, 0};
+                if ([self posExtIdx:x index:sSkl[slot].idx pos:&w rot:NULL]) {
+                    float dy = w.y - feet.y;
+                    float dx = w.x - feet.x, dz = w.z - feet.z;
+                    if (dy > 0.30f && dy < 2.20f &&
+                        fabsf(dx) < 1.0f && fabsf(dz) < 1.0f) {
+                        *out = w;
+                        return YES;
+                    }
+                }
+                sSkl[slot].t = tSk;          // cooldown — no rescan each tick
+            }
+            if (tSk - sSkl[slot].t < 0.35) return NO;   // fresh known-miss
+        }
+        float bestDy = -1e9f; int32_t bestI = -1; FFVector3 bestW = {0, 0, 0};
+        for (int i = 0; i < 48; i++) {
+            FFVector3 w = {0, 0, 0};
+            if (![self posExtIdx:x index:i pos:&w rot:NULL]) continue;
+            float dy = w.y - feet.y;
+            float dx = w.x - feet.x, dz = w.z - feet.z;
+            if (dy <= 0.30f || dy >= 2.20f) continue;
+            if (fabsf(dx) >= 1.0f || fabsf(dz) >= 1.0f) continue;
+            if (dy > bestDy) { bestDy = dy; bestI = i; bestW = w; }
+        }
+        if (slot < 0) { slot = sSklN & 7; if (sSklN < 8) sSklN++; }
+        sSkl[slot].node = node; sSkl[slot].t = tSk; sSkl[slot].idx = bestI;
+        if (bestI >= 0) {
+            static CFAbsoluteTime sSkLg = 0;
+            if (tSk - sSkLg > 10.0) {
+                sSkLg = tSk;
+                [self log:[NSString stringWithFormat:
+                    @"boneSkel: i=%d w=(%.2f,%.2f,%.2f) dy=%.2f node=0x%llX",
+                    bestI, bestW.x, bestW.y, bestW.z, bestDy,
+                    (unsigned long long)node]];
+            }
+            *out = bestW;
+            return YES;
         }
     }
     // #168: nothing passed — dump BOTH candidate bases (nA = x+0x10
