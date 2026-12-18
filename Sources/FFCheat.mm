@@ -720,31 +720,38 @@ static NSData *FFSilentWAVData(void) {
                 fabsf(rb[1] - q[1]) < 5e-3f &&
                 fabsf(rb[2] - q[2]) < 5e-3f &&
                 fabsf(rb[3] - q[3]) < 5e-3f;
-            if (stuck) {
-                sAimStuck = YES;
-            } else {
-                // rotate-direction: most turn controllers integrate this
-                // vector every frame, so it keeps working even when the
-                // quaternion slot is rewritten by the game.
-                if (cfg.aimRotateDirFallback) {
-                    uint64_t rdAddr = lp.address + OFF_PLAYER_ROTATE_DIR;
-                    float rd[3] = {dir.x, dir.y, dir.z};
-                    [mem write:rdAddr from:rd size:12];
-                }
-                // bump the "new aim rotation" counter so the engine
-                // re-applies the quaternion instead of ignoring it.
-                if (cfg.aimBumpCount) {
-                    uint64_t cntAddr = lp.address + OFF_PLAYER_SETAIM_COUNT;
-                    uint64_t c = 0;
-                    if ([mem readU64:cntAddr to:&c])
-                        [mem writeU64:cntAddr val:c + 1];
-                }
-                static CFAbsoluteTime sStickLog = 0;
-                if (nowT - sStickLog > 3.0) {
-                    sStickLog = nowT;
-                    void (^h)(NSString *) = reader.logHandler;
-                    if (h) h(@"aim: write overwritten by game → rotate-dir fallback");
-                }
+            // 2026-12-18 — WHY THE AIM NEVER MOVED (log 16:50):
+            // `stuck=1` was reported on EVERY tick, so this whole fallback
+            // block never ran. But stuck=1 only means "the value survived
+            // the read-back a few microseconds later"; the game rewrites
+            // m_CurrentAimRotation from its own recoil/aim state before the
+            // next tick — which is exactly why q kept flipping sign, err
+            // stayed at the same ~12° and the crosshair never followed.
+            // The turn controller channel (rotate-direction) and the
+            // "apply the new aim rotation" counter are the channels the
+            // engine actually integrates, so they are now driven on EVERY
+            // tick, unconditionally.
+            if (stuck) sAimStuck = YES;
+            int wroteRotDir = 0, wroteCnt = 0;
+            if (cfg.aimRotateDirFallback) {
+                uint64_t rdAddr = lp.address + OFF_PLAYER_ROTATE_DIR;
+                float rd[3] = {dir.x, dir.y, dir.z};
+                if ([mem write:rdAddr from:rd size:12]) wroteRotDir = 1;
+            }
+            if (cfg.aimBumpCount) {
+                uint64_t cntAddr = lp.address + OFF_PLAYER_SETAIM_COUNT;
+                uint64_t c = 0;
+                if ([mem readU64:cntAddr to:&c] &&
+                    [mem writeU64:cntAddr val:c + 1]) wroteCnt = 1;
+            }
+            static int sWdLast = -1;
+            int wdNow = (wroteRotDir << 1) | wroteCnt;
+            if (wdNow != sWdLast) {
+                sWdLast = wdNow;
+                void (^hW)(NSString *) = reader.logHandler;
+                if (hW) hW([NSString stringWithFormat:
+                    @"aim: channels quat=1 rotdir=%d bumpCount=%d (unconditional)",
+                    wroteRotDir, wroteCnt]);
             }
         }
         }   // end if (!canSkip)

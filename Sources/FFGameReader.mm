@@ -3007,6 +3007,14 @@ static FFBoneSlot *FFBoneSlotFor(uint64_t ent, BOOL create) {
 // wrong dump offset costs nothing at runtime.
 static uint64_t sUmaSkelOff = OFF_PLAYER_UMADATA;   // latched UMAData field
 static uint64_t sBoneDictOff = OFF_ENTITY_BONE_DICT; // latched dict field
+// latched GEOMETRIC head node (see ffStepHeadResolveFor): entity + off →
+// an ITransformNode whose world position is 1.30…2.00 m above the entity's
+// own feet for at least two different players.
+static uint64_t sHeadNodeOff = 0;
+static uint64_t sHeadScanNext = 0x10;
+typedef struct { uint64_t addr; FFVector3 feet; } FFHeadRef;
+static FFHeadRef sHeadRef[3];
+static int sHeadRefN = 0;
 static int  sSkelScanTries = 0;   // a wet avatar may scan as empty; retry a few times
 static BOOL sSkelScanLocked = NO;  // stop scanning once an offset was found
 
@@ -3129,6 +3137,89 @@ static BOOL sSkelScanLocked = NO;  // stop scanning once an offset was found
     if (p.x == 0.f && p.y == 0.f && p.z == 0.f) return NO;
     *out = p;
     return YES;
+}
+
+// ============================================================================
+// 2026-12-18 — HEAD-NODE AUTO-RESOLVER.
+// The user asked for this explicitly: if no bone offset is known, the source
+// must find it. Every hard-coded path is NULL in 1.135.2 (Entity+0x48,
+// Player+0x2580 nodes, Player+0xB8 UMAData, AvatarPropManager+0xB0) — so the
+// resolver uses GEOMETRY as the oracle instead of a name:
+//   * a standing avatar's head sits 1.30…2.00 m above its own feet and
+//     within 0.70 m horizontally (any posture, any map);
+//   * walk the entity's pointer fields 0x10…0x2900 in batches of 96 per call
+//     (each test is 1 pointer read + a transform walk, so a full sweep costs
+//     ~1 s spread over many frames — no hitch);
+//   * an offset is accepted only when it satisfies that test for TWO
+//     different players at once, which no decoy field passes by accident.
+// Once latched, headPos comes from the real node for every entity, so the
+// aim follows crouch / crawl / knock-down by construction.
+- (int)ffNodesFoundFor:(uint64_t)off
+                   ent:(uint64_t)e
+                  feet:(FFVector3)feet
+                  dyOut:(float *)dyOut {
+    uint64_t node = 0;
+    if (![[FFMemory shared] read:e + off to:&node size:8]) return 0;
+    if (node < 0x100000000ULL || node > 0x800000000ULL) return 0;
+    FFVector3 bp;
+    if (![self ffNodeWorld:node out:&bp]) return 0;
+    float h = bp.y - feet.y;
+    float dx = bp.x - feet.x, dz = bp.z - feet.z;
+    float dxz = sqrtf(dx * dx + dz * dz);
+    if (dyOut) *dyOut = h;
+    if (h < 1.30f || h > 2.00f) return 0;
+    if (dxz > 0.70f) return 0;
+    return 1;
+}
+
+// called from refreshBones for every entity that has no bone yet
+- (void)ffStepHeadResolveFor:(FFPlayer *)p {
+    if (sHeadNodeOff) return;
+    if (!p || !p.address) return;
+    FFVector3 feet = p.worldPos;
+    if (!isfinite(feet.x) || fabsf(feet.x) > 2000.f ||
+        (feet.x == 0.f && feet.y == 0.f && feet.z == 0.f)) return;
+    // remember up to 3 reference entities (their feet are known)
+    BOOL known = NO;
+    for (int i = 0; i < sHeadRefN; i++)
+        if (sHeadRef[i].addr == p.address) known = YES;
+    if (!known) {
+        if (sHeadRefN < 3) {
+            sHeadRef[sHeadRefN].addr = p.address;
+            sHeadRef[sHeadRefN].feet = feet;
+            sHeadRefN++;
+        } else {
+            // refresh the oldest sample so moving players stay usable
+            sHeadRef[0].addr = p.address;
+            sHeadRef[0].feet = feet;
+        }
+    }
+    if (sHeadRefN < 2) return;
+    for (int k = 0; k < 96 && sHeadScanNext <= 0x2900; k++, sHeadScanNext += 8) {
+        float dy1 = 0.f, dy2 = 0.f;
+        int a = [self ffNodesFoundFor:sHeadScanNext ent:sHeadRef[0].addr
+                                 feet:sHeadRef[0].feet dyOut:&dy1];
+        if (!a) continue;
+        int b = [self ffNodesFoundFor:sHeadScanNext ent:sHeadRef[1].addr
+                                 feet:sHeadRef[1].feet dyOut:&dy2];
+        if (!b) continue;
+        sHeadNodeOff = sHeadScanNext;
+        [self log:[NSString stringWithFormat:
+            @"headResolve OK: off=0x%llX dyA=%.2f dyB=%.2f (entA=0x%llX entB=0x%llX)",
+            (unsigned long long)sHeadNodeOff, dy1, dy2,
+            (unsigned long long)sHeadRef[0].addr,
+            (unsigned long long)sHeadRef[1].addr]];
+        return;
+    }
+    if (sHeadScanNext > 0x2900) {
+        sHeadScanNext = 0x10;   // wrap: retry with fresher references
+        static int sWrapN = 0;
+        if (++sWrapN <= 3) {
+            [self log:[NSString stringWithFormat:
+                @"headResolve: full sweep %d found nothing above the feet — pose fallback stays",
+                sWrapN]];
+        }
+    }
 }
 
 - (BOOL)boneNodeFor:(uint64_t)player
@@ -3283,6 +3374,8 @@ static BOOL sSkelScanLocked = NO;  // stop scanning once an offset was found
     if (!head) {
         // one-shot: find the rig for real instead of guessing again
         [self ffSkeletonScan:p.address];
+        // and keep advancing the geometric head-node resolver
+        [self ffStepHeadResolveFor:p];
         _boneDictMisses++;
         // 2026-12-18: this fired on every refresh (hundreds of lines per
         // second, burying every other diagnostic). One line / 10 s.
@@ -3587,6 +3680,38 @@ static BOOL sSkelScanLocked = NO;  // stop scanning once an offset was found
                 return YES;
             }
             p.headNode = 0;   // stale → re-resolve on the next scan
+        }
+    }
+
+    // ---- fallback: auto-resolved head node (see ffStepHeadResolveFor) --
+    if (sHeadNodeOff) {
+        uint64_t node = 0;
+        if ([[FFMemory shared] read:p.address + sHeadNodeOff to:&node size:8] &&
+            node > 0x100000000ULL && node < 0x800000000ULL) {
+            FFVector3 hp2;
+            if ([self ffNodeWorld:node out:&hp2]) {
+                float dy = hp2.y - wp.y;
+                if (dy > -0.80f && dy < 2.80f &&
+                    fabsf(hp2.x - wp.x) < 1.60f && fabsf(hp2.z - wp.z) < 1.60f) {
+                    hp2.y += 0.10f;                 // skull base → hit centre
+                    p.headPos    = hp2;
+                    p.chestPos   = (FFVector3){wp.x, wp.y + (hp2.y - wp.y) * 0.72f, wp.z};
+                    p.headHeight = hp2.y - wp.y;
+                    p.headBoneOK = YES;
+                    {
+                        FFBoneCache bc = p.bones;
+                        bc.pos[0] = p.headPos;
+                        bc.pos[1] = p.chestPos;
+                        bc.ok[0] = 1;
+                        bc.ok[1] = 1;
+                        bc.ref = wp;
+                        p.bones = bc;
+                    }
+                    if (p.headHeight > 0.15f && p.headHeight < 2.40f)
+                        p.stanceDown = (p.headHeight < 1.35f);
+                    return YES;
+                }
+            }
         }
     }
 
