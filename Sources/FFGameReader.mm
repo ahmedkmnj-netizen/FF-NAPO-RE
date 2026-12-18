@@ -2575,13 +2575,18 @@ static BOOL FFVPish(const float *m) {
 // circle drawn on the overlay and the lock test must use the same
 // number or the aimbot fires outside the drawn circle.
 - (float)aimRadiusPxForFov:(float)fovDeg width:(float)w height:(float)h {
-    // 2026-12-18: exact, focal-driven cone radius.
-    // An angular FOV of `fovDeg` covers radius = focal * tan(fov/2)
-    // pixels. The focal is taken from the live VP matrix, so the drawn
-    // circle, the lock test and what the player actually sees are the
-    // same number in hip, ADS and scope — no _adsZ latch in the math.
+    // 2026-12-18 — #163: the ring must NOT zoom with the scope
+    // ("fov aim khi mở scope bị zoom theo scope"). The live focal from
+    // the VP matrix grows with the scope magnification, so a raw
+    // focal·tan(fov/2) radius ballooned the moment a scope opened
+    // (15° ≈ 100 px at hip → 400+ px at x4, capped near full screen).
+    // Divide the focal back down to its HIP value — effectiveZoom IS
+    // r1/r1_hip — so the drawn ring and the lock cone keep the same
+    // pixel radius in hip, ADS and scope, exactly as the user sets it.
     float fx = 0.f, fy = 0.f;
     if ([self cameraFocalX:&fx y:&fy] && fy > 1.f) {
+        float zoom = [self effectiveZoom];
+        if (zoom > 1.02f) fy /= zoom;        // hip-normalised focal
         float r = fy * tanf(MAX(fovDeg, 1.f) * 0.5f * 3.14159265f / 180.f);
         float cap = MIN(w, h) * 0.49f;
         return (r > cap) ? cap : r;
@@ -3145,8 +3150,10 @@ static BOOL sSkelScanLocked = NO;  // stop scanning once an offset was found
 // must find it. Every hard-coded path is NULL in 1.135.2 (Entity+0x48,
 // Player+0x2580 nodes, Player+0xB8 UMAData, AvatarPropManager+0xB0) — so the
 // resolver uses GEOMETRY as the oracle instead of a name:
-//   * a standing avatar's head sits 1.30…2.00 m above its own feet and
-//     within 0.70 m horizontally (any posture, any map);
+//   * a standing avatar's head sits 1.45…2.05 m above its own feet and
+//     within 0.70 m horizontally (any posture, any map) — #163 raised
+//     the floor above the shoulder line (1.30…1.45 m) so a shoulder
+//     node can never be latched as "the head";
 //   * walk the entity's pointer fields 0x10…0x2900 in batches of 96 per call
 //     (each test is 1 pointer read + a transform walk, so a full sweep costs
 //     ~1 s spread over many frames — no hitch);
@@ -3167,7 +3174,12 @@ static BOOL sSkelScanLocked = NO;  // stop scanning once an offset was found
     float dx = bp.x - feet.x, dz = bp.z - feet.z;
     float dxz = sqrtf(dx * dx + dz * dz);
     if (dyOut) *dyOut = h;
-    if (h < 1.30f || h > 2.00f) return 0;
+    // #163: a standing SHOULDER/neck sits at 1.30…1.45 m — inside the
+    // old 1.30…2.00 window, so the scanner could latch a shoulder field
+    // and pin every aim at one body spot. A real standing head (with the
+    // skull base) starts at ~1.48 m; the ceiling moves to 2.05 so a hat
+    // node still qualifies but an overhead weapon does not.
+    if (h < 1.45f || h > 2.05f) return 0;
     if (dxz > 0.70f) return 0;
     return 1;
 }
@@ -3287,6 +3299,11 @@ static CFAbsoluteTime sCamTestAt = 0;
 static float sCamTestYaw = 0.f;
 static float sCamTestPitch = 0.f;
 static float sCamOrigYaw = 0.f, sCamOrigPitch = 0.f;
+// #163 — pitch-only continuation state (yaw already latched)
+static uint64_t sCamPitchScanOff = 0x10;       // independent pitch cursor
+static int sCamPitchSawRef = 0;
+static uint64_t sCamPitchProbeOff = 0;         // stage-3 probe target
+static int sCamPitchProbeMode = 0;
 
 static BOOL ffIsBlacklisted(uint64_t off) {
     for (int i = 0; i < sCamBlackN; i++) if (sCamBlack[i] == off) return YES;
@@ -3334,17 +3351,32 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
 }
 
 - (void)camRotTick {
-    if (sCamRotVer == 2) return;
+    // #163: yaw-only is NOT the finish line. The old top-level
+    // `if (sCamRotVer == 2) return;` froze the resolver the moment a
+    // yaw field latched — and when no pitch candidate had been collected
+    // (the player looked level while scanning → |pitch| under the
+    // collection threshold), the build stayed "yaw-only drive" FOREVER.
+    // With no pitch channel the aim could never move the crosshair
+    // vertically: it stopped wherever the game's body-lock held it
+    // ("aimbot dừng ở thân, không di chuyển tâm đến đầu"). Keep hunting
+    // the pitch field after the yaw is verified.
+    BOOL yawDone = (sCamRotVer == 2 && sCamYawOff != 0);
+    if (yawDone && sCamPitchOff) return;   // both channels resolved — done
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
 
     // ---- probe result: did our test write actually move the camera? ----
-    if (sCamTestStage == 1) {
+    if (!yawDone && sCamTestStage == 1) {
         if (now - sCamTestAt < 0.09) return;      // give the game a frame or two
         float yawNow = 0.f, pitchNow = 0.f;
         BOOL okNow = [self camYawPitchYaw:&yawNow pitch:&pitchNow];
         float moved = okNow ? fabsf(ffWrapRadF(yawNow - sCamTestYaw)) : 0.f;
         FFMemory *m2 = [FFMemory shared];
         if (moved > 0.07f) {                      // > 4°: this offset drives the view
+            // VERIFIED — put the view back where the player left it
+            // (the probe wrote +14°; without the restore the camera
+            // stayed kicked sideways after calibration).
+            if (sCamYawOff)
+                [m2 writeFloat:sCamRotObj + sCamYawOff val:sCamOrigYaw];
             // yaw probes fine — now probe PITCH as well, because a wrong
             // pitch is what pins the aim to one height ("không vào đầu").
             if (sCamPitchOff) {
@@ -3364,7 +3396,7 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
             sCamTestStage = 0;
             [self log:[NSString stringWithFormat:
                 @"camRot OK(probe): obj=0x%llX yawOff=0x%llX %@ sign=%d pitchOff=0 (none) "
-                @"— probe moved the view %.1f deg",
+                @"— probe moved the view %.1f deg — pitch hunt continues",
                 (unsigned long long)sCamRotObj,
                 (unsigned long long)sCamYawOff, sCamYawMode ? @"rad" : @"deg", sCamYawSign,
                 moved * 57.29578f]];
@@ -3404,19 +3436,26 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
         sCamYawCandN = 0;
         sCamPitchCandN = 0;
         sCamSawRef = 0;
+        // #163: the pitch hunt follows the object too — a stale
+        // reference from the previous object would never confirm.
+        sCamPitchScanOff = 0x10;
+        sCamPitchSawRef = 0;
     }
 
     FFMemory *mem = [FFMemory shared];
     float yawDeg = yawRad * 57.29578f;
     float pitchDeg = pitchRad * 57.29578f;
 
-    // ---- pitch probe result -------------------------------------------
-    if (sCamTestStage == 2) {
+    // ---- pitch probe result (attached to the yaw probe) ---------------
+    if (!yawDone && sCamTestStage == 2) {
         if (now - sCamTestAt < 0.09) return;
         float yawNow2 = 0.f, pitchNow2 = 0.f;
         BOOL ok2 = [self camYawPitchYaw:&yawNow2 pitch:&pitchNow2];
         float movedP = ok2 ? fabsf(pitchNow2 - sCamTestPitch) : 0.f;
         FFMemory *m3 = [FFMemory shared];
+        // VERIFIED — restore the view (the probe wrote +8°) so calibration
+        // never leaves the camera pitched away from the player's aim.
+        [m3 writeFloat:sCamRotObj + sCamPitchOff val:sCamOrigPitch];
         if (movedP > 0.045f) {                    // > 2.6°
             sCamRotVer = 2;
             sCamTestStage = 0;
@@ -3427,13 +3466,148 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
                 (unsigned long long)sCamYawOff, sCamYawMode ? @"rad" : @"deg", sCamYawSign,
                 (unsigned long long)sCamPitchOff, sCamPitchMode ? @"rad" : @"deg", sCamPitchSign]];
         } else {
-            [m3 writeFloat:sCamRotObj + sCamPitchOff val:sCamOrigPitch];
+            if (sCamBlackN < 8) sCamBlack[sCamBlackN++] = sCamPitchOff;
             [self log:[NSString stringWithFormat:
-                @"camRot: pitch 0x%llX did NOT move the view (%.2f deg) — dropped, "
-                @"yaw-only drive", (unsigned long long)sCamPitchOff, movedP * 57.29578f]];
+                @"camRot: pitch 0x%llX did NOT move the view (%.2f deg) — blacklisted, "
+                @"pitch hunt continues", (unsigned long long)sCamPitchOff,
+                movedP * 57.29578f]];
             sCamPitchOff = 0;
             sCamRotVer = 2;
             sCamTestStage = 0;
+        }
+        return;
+    }
+
+    // ---- #163 stage 3: PITCH-ONLY probe result (yaw already latched) --
+    if (yawDone && sCamTestStage == 3) {
+        if (now - sCamTestAt < 0.09) return;
+        float pitchNow3 = 0.f;
+        BOOL ok3 = [self camYawPitchYaw:NULL pitch:&pitchNow3];
+        float moved3 = ok3 ? fabsf(ffWrapRadF(pitchNow3 - sCamTestPitch)) : 0.f;
+        FFMemory *m4 = [FFMemory shared];
+        [m4 writeFloat:sCamRotObj + sCamPitchProbeOff val:sCamOrigPitch]; // restore view
+        if (moved3 > 0.045f) {                    // > 2.6° — the field drives pitch
+            sCamPitchOff = sCamPitchProbeOff;
+            sCamPitchMode = sCamPitchProbeMode % 2;
+            sCamPitchSign = (sCamPitchProbeMode >= 2) ? -1 : 1;
+            sCamTestStage = 0;
+            [self log:[NSString stringWithFormat:
+                @"camRot OK(pitch-only): pitchOff=0x%llX %@ sign=%d — vertical aim channel LIVE "
+                @"(moved %.1f deg)",
+                (unsigned long long)sCamPitchOff, sCamPitchMode ? @"rad" : @"deg",
+                sCamPitchSign, moved3 * 57.29578f]];
+        } else {
+            if (sCamBlackN < 8) sCamBlack[sCamBlackN++] = sCamPitchProbeOff;
+            sCamTestStage = 0;
+            sCamPitchCandN = 0;
+            sCamPitchSawRef = 0;
+            sCamPitchScanOff = 0x10;
+            [self log:[NSString stringWithFormat:
+                @"camRot: pitch-only probe 0x%llX moved %.2f deg — BLACKLISTED, rescan "
+                @"(black=%d)", (unsigned long long)sCamPitchProbeOff,
+                moved3 * 57.29578f, sCamBlackN]];
+        }
+        return;
+    }
+
+    // ---- #163 PITCH-ONLY continuation (yaw latched, pitch missing) ----
+    if (yawDone) {
+        // stay on the object the yaw was found on — the pitch field of
+        // the same camera controller is what we are after.
+        uint64_t pobj = sCamRotObj;
+        if (!pobj || pobj < 0x100000000ULL || pobj > 0x800000000ULL) return;
+        // collect pitch candidates with an INDEPENDENT cursor so the
+        // finished yaw sweep is never re-run. Wrap on exhaustion: the
+        // player's pitch differs on the next pass, so a re-sweep can
+        // still produce candidates (a one-shot sweep that found nothing
+        // while the view was level would otherwise never retry).
+        if (sCamPitchCandN == 0 && sCamPitchScanOff >= 0x2600)
+            sCamPitchScanOff = 0x10;
+        if (sCamPitchCandN == 0 && sCamPitchScanOff < 0x2600) {
+            for (int k = 0; k < 64 && sCamPitchScanOff < 0x2600; k++, sCamPitchScanOff += 4) {
+                float v = 0.f;
+                if (ffIsBlacklisted(sCamPitchScanOff)) continue;
+                if (![mem readFloat:pobj + sCamPitchScanOff to:&v]) continue;
+                if (!isfinite(v)) continue;
+                if (sCamPitchCandN < 16 && fabsf(v) <= 400.f && fabsf(pitchDeg) > 2.f &&
+                    (fabsf(v - pitchDeg) < 3.0f || fabsf(v + pitchDeg) < 3.0f ||
+                     fabsf(ffWrapDegF(v - pitchDeg)) < 3.0f ||
+                     fabsf(ffWrapDegF(v + pitchDeg)) < 3.0f)) {
+                    sCamPitchCand[sCamPitchCandN] = sCamPitchScanOff;
+                    sCamPitchCandMode[sCamPitchCandN] =
+                        (fabsf(v - pitchDeg) < 3.0f) ? 0 : 2;
+                    sCamPitchCandN++;
+                } else if (sCamPitchCandN < 16 && fabsf(v) <= 7.f &&
+                           fabsf(pitchRad) > 0.035f &&
+                           (fabsf(v - pitchRad) < 0.06f ||
+                            fabsf(v + pitchRad) < 0.06f)) {
+                    sCamPitchCand[sCamPitchCandN] = sCamPitchScanOff;
+                    sCamPitchCandMode[sCamPitchCandN] =
+                        (fabsf(v - pitchRad) < 0.06f) ? 1 : 3;
+                    sCamPitchCandN++;
+                }
+            }
+            if (now - sCamLogAt > 5.0) {
+                sCamLogAt = now;
+                [self log:[NSString stringWithFormat:
+                    @"camRot: pitch-only scan obj=0x%llX off=0x%llX pitch=%.1f cands=%d",
+                    (unsigned long long)pobj,
+                    (unsigned long long)sCamPitchScanOff, pitchDeg,
+                    sCamPitchCandN]];
+            }
+        }
+        if (sCamPitchCandN > 0) {
+            // confirm on a DIFFERENT pitch orientation, then probe-write
+            if (!sCamPitchSawRef) {
+                sCamPitchRef = pitchRad;
+                sCamPitchSawRef = 1;
+                return;
+            }
+            float dP = ffWrapRadF(pitchRad - sCamPitchRef);
+            if (fabsf(dP) < 0.10f) return;   // < 5.7°: not enough separation
+            int keep = 0;
+            uint64_t pOff = 0;
+            int pMode = 0;
+            for (int i = 0; i < sCamPitchCandN; i++) {
+                float v = 0.f;
+                if (![mem readFloat:pobj + sCamPitchCand[i] to:&v] || !isfinite(v)) continue;
+                int mode = sCamPitchCandMode[i] % 2;
+                float want = (mode == 0) ? pitchDeg : pitchRad;
+                float tol = (mode == 0) ? 4.0f : 0.10f;
+                float d1 = (mode == 0) ? ffWrapDegF(v - want) : ffWrapRadF(v - want);
+                float d2 = (mode == 0) ? ffWrapDegF(v + want) : ffWrapRadF(v + want);
+                if (fabsf(d1) < tol || fabsf(d2) < tol) {
+                    keep++;
+                    pOff = sCamPitchCand[i];
+                    pMode = sCamPitchCandMode[i];
+                }
+            }
+            if (keep == 1 && !ffIsBlacklisted(pOff)) {
+                float origP = 0.f;
+                [mem readFloat:pobj + pOff to:&origP];
+                sCamOrigPitch = origP;
+                int pSign = (pMode >= 2) ? -1 : 1;
+                float probeP = origP +
+                    ((pMode % 2 == 0) ? 8.0f * (float)pSign : 0.14f * (float)pSign);
+                if ([mem writeFloat:pobj + pOff val:probeP]) {
+                    sCamPitchProbeOff = pOff;
+                    sCamPitchProbeMode = pMode;
+                    sCamTestPitch = pitchRad;
+                    sCamTestAt = now;
+                    sCamTestStage = 3;
+                    [self log:[NSString stringWithFormat:
+                        @"camRot: pitch candidate 0x%llX matched twice — probing %+.0f deg, "
+                        @"waiting 90 ms", (unsigned long long)pOff,
+                        (pMode % 2 == 0) ? 8.0f : 8.0f]];
+                    return;
+                }
+                if (sCamBlackN < 8) sCamBlack[sCamBlackN++] = pOff;
+            }
+            // ambiguous → fresh reference and re-collect
+            sCamPitchSawRef = 0;
+            sCamPitchRef = pitchRad;
+            sCamPitchCandN = 0;
+            sCamPitchScanOff = 0x10;
         }
         return;
     }
@@ -3900,8 +4074,12 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
         FFVector3 bp;
         if ([self posExtFull:hit->h pos:&bp rot:NULL]) {
             float dy = bp.y - wp.y;
-            if (dy > -0.80f && dy < 2.80f &&
-                fabsf(bp.x - wp.x) < 1.80f && fabsf(bp.z - wp.z) < 1.80f) {
+            // #163: name-keyed head, but the sanity window still had to
+            // tighten — −0.80…2.80 m / 1.80 m column also swallowed a
+            // stale transform from a previous avatar ("aim 1 chỗ cố
+            // định"). Real heads: [0.30, 2.15] m, 1.30 m column.
+            if (dy > 0.30f && dy < 2.15f &&
+                fabsf(bp.x - wp.x) < 1.30f && fabsf(bp.z - wp.z) < 1.30f) {
                 bp.y += 0.10f;              // skull base → hit centre
                 if (outHead) *outHead = bp;
                 got = YES;
@@ -3912,7 +4090,8 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
     if (outChest) {
         FFVector3 cp;
         if (hit->c && [self posExtFull:hit->c pos:&cp rot:NULL] &&
-            (cp.y - wp.y) > -0.80f && (cp.y - wp.y) < 2.40f) {
+            (cp.y - wp.y) > 0.15f && (cp.y - wp.y) < 1.80f &&
+            fabsf(cp.x - wp.x) < 1.30f && fabsf(cp.z - wp.z) < 1.30f) {
             *outChest = cp;
         } else {
             float hh = (outHead ? outHead->y : wp.y) - wp.y;
@@ -3922,7 +4101,8 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
     if (outNeck) {
         FFVector3 np;
         if (hit->n && [self posExtFull:hit->n pos:&np rot:NULL] &&
-            (np.y - wp.y) > -0.80f && (np.y - wp.y) < 2.40f) *outNeck = np;
+            (np.y - wp.y) > 0.30f && (np.y - wp.y) < 1.95f &&
+            fabsf(np.x - wp.x) < 1.30f && fabsf(np.z - wp.z) < 1.30f) *outNeck = np;
     }
     return YES;
 }
@@ -3964,6 +4144,21 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
     FFVector3 best = {0, 0, 0}, second = {0, 0, 0};
     float bestY = -1e9f, secondY = -1e9f;
     int good = 0, nonNull = 0;
+    // #163: collect every node inside the body COLUMN first, then run a
+    // TWO-PASS height envelope over them. The old single envelope
+    // (−0.70…2.60 m) accepted shoulders, hips AND knees as "head"
+    // candidates whenever the real head node was missing — the resolver
+    // then locked onto one body spot per enemy and never moved
+    // ("aimbot cứ aim về một chỗ cố định với mỗi ng địch", "aim dừng ở
+    // thân"). Pass 1 = standing-height nodes only [1.25, 2.15]; pass 2
+    // runs only when pass 1 is empty (the target is crouching / down)
+    // and accepts [0.35, 1.45] so a prone or kneeling head is still
+    // found — never a standing knee, never a hat/weapon node above the
+    // skull. The 1.30 m horizontal column rejects sideways weapon tips
+    // in both passes.
+    FFVector3 cand[OFF_PLAYER_BONE_NODE_COUNT];
+    float candDy[OFF_PLAYER_BONE_NODE_COUNT];
+    int candN = 0;
     for (int i = 0; i < OFF_PLAYER_BONE_NODE_COUNT; i++) {
         uint64_t node = 0;
         if (![mem read:p.address + OFF_PLAYER_BONE_NODE0 + (uint64_t)i * 8
@@ -3973,14 +4168,30 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
         FFVector3 bp;
         if (![self ffNodeWorld:node out:&bp]) continue;
         float dy = bp.y - wp.y;
-        // envelope: a bone may not be under the feet nor above 2.6 m,
-        // and must stay within a 1.3 m column (a weapon tip pointing
-        // sideways is rejected, the head never is).
-        if (dy < -0.70f || dy > 2.60f) continue;
         if (fabsf(bp.x - wp.x) > 1.30f || fabsf(bp.z - wp.z) > 1.30f) continue;
+        if (candN < OFF_PLAYER_BONE_NODE_COUNT) {
+            cand[candN] = bp;
+            candDy[candN] = dy;
+            candN++;
+        }
+    }
+    // pass 1: standing-height window
+    for (int c = 0; c < candN; c++) {
+        float dy = candDy[c];
+        if (dy < 1.25f || dy > 2.15f) continue;
         good++;
-        if (bp.y > bestY) { secondY = bestY; second = best; bestY = bp.y; best = bp; }
-        else if (bp.y > secondY) { secondY = bp.y; second = bp; }
+        if (cand[c].y > bestY) { secondY = bestY; second = best; bestY = cand[c].y; best = cand[c]; }
+        else if (cand[c].y > secondY) { secondY = cand[c].y; second = cand[c]; }
+    }
+    // pass 2: crouch / knocked-down window (only when pass 1 found none)
+    if (good == 0) {
+        for (int c = 0; c < candN; c++) {
+            float dy = candDy[c];
+            if (dy < 0.35f || dy > 1.45f) continue;
+            good++;
+            if (cand[c].y > bestY) { secondY = bestY; second = best; bestY = cand[c].y; best = cand[c]; }
+            else if (cand[c].y > secondY) { secondY = cand[c].y; second = cand[c]; }
+        }
     }
     if (slotsOut) *slotsOut = nonNull;
     BOOL ok = (good >= 2 && (bestY - wp.y) >= 0.25f);   // something above the knees
@@ -4040,8 +4251,13 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
             // and stay roughly above the feet. A node left over from a
             // previous avatar/round fails this and is dropped so the
             // 2 Hz scan re-resolves it.
-            if (dy > -0.60f && dy < 2.60f &&
-                fabsf(bp.x - wp.x) < 1.60f && fabsf(bp.z - wp.z) < 1.60f) {
+            // #163: the old window (−0.60…2.60 m, 1.60 m column) also
+            // accepted shoulder-height and overhead (hat/weapon) nodes —
+            // the resolver then aimed at ONE fixed body spot per enemy.
+            // A real head — standing, crouching or prone — lives in
+            // [0.30, 2.15] m and within 1.30 m of the feet.
+            if (dy > 0.30f && dy < 2.15f &&
+                fabsf(bp.x - wp.x) < 1.30f && fabsf(bp.z - wp.z) < 1.30f) {
                 // +lift: the Head bone sits at the base of the skull; the
                 // hit collider / visual centre is ~0.10 m above it.
                 bp.y += 0.10f;
@@ -4054,7 +4270,8 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
                     if (p.chestNode) {
                         FFVector3 cp;
                         if ([self ffNodeWorld:p.chestNode out:&cp] &&
-                            (cp.y - wp.y) > -0.60f && (cp.y - wp.y) < 2.40f) {
+                            (cp.y - wp.y) > 0.15f && (cp.y - wp.y) < 1.80f &&
+                            fabsf(cp.x - wp.x) < 1.30f && fabsf(cp.z - wp.z) < 1.30f) {
                             p.chestPos = cp;
                             bc.pos[1] = cp;
                         }
@@ -4075,8 +4292,10 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
             FFVector3 hp2;
             if ([self ffNodeWorld:node out:&hp2]) {
                 float dy = hp2.y - wp.y;
-                if (dy > -0.80f && dy < 2.80f &&
-                    fabsf(hp2.x - wp.x) < 1.60f && fabsf(hp2.z - wp.z) < 1.60f) {
+                // #163: same tightened head envelope as above — the old
+                // −0.80…2.80 m window accepted knees and overhead props.
+                if (dy > 0.30f && dy < 2.15f &&
+                    fabsf(hp2.x - wp.x) < 1.30f && fabsf(hp2.z - wp.z) < 1.30f) {
                     hp2.y += 0.10f;                 // skull base → hit centre
                     p.headPos    = hp2;
                     p.chestPos   = (FFVector3){wp.x, wp.y + (hp2.y - wp.y) * 0.72f, wp.z};
@@ -4178,6 +4397,95 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
 //               enum with EPHYSXPOSE_KNOCKDOWN = 8. A killed player is
 //               in KNOCKDOWN; that is the "body" the user sees.
 // Both are authoritative; HP is only used for the bar height.
+//
+// ============================================================
+// #163 — TRI-STATE ROSTER + DEATH LATCH (the "chập chờn" fix)
+// ============================================================
+// Reported: on a dead enemy the bar flickers empty ↔ half and the box
+// flickers dead-grey ↔ alive-red. Two structural causes:
+//   1) FFRosterDeadForEntity mapped EVERY miss (roster empty, key not
+//      present yet, PlayerData unresolved) to "not dead" — one failed
+//      lookup flipped charDead back to NO and the pool's reset 100/200
+//      drew a half bar again;
+//   2) updatePlayers rebuilds FFPlayer objects at 2 Hz, and
+//      updateFromAddress re-derives alive from the PRI pool (a corpse
+//      reads 100/200 → alive) — so for up to 66 ms after every scan the
+//      fresh object claimed it was alive.
+// Fixes: the roster read becomes TRI-STATE (-1 unknown / 0 alive /
+// 1 dead) so a miss can never mean "alive", and a per-address DEATH
+// LATCH remembers a observed death until the roster EXPLICITLY reports
+// the same entity alive twice in a row (a real revive) or the address
+// disappears for 12 s (match end / address reuse). The latch is applied
+// at publication time in updatePlayers, so a fresh object is dead from
+// its very first frame.
+int FFRosterStateForEntity(uint64_t addr);   // -1 unknown / 0 alive / 1 dead
+int FFRosterDeadForEntity(uint64_t addr);    // legacy wrapper: 1 only
+void FFDeathLatchClearAll(void);             // match change → forget all
+
+typedef struct {
+    uint64_t       ent;
+    CFAbsoluteTime at;         // last time this address was observed
+    uint8_t        dead;       // latched death
+    uint8_t        aliveHits;  // consecutive roster-confirmed alive reads
+} FFDeathSlot;
+static FFDeathSlot sDeath[96];
+
+static FFDeathSlot *FFDeathSlotFor(uint64_t ent, BOOL create) {
+    FFDeathSlot *freeSlot = NULL;
+    for (int i = 0; i < 96; i++) {
+        if (sDeath[i].ent == ent) return &sDeath[i];
+        if (!sDeath[i].ent && !freeSlot) freeSlot = &sDeath[i];
+    }
+    if (!create) return NULL;
+    if (freeSlot) {
+        freeSlot->ent = ent; freeSlot->dead = 0;
+        freeSlot->aliveHits = 0; freeSlot->at = CFAbsoluteTimeGetCurrent();
+        return freeSlot;
+    }
+    FFDeathSlot *old = &sDeath[ent % 96];   // full: evict by address hash
+    old->ent = ent; old->dead = 0; old->aliveHits = 0;
+    old->at = CFAbsoluteTimeGetCurrent();
+    return old;
+}
+
+// Update + consult the latch.
+//   rst      : 1 = roster says dead, 0 = roster FOUND the entity and says
+//              alive (the only evidence that may CLEAR a latch),
+//              -1 = unknown (miss — must NEVER clear).
+//   rawDead  : hp==0-with-max or recycle — an observed death, latches.
+// Returns YES while the entity must be treated as dead.
+static BOOL FFDeathDecide(uint64_t ent, int rst, BOOL rawDead) {
+    if (!ent) return NO;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    FFDeathSlot *s = FFDeathSlotFor(ent, YES);
+    if (!s) return rawDead;
+    // address unseen for 12 s → gone (match end, entity-pool reuse)
+    if (now - s->at > 12.0) { s->dead = 0; s->aliveHits = 0; }
+    if (rawDead || rst == 1) {
+        s->dead = 1;
+        s->aliveHits = 0;
+    } else if (rst == 0) {
+        // explicit alive: require 2 consecutive confirms (~1 s at the
+        // 2 Hz scan) so one stale roster read cannot flip a corpse
+        if (s->aliveHits < 255) s->aliveHits++;
+        if (s->aliveHits >= 2) s->dead = 0;
+    } else {
+        s->aliveHits = 0;   // unknown — hold whatever we know
+    }
+    s->at = now;
+    return s->dead ? YES : NO;
+}
+
+static void FFDeathLatchSet(uint64_t ent) {
+    if (!ent) return;
+    FFDeathSlot *s = FFDeathSlotFor(ent, YES);
+    if (s) { s->dead = 1; s->aliveHits = 0; s->at = CFAbsoluteTimeGetCurrent(); }
+}
+
+void FFDeathLatchClearAll(void) {
+    memset(sDeath, 0, sizeof(sDeath));
+}
+
 - (void)readHpFor:(FFPlayer *)p {
     if (!p || !p.address) return;
     FFMemory *mem = [FFMemory shared];
@@ -4189,8 +4497,8 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
         p.stanceDown = FFBonePoseIsDown(pose) ? YES : NO;
     }
 
-    // ---- source A: roster isDead
-    BOOL rosterDead = (FFRosterDeadForEntity(p.address) != 0);
+    // ---- source A: roster isDead (TRI-STATE, #163) ---------------
+    int rst = FFRosterStateForEntity(p.address);   // -1 unknown / 0 alive / 1 dead
 
     // ---- source B: PlayerAttributes (the numbers the game's HUD uses)
     int32_t ahp = -1;
@@ -4277,16 +4585,21 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
 
     BOOL hpDead     = (hp == 0 && mx > 0);
     BOOL knocked    = (p.pose == POSE_KNOCKDOWN);
-    BOOL dead       = (rosterDead || hpDead || knocked);
+    // #163: one decision point — tri-state roster + observed death +
+    // latch. A roster MISS (-1) can no longer resurrect a corpse, and
+    // the latch keeps the state stable between the 2 Hz scan, the 15 Hz
+    // HP tick and any transient read failure (the flicker).
+    BOOL latched    = FFDeathDecide(p.address, rst, hpDead);
+    BOOL dead       = (rst == 1) || hpDead || latched || knocked;
 
     p.hp = hp;
     p.maxHp = mx;
     p.charDead = dead;
     p.knocked = knocked;                // bleeding-out / on the ground
     // `alive` keeps its old meaning for the AIM (a knocked enemy is still
-    // a legal target and still has a body on screen): only a roster death
-    // or an explicit hp==0-with-max removes it from targeting.
-    p.alive = !(rosterDead || hpDead);
+    // a legal target and still has a body on screen): only a roster death,
+    // an explicit hp==0-with-max or the death LATCH removes it.
+    p.alive = !((rst == 1) || hpDead || latched);
 
     // one-shot cross-check so a mis-read attribute offset is visible in
     // the log instead of silently skewing every bar
@@ -4294,8 +4607,9 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
     if (sHpCrossN < 6 && (ahp >= 0 || php >= 0)) {
         sHpCrossN++;
         [self log:[NSString stringWithFormat:
-            @"hpCross: attr=%d/%u pool=%d/%d → hp=%d/%d pose=%d dead=%d",
-            ahp, amax, php, pmax, p.hp, p.maxHp, p.pose, dead ? 1 : 0]];
+            @"hpCross: attr=%d/%u pool=%d/%d → hp=%d/%d pose=%d rst=%d latch=%d dead=%d",
+            ahp, amax, php, pmax, p.hp, p.maxHp, p.pose, rst, latched ? 1 : 0,
+            dead ? 1 : 0]];
     }
 }
 
@@ -4582,7 +4896,13 @@ int FFRosterDeadForEntity(uint64_t addr);
         if (posPhase) {
             uint8_t recycle = 0;
             [mem readU8:p.address + OFF_ENTITY_RECYCLE to:&recycle];
-            if (recycle) { p.alive = NO; continue; }   // entity removed → clear now
+            if (recycle) {   // entity removed → dead for good (#163 latch)
+                FFDeathLatchSet(p.address);
+                p.alive = NO;
+                p.charDead = YES;
+                p.hp = 0;
+                continue;
+            }
         }
 
         // 2026-12-18 HP/DEATH — three sources (roster isDead, the
@@ -5277,19 +5597,30 @@ NSString *FFRosterNameForEntity(uint64_t addr) {
 // #126: PlayerData.isDead@0x6C — authoritative death (survival resets
 // the PRI HP var to 100 on death, so HP alone showed corpses at
 // 100/200). Returns 1 = dead, 0 = alive/unknown.
-int FFRosterDeadForEntity(uint64_t addr) {
-    if (!addr || sRosterN == 0) return 0;
+// #163 — TRI-STATE roster death read.
+//   1 = roster says dead (PlayerData.isDead @0x6C)
+//   0 = roster FOUND this entity and says alive
+//  -1 = unknown (roster empty / key not present / read failed)
+// The old two-state version mapped every miss to "not dead", which is
+// what made corpses flicker: one failed lookup flipped charDead back to
+// NO and the pool's reset 100/200 drew the half bar again.
+int FFRosterStateForEntity(uint64_t addr) {
+    if (!addr || sRosterN == 0) return -1;
     FFMemory *mem = [FFMemory shared];
     uint8_t k[OFF_ROSTER_KEY_SIZE];
-    if (![mem read:addr + OFF_ROSTER_KEY to:k size:OFF_ROSTER_KEY_SIZE]) return 0;
+    if (![mem read:addr + OFF_ROSTER_KEY to:k size:OFF_ROSTER_KEY_SIZE]) return -1;
     for (int i = 0; i < sRosterN; i++) {
         if (memcmp(k, sRoster[i].key, OFF_ROSTER_KEY_SIZE) != 0) continue;
-        if (!sRoster[i].pd) return 0;
+        if (!sRoster[i].pd) return -1;
         uint8_t d = 0;
-        if (![mem read:sRoster[i].pd + 0x6C to:&d size:1]) return 0;
+        if (![mem read:sRoster[i].pd + 0x6C to:&d size:1]) return -1;
         return d ? 1 : 0;
     }
-    return 0;
+    return -1;
+}
+
+int FFRosterDeadForEntity(uint64_t addr) {
+    return (FFRosterStateForEntity(addr) == 1) ? 1 : 0;
 }
 
 NSString *FFRosterKeyDiag(uint64_t addr) {   // #120 one-shot key compare
@@ -5326,6 +5657,7 @@ NSString *FFRosterKeyDiag(uint64_t addr) {   // #120 one-shot key compare
         if (m && (m < 0x100000000ULL || m > 0x800000000ULL)) m = 0;
         if (m != _matchInstance) {
             _matchInstance = m;
+            FFDeathLatchClearAll();   // #163: new match → forget every latch
             _entityList = 0;
             _localPlayer = 0;
             _camCalibrated = NO;
@@ -5945,10 +6277,21 @@ NSString *FFRosterKeyDiag(uint64_t addr) {   // #120 one-shot key compare
         // authoritative). The roster-death re-check happens at scan time
         // (2 Hz) so a corpse never shows a stale half bar and never
         // flickers back to alive before the next HP tick.
-        BOOL rosterDeadNow = (FFRosterDeadForEntity(p.address) != 0);
-        if (rosterDeadNow && p.alive) {
+        // #163: apply the SAME tri-state + death latch AT PUBLICATION —
+        // updateFromAddress re-derives alive from the PRI pool (a corpse
+        // reads the survival reset 100/200 → alive=YES, charDead=NO), so
+        // until the next readHpFor the fresh object claimed it was alive
+        // ("box sống + thanh nửa" for up to 66 ms every 0.5 s — the
+        // visible flicker). Dead from frame one now.
+        int rstNow = FFRosterStateForEntity(p.address);
+        BOOL hpDeadNow = (!p.alive && p.maxHp > 0 && p.hp == 0);
+        BOOL latchedNow = FFDeathDecide(p.address, rstNow, hpDeadNow);
+        if (rstNow == 1 || hpDeadNow || latchedNow) {
             p.alive = NO;
             p.hp = 0;
+            p.charDead = YES;
+        } else {
+            p.charDead = p.knocked;   // knocked = corpse STYLING only
         }
         if (!p.alive) {
             skipDead++;
@@ -5996,6 +6339,10 @@ NSString *FFRosterKeyDiag(uint64_t addr) {   // #120 one-shot key compare
         // 2026-12-18: resolve the head/chest node once per entity at scan
         // rate (cached), then take the position from the live skeleton.
         [self refreshBones:p];
+        // #163: posture is known only after refreshBones — apply the
+        // knocked corpse styling immediately instead of waiting up to
+        // 66 ms for the next readHpFor (another flicker window).
+        if (!p.charDead && p.pose == POSE_KNOCKDOWN) p.charDead = YES;
         if (![self refreshHeadFor:p]) {
             FFVector3 hp3 = wp; hp3.y = wp.y + FFPlayerHeadHeight(p);
             FFVector3 cp3 = wp; cp3.y = wp.y + FFPlayerChestHeight(p);

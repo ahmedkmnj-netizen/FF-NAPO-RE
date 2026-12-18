@@ -596,6 +596,10 @@ static NSData *FFSilentWAVData(void) {
         static float sPrevErrPx = -1.f;
         static int   sWorseTicks = 0;
         static CFAbsoluteTime sSignLogAt = 0;
+        // #163: the camera channel carries its OWN signs — the quat
+        // handedness and the camera-field direction are independent
+        // conventions, and the camera loop below needs them.
+        static int sCamDSignY = 1, sCamDSignP = 1;
 
         float errPx = 0.f;
         if (haveScreen) {
@@ -611,13 +615,18 @@ static NSData *FFSilentWAVData(void) {
                 sWorseTicks = 0;
                 sSignYaw = -sSignYaw;
                 sSignPitch = -sSignPitch;
+                // #163: a systematically inverted camera-field direction
+                // shows up as the SAME "residual keeps growing" pattern —
+                // flip the camera loop signs with them.
+                sCamDSignY = -sCamDSignY;
+                sCamDSignP = -sCamDSignP;
                 sPrevErrPx = -1.f;
                 if (nowT - sSignLogAt > 2.0) {
                     sSignLogAt = nowT;
                     void (^hS)(NSString *) = reader.logHandler;
                     if (hS) hS([NSString stringWithFormat:
-                        @"aim: residual growing → flipped aim convention (yaw=%d pitch=%d)",
-                        sSignYaw, sSignPitch]);
+                        @"aim: residual growing → flipped aim convention (yaw=%d pitch=%d camY=%d camP=%d)",
+                        sSignYaw, sSignPitch, sCamDSignY, sCamDSignP]);
                 }
             }
         } else {
@@ -752,28 +761,76 @@ static NSData *FFSilentWAVData(void) {
                 if ([mem readU64:cntAddr to:&c] &&
                     [mem writeU64:cntAddr val:c + 1]) wroteCnt = 1;
             }
-            // #161: the REAL channel — write the camera yaw/pitch the game
-            // reads at fire time. Radians; the resolver handles deg/rad+sign.
-            int droveCam = 0;
-            if (cfg.aimDriveCamera && [reader camRotReady]) {
-                float wy = atan2f(dir.x, dir.z);
-                float wpv = asinf(MAX(-1.f, MIN(1.f, dir.y)));
-                if ([reader camRotDriveYaw:wy pitch:wpv]) droveCam = 1;
-            }
+            // #163: the camera channel moved OUT of this block — it now
+            // runs its own residual loop after canSkip (see below). The
+            // absolute atan2/asin solve that used to live here is gone.
             static int sWdLast = -1;
-            int wdNow = (droveCam << 2) | (wroteRotDir << 1) | wroteCnt;
+            int wdNow = (wroteRotDir << 1) | wroteCnt;
             if (wdNow != sWdLast) {
                 sWdLast = wdNow;
                 void (^hW)(NSString *) = reader.logHandler;
                 if (hW) hW([NSString stringWithFormat:
-                    @"aim: channels driveCam=%d (off=0x%llX/0x%llX) quat=1 rotdir=%d bumpCount=%d",
-                    droveCam,
-                    (unsigned long long)[reader camYawOffResolved],
-                    (unsigned long long)[reader camPitchOffResolved],
+                    @"aim: channels quat=1 rotdir=%d bumpCount=%d",
                     wroteRotDir, wroteCnt]);
             }
         }
         }   // end if (!canSkip)
+
+        // ---- #163: RESIDUAL-DRIVEN CAMERA LOOP -------------------------
+        // Replaces the absolute eye→target solve that used to sit inside
+        // `if (!canSkip)`: it wrote atan2/asin(dir) EVERY tick — an
+        // eye-to-target vector whose angular shape barely changes while
+        // the crosshair moves — so each enemy got one fixed camera
+        // direction ("aimbot cứ aim về một chỗ cố định với mỗi ng
+        // địch"), and once the game's aim assist parked the crosshair on
+        // the body the residual went stale and the view stayed there
+        // ("dừng ở thân, không di chuyển tâm đến đầu").
+        // Now the camera field only receives an INCREMENTAL STEP
+        // proportional to the LIVE screen residual, recomputed from the
+        // projection every tick, so the loop keeps pushing the crosshair
+        // up onto the head until it is centred — wherever it started.
+        // Runs OUTSIDE canSkip on purpose: canSkip gates the quat/assist
+        // channels (value survived read-back), while the camera must
+        // close its own loop for as long as the trigger is held.
+        static int sCamLoopLast = -1;
+        int camLoopNow = 0;
+        if (cfg.aimDriveCamera && haveScreen && haveFocal &&
+            [reader camRotReady] && focalX > 1.f && focalY > 1.f) {
+            float vyaw = 0.f, vpitch = 0.f;
+            if ([reader camYawPitchYaw:&vyaw pitch:&vpitch]) {
+                // residual against the SAME centre the detector uses
+                float rdx = (float)tScr.x - (float)screenCenter.x;   // + = target right
+                float rdy = (float)tScr.y - (float)screenCenter.y;   // + = target below
+                // +yaw = turn right, +pitch = up (view convention)
+                float dYaw   =  (float)sCamDSignY * gain * atanf(rdx / focalX);
+                float dPitch = -(float)sCamDSignP * gain * atanf(rdy / focalY);
+                if (fabsf(dYaw) > maxStepRad)
+                    dYaw = (dYaw > 0.f ? maxStepRad : -maxStepRad);
+                if (fabsf(dPitch) > maxStepRad)
+                    dPitch = (dPitch > 0.f ? maxStepRad : -maxStepRad);
+                if ([reader camRotDriveYaw:vyaw + dYaw pitch:vpitch + dPitch])
+                    camLoopNow = 1;
+                static CFAbsoluteTime sCamLoopLogAt = 0;
+                if (nowT - sCamLoopLogAt > 2.0) {
+                    sCamLoopLogAt = nowT;
+                    void (^hCL)(NSString *) = reader.logHandler;
+                    if (hCL) hCL([NSString stringWithFormat:
+                        @"aim: camLoop dYaw=%+.3f dPitch=%+.3f (errPx=%.0f gain=%.2f) "
+                        @"off=0x%llX/0x%llX",
+                        dYaw * 57.29578f, dPitch * 57.29578f, errPx, gain,
+                        (unsigned long long)[reader camYawOffResolved],
+                        (unsigned long long)[reader camPitchOffResolved]]);
+                }
+            }
+        }
+        if (camLoopNow != sCamLoopLast) {
+            sCamLoopLast = camLoopNow;
+            void (^hCL2)(NSString *) = reader.logHandler;
+            if (hCL2) hCL2([NSString stringWithFormat:
+                @"aim: camLoop active=%d (off=0x%llX/0x%llX)", camLoopNow,
+                (unsigned long long)[reader camYawOffResolved],
+                (unsigned long long)[reader camPitchOffResolved]]);
+        }
 
         // #139: self-recalibrating pitch sign. If our quaternion is accepted
         // by the game (sAimStuck) yet the aim error stays large for a long
