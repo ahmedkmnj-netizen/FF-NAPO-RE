@@ -229,6 +229,20 @@ làm fallback. Nameplate dict + diag cũng chuyển sang macro `0x28 / +0x20`.
 
 ---
 
+### 4.5 Bản sửa theo log test thực tế 16:04:42–16:05:39 (#156)
+
+Log của người dùng (một trận thật) cho 4 lỗi + 2 lỗi phụ; mọi kết luận dưới
+đây đều đọc trực tiếp từ log, không suy đoán:
+
+| Log chứng minh | Kết luận | Bản sửa |
+|---|---|---|
+| `hpDiag … v0=167 v1=200 … v23=0 v24=0 v112=100 v113=100`, rồi v0 = 48 / 196 / 200 | pool **var 0 = HP sống**, **var 1 = max**; `PRI_VAR_HP/MAXHP = 23/24` sai hoàn toàn; `PlayerAttributes` giữ hằng số 100 | `PRI_VAR_HP=0`, `PRI_VAR_MAXHP=1`; `readHpFor` đổi sang **pool-first**; bỏ latch `p.hpVarIdx`; `hpIdx[]`/`maxIdx[]` trong `FFGame.mm` xếp lại |
+| `espDraw(150) … zoom=1.00 tanH=0.58` → khi ADS `zoom=3.76/4.06`, `tanHScope=0.40` | box/khung phình đúng bằng hệ số zoom vì VP đã bake scope | `FFESPProject()` trong `FFOverlay.mm`: `offset = (offset) / effectiveZoom` quanh tâm màn hình; ESP giữ nguyên hình học hip-fire, aim **không** đổi |
+| `aimHead: … wp=(x,y,z) head=wp+1.62` cho **mọi** mục tiêu + `bones: no head node @0x… (dict=0)` lặp trên cùng 3–4 địa chỉ | `m_cachedTransformNodeDic@0x48` = NULL ⇒ không có skeleton ⇒ aim dùng hằng số 1.62 m cho đứng/ngồi/nằm | thêm `ffHeadFromPlayerNodes:` đọc **11 slot `ITransformNode` của `Player` (+0x2580..0x25C0)**; chọn node cao nhất trong cột 1.3 m, envelope −0.7..2.6 m; chest = 72 % chiều cao đo; cache 50 ms/entity |
+| `err=16.6° / 4.7° / 17.5° / 15.6°`, `wrote=1 stuck=1` | lệnh ghi **có** ăn (`stuck=1` = game giữ nguyên quaternion) → sai số đến từ **điểm ngắm** chứ không phải kênh ghi; đồng thời target chỉ được đọc lại 30 Hz trong khi tick 60 Hz | target refresh **60 Hz**; gain theo sai số pixel (snap > 5 % focal); sàn tốc độ quay 2.9°/tick; `stuck` giữ nguyên nghĩa |
+| cụm `bones: no head node` lặp lại mỗi tick | `boneMapDiag` bị gọi trong `aimTickWork` | throttle 10 s/entity + probe 3 field pose (`FlightMonoPose 0x24A4`, `net 0x2A58`, `PreKnockDownState 0x2938`) để lần test sau biết field nào thực sự đổi |
+| `pose=0` cho **mọi** người (kể cả xác) | `PlayerNetwork.DHPGHCHDMGA@0x2A58` không phản ánh tư thế của avatar remote trong build này | stance giờ **đo từ skeleton** (`headHeight < 1.35 m` ⇒ down) và rescan 2 Hz không ghi đè khi `headBoneOK` |
+
 ## 5. Những chỗ **không** sửa (đã kiểm tra, đúng)
 
 * `OFF_CURRENT_MATCH 0x90` → `COW.MatchGame.m_Match` (`HGLGCJPLLHH`) ✔ và
