@@ -3276,6 +3276,22 @@ static uint64_t sCamPitchCand[16]; static int sCamPitchCandMode[16];
 static int sCamPitchCandN = 0;
 static float sCamYawRef = 0.f, sCamPitchRef = 0.f;
 static int sCamSawRef = 0;
+// test-write verification: a candidate is only usable after a probe write
+// actually MOVED the camera. Without this, a float that happens to match the
+// yaw twice freezes the view at one angle — the exact "aim về 1 vị trí cố
+// định" the user reports after #161.
+static uint64_t sCamBlack[8];
+static int sCamBlackN = 0;
+static int sCamTestStage = 0;                 // 1 = probe written, waiting
+static CFAbsoluteTime sCamTestAt = 0;
+static float sCamTestYaw = 0.f;
+static float sCamTestPitch = 0.f;
+static float sCamOrigYaw = 0.f, sCamOrigPitch = 0.f;
+
+static BOOL ffIsBlacklisted(uint64_t off) {
+    for (int i = 0; i < sCamBlackN; i++) if (sCamBlack[i] == off) return YES;
+    return NO;
+}
 static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
 
 - (BOOL)camYawPitchYaw:(float *)yaw pitch:(float *)pitch {
@@ -3291,7 +3307,7 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
     return YES;
 }
 
-- (BOOL)camRotReady { return sCamRotVer != 0; }
+- (BOOL)camRotReady { return sCamRotVer == 2; }   // 2 = probe write confirmed
 - (uint64_t)camYawOffResolved { return sCamYawOff; }
 - (uint64_t)camPitchOffResolved { return sCamPitchOff; }
 
@@ -3318,8 +3334,57 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
 }
 
 - (void)camRotTick {
-    if (sCamRotVer) return;
+    if (sCamRotVer == 2) return;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+
+    // ---- probe result: did our test write actually move the camera? ----
+    if (sCamTestStage == 1) {
+        if (now - sCamTestAt < 0.09) return;      // give the game a frame or two
+        float yawNow = 0.f, pitchNow = 0.f;
+        BOOL okNow = [self camYawPitchYaw:&yawNow pitch:&pitchNow];
+        float moved = okNow ? fabsf(ffWrapRadF(yawNow - sCamTestYaw)) : 0.f;
+        FFMemory *m2 = [FFMemory shared];
+        if (moved > 0.07f) {                      // > 4°: this offset drives the view
+            // yaw probes fine — now probe PITCH as well, because a wrong
+            // pitch is what pins the aim to one height ("không vào đầu").
+            if (sCamPitchOff) {
+                sCamTestPitch = pitchNow;
+                sCamTestAt = now;
+                sCamTestStage = 2;
+                float probeY = sCamOrigPitch +
+                    ((sCamPitchMode == 0) ? 8.0f * (float)sCamPitchSign : 0.14f * (float)sCamPitchSign);
+                [m2 writeFloat:sCamRotObj + sCamPitchOff val:probeY];
+                [self log:[NSString stringWithFormat:
+                    @"camRot: yaw 0x%llX moved %.1f deg — probing pitch 0x%llX",
+                    (unsigned long long)sCamYawOff, moved * 57.29578f,
+                    (unsigned long long)sCamPitchOff]];
+                return;
+            }
+            sCamRotVer = 2;
+            sCamTestStage = 0;
+            [self log:[NSString stringWithFormat:
+                @"camRot OK(probe): obj=0x%llX yawOff=0x%llX %@ sign=%d pitchOff=0 (none) "
+                @"— probe moved the view %.1f deg",
+                (unsigned long long)sCamRotObj,
+                (unsigned long long)sCamYawOff, sCamYawMode ? @"rad" : @"deg", sCamYawSign,
+                moved * 57.29578f]];
+        } else {
+            // revert immediately, blacklist, and start a fresh sweep
+            if (sCamYawOff)
+                [m2 writeFloat:sCamRotObj + sCamYawOff val:sCamOrigYaw];
+            if (sCamPitchOff)
+                [m2 writeFloat:sCamRotObj + sCamPitchOff val:sCamOrigPitch];
+            if (sCamBlackN < 8) sCamBlack[sCamBlackN++] = sCamYawOff;
+            [self log:[NSString stringWithFormat:
+                @"camRot: probe on 0x%llX moved the view %.2f deg — BLACKLISTED, rescan "
+                @"(black=%d)", (unsigned long long)sCamYawOff, moved * 57.29578f, sCamBlackN]];
+            sCamYawOff = 0; sCamPitchOff = 0;
+            sCamRotVer = 0; sCamTestStage = 0;
+            sCamScanOff = 0x10;
+            sCamYawCandN = 0; sCamPitchCandN = 0; sCamSawRef = 0;
+        }
+        return;
+    }
     if (now - sCamLastScan < 0.05) return;      // throttle: 20 sweeps/s max
     sCamLastScan = now;
 
@@ -3345,10 +3410,39 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
     float yawDeg = yawRad * 57.29578f;
     float pitchDeg = pitchRad * 57.29578f;
 
+    // ---- pitch probe result -------------------------------------------
+    if (sCamTestStage == 2) {
+        if (now - sCamTestAt < 0.09) return;
+        float yawNow2 = 0.f, pitchNow2 = 0.f;
+        BOOL ok2 = [self camYawPitchYaw:&yawNow2 pitch:&pitchNow2];
+        float movedP = ok2 ? fabsf(pitchNow2 - sCamTestPitch) : 0.f;
+        FFMemory *m3 = [FFMemory shared];
+        if (movedP > 0.045f) {                    // > 2.6°
+            sCamRotVer = 2;
+            sCamTestStage = 0;
+            [self log:[NSString stringWithFormat:
+                @"camRot OK(probe): obj=0x%llX yawOff=0x%llX %@ sign=%d "
+                @"pitchOff=0x%llX %@ sign=%d — yaw+pitch both move the view",
+                (unsigned long long)sCamRotObj,
+                (unsigned long long)sCamYawOff, sCamYawMode ? @"rad" : @"deg", sCamYawSign,
+                (unsigned long long)sCamPitchOff, sCamPitchMode ? @"rad" : @"deg", sCamPitchSign]];
+        } else {
+            [m3 writeFloat:sCamRotObj + sCamPitchOff val:sCamOrigPitch];
+            [self log:[NSString stringWithFormat:
+                @"camRot: pitch 0x%llX did NOT move the view (%.2f deg) — dropped, "
+                @"yaw-only drive", (unsigned long long)sCamPitchOff, movedP * 57.29578f]];
+            sCamPitchOff = 0;
+            sCamRotVer = 2;
+            sCamTestStage = 0;
+        }
+        return;
+    }
+
     // ---- pass 1: collect candidate offsets by absolute match ----------
     if (sCamYawCandN == 0 || sCamPitchCandN == 0) {
         for (int k = 0; k < 64 && sCamScanOff < 0x2600; k++, sCamScanOff += 4) {
             float v = 0.f;
+            if (ffIsBlacklisted(sCamScanOff)) continue;
             if (![mem readFloat:obj + sCamScanOff to:&v]) continue;
             if (!isfinite(v)) continue;
             if (sCamYawCandN < 16 && fabsf(v) <= 400.f &&
@@ -3446,23 +3540,37 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
                 pitchMode = sCamPitchCandMode[i];
             }
         }
-        if (keepYaw == 1 && keepPitch <= 1) {
+        if (keepYaw == 1 && keepPitch <= 1 && !ffIsBlacklisted(yawOff)) {
             sCamYawOff = yawOff;
             sCamPitchOff = (keepPitch == 1) ? pitchOff : 0;
             sCamYawMode = yawMode % 2;
             sCamPitchMode = pitchMode % 2;
             sCamYawSign = (yawMode >= 2) ? -1 : 1;
             sCamPitchSign = (pitchMode >= 2) ? -1 : 1;
-            sCamRotVer = 1;
+            // ---- probe: write yaw+14° and see whether the view follows ----
+            float origYaw = 0.f, origPitch = 0.f;
+            [mem readFloat:obj + sCamYawOff to:&origYaw];
+            if (sCamPitchOff) [mem readFloat:obj + sCamPitchOff to:&origPitch];
+            sCamOrigYaw = origYaw;
+            sCamOrigPitch = origPitch;
+            float probe = origYaw +
+                ((sCamYawMode == 0) ? 14.0f * (float)sCamYawSign : 0.245f * (float)sCamYawSign);
+            if (![mem writeFloat:obj + sCamYawOff val:probe]) {
+                if (sCamBlackN < 8) sCamBlack[sCamBlackN++] = sCamYawOff;
+                sCamYawOff = 0; sCamPitchOff = 0;
+                sCamScanOff = 0x10; sCamYawCandN = 0; sCamPitchCandN = 0; sCamSawRef = 0;
+                return;
+            }
+            sCamTestYaw = yawRad;
+            sCamTestAt = now;
+            sCamTestStage = 1;
             [self log:[NSString stringWithFormat:
-                @"camRot OK: obj=0x%llX yawOff=0x%llX yawMode=%@ yawSign=%d "
-                @"pitchOff=0x%llX pitchMode=%@ pitchSign=%d yaw=%.1f pitch=%.1f",
-                (unsigned long long)obj,
-                (unsigned long long)sCamYawOff,
-                sCamYawMode ? @"rad" : @"deg", sCamYawSign,
+                @"camRot: candidate 0x%llX (%@ sign=%d, pitch 0x%llX) matched twice — "
+                @"probing yaw%+.0f deg, waiting 90 ms",
+                (unsigned long long)sCamYawOff, sCamYawMode ? @"rad" : @"deg", sCamYawSign,
                 (unsigned long long)sCamPitchOff,
-                sCamPitchMode ? @"rad" : @"deg", sCamPitchSign,
-                yawDeg, pitchDeg]];
+                (sCamYawMode == 0) ? 14.0f : 14.0f]];
+            return;
         } else {
             // ambiguous → restart the sweep with the fresher reference
             sCamSawRef = 0;

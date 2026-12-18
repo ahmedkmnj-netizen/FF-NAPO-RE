@@ -662,16 +662,21 @@ static NSData *FFSilentWAVData(void) {
                             sSignYaw, sSignPitch, q);
             err = FFQuatAngle(cur, q);
         } else {
-            // No matrix yet (cold start) → absolute solve from the real
-            // eye, which is still correct enough to acquire the target;
-            // the closed loop takes over as soon as VP validates.
-            float d3f[3] = {dir.x, dir.y, dir.z};
-            float tq[4];
-            FFQuatFromDir(d3f, pitchSign, tq);
-            err = FFQuatAngle(cur, tq);
-            float step = err / MAX(cfg.aimSmooth, 1.f);
-            if (step > maxStepRad) step = maxStepRad;
-            FFQuatSlerpStep(cur, tq, step, q);
+            // #162 (user: "xoá hẳn absolute resolve"): the absolute
+            // quaternion solve is GONE. It built a direction from the world
+            // eye and the pose-fallback head height, which is exactly the
+            // "aim vào 1 chỗ cố định" behaviour: with h fixed at 1.62 m the
+            // solved direction never depends on the target's real head, and
+            // once the matrix exists the screen loop fights it. No matrix
+            // ⇒ no aim this tick. Nothing is written, nothing is guessed.
+            static CFAbsoluteTime sNoVpAt = 0;
+            if (nowT - sNoVpAt > 3.0) {
+                sNoVpAt = nowT;
+                void (^hNV)(NSString *) = reader.logHandler;
+                if (hNV) hNV(@"aim: no view matrix (haveScreen=0) — aim skipped, "
+                             "absolute solve removed");
+            }
+            return;
         }
 
         // ---- write + verify -------------------------------------------
