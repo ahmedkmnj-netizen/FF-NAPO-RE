@@ -3179,22 +3179,20 @@ static BOOL sSkelScanLocked = NO;  // stop scanning once an offset was found
     FFVector3 feet = p.worldPos;
     if (!isfinite(feet.x) || fabsf(feet.x) > 2000.f ||
         (feet.x == 0.f && feet.y == 0.f && feet.z == 0.f)) return;
-    // remember up to 3 reference entities (their feet are known)
-    BOOL known = NO;
+    // Keep two STABLE reference entities (they provide the 2-entity
+    // confirmation) plus one rotating slot, and refresh their feet on every
+    // call — a walking target must not invalidate the geometry test.
+    int idx = -1;
     for (int i = 0; i < sHeadRefN; i++)
-        if (sHeadRef[i].addr == p.address) known = YES;
-    if (!known) {
-        if (sHeadRefN < 3) {
-            sHeadRef[sHeadRefN].addr = p.address;
-            sHeadRef[sHeadRefN].feet = feet;
-            sHeadRefN++;
-        } else {
-            // refresh the oldest sample so moving players stay usable
-            sHeadRef[0].addr = p.address;
-            sHeadRef[0].feet = feet;
-        }
+        if (sHeadRef[i].addr == p.address) { idx = i; break; }
+    if (idx < 0) {
+        if (sHeadRefN < 3) idx = sHeadRefN++;
+        else               idx = 2;      // rotating slot; slots 0/1 stay fixed
     }
+    sHeadRef[idx].addr = p.address;
+    sHeadRef[idx].feet = feet;
     if (sHeadRefN < 2) return;
+    if (sHeadRef[0].addr == sHeadRef[1].addr) return;
     for (int k = 0; k < 96 && sHeadScanNext <= 0x2900; k++, sHeadScanNext += 8) {
         float dy1 = 0.f, dy2 = 0.f;
         int a = [self ffNodesFoundFor:sHeadScanNext ent:sHeadRef[0].addr
