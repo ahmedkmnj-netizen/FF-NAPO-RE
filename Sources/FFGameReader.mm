@@ -2868,11 +2868,18 @@ static _Atomic(uint64_t) sUIBKlass = 0;
 // head position automatically follows crouch, crawl, sitting, prone,
 // knockdown and jumping — no stance constants needed.
 //
-// Read path: Player+0x48 → dict; dict+0x20 = count, +0x38 = keys[],
-// +0x40 = values[]; keys[i] is an IL2CPP string, values[i] is the
-// ITransformNode; node+0x10 = managed Transform; posExtFull() walks
-// the transform hierarchy to the world position (the same walk the
-// body position already uses).
+// Read path: Player+0x48 → dict; dict+0x20 = _count, dict+0x18 =
+// _entries (Entry<string,ITransformNode>[]); entry i lives at
+// entries+0x20 + i*0x18, its key (an IL2CPP string) at +0x08 and its
+// value (the ITransformNode) at +0x10; node+0x10 = managed Transform;
+// posExtFull() walks the transform hierarchy to the world position
+// (the same walk the body position already uses).
+//
+// 2026-12-18 correction: this used to index dict+0x38/+0x40 as if they
+// were the key/value ARRAYS. In the mscorlib of this build those two
+// fields are the KeyCollection/ValueCollection OBJECTS (and they are
+// lazily created, so usually NULL) — the walk therefore returned
+// nothing and every head read fell back to the pose height table.
 
 #define FF_BONE_LOG_KEYS_MAX 48
 
@@ -2935,17 +2942,25 @@ static FFBoneSlot *FFBoneSlotFor(uint64_t ent, BOOL create) {
     int32_t count = 0;
     if (![mem read:dict + OFF_DICT_COUNT to:&count size:4]) return;
     if (count <= 0 || count > 512) return;                 // sanity
-    uint64_t keys = 0, vals = 0;
-    if (![mem read:dict + OFF_DICT_KEYS to:&keys size:8]) return;
-    if (![mem read:dict + OFF_DICT_VALUES to:&vals size:8]) return;
-    if (keys < 0x100000000ULL || keys > 0x800000000ULL) return;
-    if (vals < 0x100000000ULL || vals > 0x800000000ULL) return;
+    // 2026-12-18: walk _entries, NOT _keys/_values. Those two fields
+    // hold KeyCollection/ValueCollection OBJECTS (mscorlib in this
+    // dump), so the old `keys[i]`/`values[i]` reads indexed a
+    // 0x10-byte wrapper and returned nothing on every frame.
+    uint64_t entries = 0;
+    if (![mem read:dict + OFF_DICT_ENTRIES to:&entries size:8]) return;
+    if (entries < 0x100000000ULL || entries > 0x800000000ULL) return;
+    int32_t alen = 0;
+    if (![mem read:entries + OFF_ARRAY_LENGTH to:&alen size:4]) return;
+    if (alen <= 0 || alen > 512) alen = count;
+    if (alen > 512) alen = 512;
 
     int taken = 0;
-    for (int i = 0; i < count; i++) {
+    for (int i = 0; i < alen; i++) {
         uint64_t k = 0, v = 0;
-        if (![mem read:keys + OFF_ARRAY_DATA + (uint64_t)i * 8 to:&k size:8]) continue;
-        if (![mem read:vals + OFF_ARRAY_DATA + (uint64_t)i * 8 to:&v size:8]) continue;
+        uint64_t e = entries + OFF_ARRAY_DATA +
+                     (uint64_t)i * OFF_DICT_ENTRY_STRIDE;
+        if (![mem read:e + OFF_DICT_ENTRY_KEY to:&k size:8]) continue;
+        if (![mem read:e + OFF_DICT_ENTRY_VALUE to:&v size:8]) continue;
         if (k < 0x100000000ULL || k > 0x800000000ULL) continue;
         if (v < 0x100000000ULL || v > 0x800000000ULL) continue;
         NSString *s = [mem readIL2CPPString:k];
@@ -2994,13 +3009,21 @@ static FFBoneSlot *FFBoneSlotFor(uint64_t ent, BOOL create) {
     int32_t count = 0;
     if (![mem read:dict + OFF_DICT_COUNT to:&count size:4] || count <= 0 || count > 512)
         return NO;
-    uint64_t keys = 0, vals = 0;
-    if (![mem read:dict + OFF_DICT_KEYS to:&keys size:8]) return NO;
-    if (![mem read:dict + OFF_DICT_VALUES to:&vals size:8]) return NO;
-    for (int i = 0; i < count; i++) {
+    // Same correction as ffScanBoneDict: entries array, not the
+    // KeyCollection/ValueCollection wrappers.
+    uint64_t entries = 0;
+    if (![mem read:dict + OFF_DICT_ENTRIES to:&entries size:8]) return NO;
+    if (entries < 0x100000000ULL || entries > 0x800000000ULL) return NO;
+    int32_t alen = 0;
+    if (![mem read:entries + OFF_ARRAY_LENGTH to:&alen size:4]) return NO;
+    if (alen <= 0 || alen > 512) alen = count;
+    if (alen > 512) alen = 512;
+    for (int i = 0; i < alen; i++) {
         uint64_t k = 0, v = 0;
-        if (![mem read:keys + OFF_ARRAY_DATA + (uint64_t)i * 8 to:&k size:8]) continue;
-        if (![mem read:vals + OFF_ARRAY_DATA + (uint64_t)i * 8 to:&v size:8]) continue;
+        uint64_t e = entries + OFF_ARRAY_DATA +
+                     (uint64_t)i * OFF_DICT_ENTRY_STRIDE;
+        if (![mem read:e + OFF_DICT_ENTRY_KEY to:&k size:8]) continue;
+        if (![mem read:e + OFF_DICT_ENTRY_VALUE to:&v size:8]) continue;
         if (k < 0x100000000ULL || k > 0x800000000ULL) continue;
         if (v < 0x100000000ULL || v > 0x800000000ULL) continue;
         NSString *s = [mem readIL2CPPString:k];
@@ -3038,8 +3061,14 @@ static FFBoneSlot *FFBoneSlotFor(uint64_t ent, BOOL create) {
                                          : p.knocked;
             p.headNode = slot->head;
             p.chestNode = slot->chest;
-            p.bones.ok[0] = 1;
-            p.bones.ok[1] = slot->chest ? 1 : 0;
+            // bones is a struct-typed property → the getter returns an
+            // rvalue; write through a local copy (this file failed to
+            // compile on `p.bones.ok[i] = …`, "expression is not
+            // assignable", errors 3041/3042/3096-3098).
+            FFBoneCache bc = p.bones;
+            bc.ok[0] = 1;
+            bc.ok[1] = slot->chest ? 1 : 0;
+            p.bones = bc;
             return;
         }
     }
@@ -3093,9 +3122,13 @@ static FFBoneSlot *FFBoneSlotFor(uint64_t ent, BOOL create) {
             slot->at = CFAbsoluteTimeGetCurrent();
         }
     }
-    p.bones.ok[0] = head ? 1 : 0;
-    p.bones.ok[1] = chest ? 1 : 0;
-    p.bones.ok[2] = neck ? 1 : 0;
+    {
+        FFBoneCache bc = p.bones;
+        bc.ok[0] = head ? 1 : 0;
+        bc.ok[1] = chest ? 1 : 0;
+        bc.ok[2] = neck ? 1 : 0;
+        p.bones = bc;
+    }
     if (!head) {
         _boneDictMisses++;
         if (_boneDictMisses == 1 || (_boneDictMisses % 40) == 0) {
@@ -3118,7 +3151,11 @@ static FFBoneSlot *FFBoneSlotFor(uint64_t ent, BOOL create) {
     p.headBoneOK = NO;
     p.headPos   = (FFVector3){wp.x, wp.y + hh, wp.z};
     p.chestPos  = (FFVector3){wp.x, wp.y + ch, wp.z};
-    p.bones.ref = wp;
+    {   // struct property → copy-out / copy-back (see refreshBones)
+        FFBoneCache bc = p.bones;
+        bc.ref = wp;
+        p.bones = bc;
+    }
     if (p.headNode) {
         FFVector3 bp;
         if ([self ffNodeWorld:p.headNode out:&bp]) {
@@ -3135,14 +3172,18 @@ static FFBoneSlot *FFBoneSlotFor(uint64_t ent, BOOL create) {
                 p.headPos = bp;
                 p.headHeight = bp.y - wp.y;
                 p.headBoneOK = YES;
-                p.bones.pos[0] = bp;
-                if (p.chestNode) {
-                    FFVector3 cp;
-                    if ([self ffNodeWorld:p.chestNode out:&cp] &&
-                        (cp.y - wp.y) > -0.60f && (cp.y - wp.y) < 2.40f) {
-                        p.chestPos = cp;
-                        p.bones.pos[1] = cp;
+                {
+                    FFBoneCache bc = p.bones;
+                    bc.pos[0] = bp;
+                    if (p.chestNode) {
+                        FFVector3 cp;
+                        if ([self ffNodeWorld:p.chestNode out:&cp] &&
+                            (cp.y - wp.y) > -0.60f && (cp.y - wp.y) < 2.40f) {
+                            p.chestPos = cp;
+                            bc.pos[1] = cp;
+                        }
                     }
+                    p.bones = bc;
                 }
                 return YES;
             }
@@ -3571,7 +3612,7 @@ int FFRosterDeadForEntity(uint64_t addr);
 // HMGPJFPFGNN key at Player+0x480 → byte-exact key
 // lookup gives the server nickname for every rostered player.
 typedef struct {
-    uint8_t   key[40];
+    uint8_t   key[OFF_ROSTER_KEY_SIZE];
     uint64_t  str;
     NSString *name;   // #124 decoded (may be UTF-16)
     uint64_t  pd;     // #126 PlayerData* for isDead@0x6C (0 = unknown)
@@ -3890,15 +3931,15 @@ static uint64_t sRosterScene = 0;
                         i, pd, q38, kn, rl, hx, nick ?: @"(none)"]];
                 }
                 if (!nick) continue;
-                uint8_t keyb[40];
-                if (![mem read:pd + 0x10 to:keyb size:40]) continue;
+                uint8_t keyb[OFF_ROSTER_KEY_SIZE];
+                if (![mem read:pd + 0x10 to:keyb size:OFF_ROSTER_KEY_SIZE]) continue;
                 int dup = 0;
                 for (int d = 0; d < got; d++)
-                    if (memcmp(sRoster[d].key, keyb, 40) == 0) {
+                    if (memcmp(sRoster[d].key, keyb, OFF_ROSTER_KEY_SIZE) == 0) {
                         dup = 1; break;
                     }
                 if (dup) continue;
-                memcpy(sRoster[got].key, keyb, 40);
+                memcpy(sRoster[got].key, keyb, OFF_ROSTER_KEY_SIZE);
                 sRoster[got].str = q;
                 sRoster[got].name = nick;   // #124 decoded (may be UTF-16)
                 sRoster[got].pd = pd;       // #126
@@ -3913,9 +3954,12 @@ static uint64_t sRosterScene = 0;
                 um, ml, sz, got, okList]];
     }
     for (int i = 0; i < nc && got < 64; i++) {
-        uint64_t ent = ne2 + 0x20 + (uint64_t)i * 40;   // struct-key stride 40
+        // Dictionary<HMGPJFPFGNN, UIBaseController>: Entry stride 0x28,
+        // value (the controller) at +0x20, key (HMGPJFPFGNN) at +0x08.
+        uint64_t ent = ne2 + OFF_ARRAY_DATA +
+                       (uint64_t)i * OFF_DICT_ENTRY_STRIDE_KEY24;
         uint64_t ctrl = 0;
-        if (![mem read:ent + 0x20 to:&ctrl size:8] ||
+        if (![mem read:ent + OFF_DICT_ENTRY_VALUE_KEY24 to:&ctrl size:8] ||
             ctrl < 0x100000000ULL || ctrl > 0x800000000ULL) continue;
         uint64_t nsp = 0;
         if (sRMode == 0) {
@@ -4020,9 +4064,9 @@ static uint64_t sRosterScene = 0;
         if (!nsp) continue;
         NSString *nick = [mem readIL2CPPString:nsp];
         if (nick.length < 2 || nick.length > 24) continue;
-        uint8_t keyb[40];
-        if (![mem read:ent + 8 to:keyb size:40]) continue;
-        memcpy(sRoster[got].key, keyb, 40);
+        uint8_t keyb[OFF_ROSTER_KEY_SIZE];
+        if (![mem read:ent + OFF_DICT_ENTRY_KEY to:keyb size:OFF_ROSTER_KEY_SIZE]) continue;
+        memcpy(sRoster[got].key, keyb, OFF_ROSTER_KEY_SIZE);
         sRoster[got].str = nsp;
         sRoster[got].name = nick;   // #124
         sRoster[got].pd = 0;        // #126 no PlayerData link here
@@ -4123,20 +4167,20 @@ static uint64_t sRosterScene = 0;
                                 // player@0x100 → Player.id@0x480 must equal
                                 // its own id@0x10 (freed objects keep stale
                                 // player ptrs → mismatch → rejected).
-                                uint8_t keyb[40], pkey[40];
+                                uint8_t keyb[OFF_ROSTER_KEY_SIZE], pkey[OFF_ROSTER_KEY_SIZE];
                                 uint64_t pl = 0;
                                 if ([mem read:O + 0x100 to:&pl size:8] &&
                                     pl >= 0x100000000ULL &&
                                     pl <= 0x800000000ULL &&
-                                    [mem read:pl + OFF_ROSTER_KEY to:pkey size:40] &&
-                                    [mem read:O + 0x10 to:keyb size:40] &&
-                                    memcmp(pkey, keyb, 40) == 0) {
+                                    [mem read:pl + OFF_ROSTER_KEY to:pkey size:OFF_ROSTER_KEY_SIZE] &&
+                                    [mem read:O + 0x10 to:keyb size:OFF_ROSTER_KEY_SIZE] &&
+                                    memcmp(pkey, keyb, OFF_ROSTER_KEY_SIZE) == 0) {
                                     int dup = 0;
                                     for (int d = 0; d < got; d++)
                                         if (memcmp(sRoster[d].key, keyb,
                                                    40) == 0) { dup = 1; break; }
                                     if (!dup) {
-                                        memcpy(sRoster[got].key, keyb, 40);
+                                        memcpy(sRoster[got].key, keyb, OFF_ROSTER_KEY_SIZE);
                                         sRoster[got].str = q;
                                         sRoster[got].name = nick;  // #124
                                         sRoster[got].pd = O;       // #126
@@ -4179,10 +4223,10 @@ static uint64_t sRosterScene = 0;
         sRosterScene = scene;
         NSString *s0 = sRoster[0].name
             ?: [mem readIL2CPPString:sRoster[0].str] ?: @"-";
-        char kh[81];
-        for (int i = 0; i < 40; i++)
+        char kh[OFF_ROSTER_KEY_SIZE * 2 + 1];
+        for (int i = 0; i < OFF_ROSTER_KEY_SIZE; i++)
             snprintf(kh + i * 2, 3, "%02X", sRoster[0].key[i]);
-        kh[80] = 0;
+        kh[OFF_ROSTER_KEY_SIZE * 2] = 0;
         [self log:[NSString stringWithFormat:
             @"roster: n=%d scene=0x%llX sample=%@ key0=%s",
             got, scene, s0, kh]];
@@ -4192,10 +4236,10 @@ static uint64_t sRosterScene = 0;
 NSString *FFRosterNameForEntity(uint64_t addr) {
     if (!addr || sRosterN == 0) return nil;
     FFMemory *mem = [FFMemory shared];
-    uint8_t k[40];
-    if (![mem read:addr + OFF_ROSTER_KEY to:k size:40]) return nil;
+    uint8_t k[OFF_ROSTER_KEY_SIZE];
+    if (![mem read:addr + OFF_ROSTER_KEY to:k size:OFF_ROSTER_KEY_SIZE]) return nil;
     for (int i = 0; i < sRosterN; i++)
-        if (memcmp(k, sRoster[i].key, 40) == 0)
+        if (memcmp(k, sRoster[i].key, OFF_ROSTER_KEY_SIZE) == 0)
             return sRoster[i].name
                 ?: [mem readIL2CPPString:sRoster[i].str];
     return nil;
@@ -4207,10 +4251,10 @@ NSString *FFRosterNameForEntity(uint64_t addr) {
 int FFRosterDeadForEntity(uint64_t addr) {
     if (!addr || sRosterN == 0) return 0;
     FFMemory *mem = [FFMemory shared];
-    uint8_t k[40];
-    if (![mem read:addr + OFF_ROSTER_KEY to:k size:40]) return 0;
+    uint8_t k[OFF_ROSTER_KEY_SIZE];
+    if (![mem read:addr + OFF_ROSTER_KEY to:k size:OFF_ROSTER_KEY_SIZE]) return 0;
     for (int i = 0; i < sRosterN; i++) {
-        if (memcmp(k, sRoster[i].key, 40) != 0) continue;
+        if (memcmp(k, sRoster[i].key, OFF_ROSTER_KEY_SIZE) != 0) continue;
         if (!sRoster[i].pd) return 0;
         uint8_t d = 0;
         if (![mem read:sRoster[i].pd + 0x6C to:&d size:1]) return 0;
@@ -4222,17 +4266,17 @@ int FFRosterDeadForEntity(uint64_t addr) {
 NSString *FFRosterKeyDiag(uint64_t addr) {   // #120 one-shot key compare
     if (!addr || sRosterN == 0) return nil;
     FFMemory *mem = [FFMemory shared];
-    uint8_t k[40];
-    if (![mem read:addr + OFF_ROSTER_KEY to:k size:40]) return nil;
+    uint8_t k[OFF_ROSTER_KEY_SIZE];
+    if (![mem read:addr + OFF_ROSTER_KEY to:k size:OFF_ROSTER_KEY_SIZE]) return nil;
     int m = -1;
     for (int i = 0; i < sRosterN; i++)
-        if (memcmp(k, sRoster[i].key, 40) == 0) { m = i; break; }
-    char eh[81], rh[81];
-    for (int i = 0; i < 40; i++) {
+        if (memcmp(k, sRoster[i].key, OFF_ROSTER_KEY_SIZE) == 0) { m = i; break; }
+    char eh[OFF_ROSTER_KEY_SIZE * 2 + 1], rh[OFF_ROSTER_KEY_SIZE * 2 + 1];
+    for (int i = 0; i < OFF_ROSTER_KEY_SIZE; i++) {
         snprintf(eh + i * 2, 3, "%02X", k[i]);
         snprintf(rh + i * 2, 3, "%02X", sRoster[0].key[i]);
     }
-    eh[80] = rh[80] = 0;
+    eh[OFF_ROSTER_KEY_SIZE * 2] = rh[OFF_ROSTER_KEY_SIZE * 2] = 0;
     return [NSString stringWithFormat:
         @"e=0x%llX match=%d ent=%s ros0=%s", addr, m, eh, rh];
 }
@@ -4483,12 +4527,11 @@ NSString *FFRosterKeyDiag(uint64_t addr) {   // #120 one-shot key compare
             uint64_t pe = 0; int32_t pc = 0;
             if ([self readDict:pd entries:&pe count:&pc] && pe && pc > 0 && pc <= 512) {
                 dcnt[d] = pc;
-                // #99 dump.cs JMAGGLCNGIG: 0x128/130/140/150 are
-                // Dictionary<HMGPJFPFGNN, Player> — key is a 40-byte
-                // STRUCT (ref@0x0, uint@0x10, uint@0x14, byte@0x18,
-                // byte@0x19, ulong@0x20) → Entry = hash4 + pad4 +
-                // key40 + value8 = stride 56 (48 if packed).
-                // 0x148 is Dictionary<byte,Player> → stride 16.
+                // dump.cs HGLGCJPLLHH (Match+0x90): 0x128/0x130/0x140/
+                // 0x150 are Dictionary<HMGPJFPFGNN, Player> — the key is
+                // the 0x18-byte HMGPJFPFGNN struct → Entry = hashCode4 +
+                // next4 + key0x18 + value8 = 0x28 (40), value @+0x20.
+                // 0x148 is Dictionary<byte,Player> → Entry 24, value @+0x10.
                 // Correct stride FIRST so real pushes precede garbage.
                 static int sPdStride[5] = {0, 0, 0, 0, 0};   // #100 cache
                 // #112: pick-then-push + RAW in-range metric (entity note):
@@ -4505,9 +4548,14 @@ NSString *FFRosterKeyDiag(uint64_t addr) {   // #120 one-shot key compare
                         // = stride 24 (value@16) — il2cpp-correct FIRST.
                         strides[ns++] = 24; strides[ns++] = 16; strides[ns++] = 20;
                     } else {
-                        // #135.2: 40-byte key → Entry = hash4 + pad4 + key40 + value8
-                        // = stride 56 (48 if packed). Old strides {40,36,24,20,16}
-                        // were for 24-byte keys — keep 24 as legacy fallback.
+                        // 2026-12-18: the key is HMGPJFPFGNN = 0x18
+                        // bytes (dump-verified), so Entry is
+                        // 4+4+0x18+8 = 0x28 = 40 with the value at +0x20.
+                        // 40 goes FIRST; the 56/48 guesses assumed a
+                        // 0x28-byte key and only ever produced garbage
+                        // (which is why the 0x128/130/140/150 sources
+                        // showed acc=0). 24 stays as a legacy fallback.
+                        strides[ns++] = OFF_DICT_ENTRY_STRIDE_KEY24;
                         strides[ns++] = 56; strides[ns++] = 48; strides[ns++] = 24;
                         strides[ns++] = 20; strides[ns++] = 16;
                     }

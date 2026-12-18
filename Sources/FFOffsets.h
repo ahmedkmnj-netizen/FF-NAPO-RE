@@ -25,13 +25,61 @@
 #define OFF_STRING_CHARS                0x14
 #define OFF_LIST_ITEMS                  0x10    // List<T>._items
 #define OFF_LIST_COUNT                  0x18    // List<T>._size
-#define OFF_DICT_COUNT                  0x20    // Dictionary.m_count
-#define OFF_DICT_KEYS                   0x38    // Dictionary.m_keys   (TKey[])
-#define OFF_DICT_VALUES                 0x40    // Dictionary.m_values (TValue[])
+#define OFF_ARRAY_LENGTH                0x18    // Il2CppArray.max_length
 #define OFF_ARRAY_DATA                  0x20    // Il2CppArray.data
 #define OFF_KLASS_STATIC_FIELDS         0xB8    // Il2CppClass.static_fields
 #define OFF_OBJECT_KLASS                0x0
 #define OFF_FIELDS_START                0x10
+
+// ============================================================
+// Dictionary<TKey,TValue> — CORRECTED 2026-12-18 against the
+// mscorlib in THIS dump (dump.cs, "public class Dictionary<TKey,
+// TValue> // TypeDefIndex: 41353", line ~2006284). Field order is
+//
+//   _buckets  _entries  _count  _freeList  _freeCount  _version
+//   _comparer _keys     _values _syncRoot
+//
+// → with the 0x10 IL2CPP object header:
+//   0x10 _buckets   int[]
+//   0x18 _entries   Entry<TKey,TValue>[]     ← the ONLY real array
+//   0x20 _count     int
+//   0x24 _freeList  0x28 _freeCount  0x2C _version  0x30 _comparer
+//   0x38 _keys      Dictionary.KeyCollection   ← an OBJECT, not an array
+//   0x40 _values    Dictionary.ValueCollection ← an OBJECT, not an array
+//
+// The previous table read _keys/_values as if they were the key/value
+// arrays (`keys[i]`), which is wrong twice over: those fields hold
+// KeyCollection/ValueCollection instances (each of which only stores
+// `_dictionary` at +0x10) and they are lazily created — usually NULL
+// until game code asks for .Keys/.Values. Every dictionary walk built
+// on them silently found nothing (that is why the bone dictionary
+// never produced a head node and the head always fell back to the pose
+// height table).
+//
+// Walk the ENTRY ARRAY instead: same shape for every dictionary whose
+// key and value are 8-byte aligned references — value at +0x10,
+// stride 0x18 (Dictionary<uint,X>, Dictionary<string,X>).
+// ============================================================
+#define OFF_DICT_ENTRIES                0x18    // Dictionary._entries (Entry[])
+#define OFF_DICT_COUNT                  0x20    // Dictionary._count
+#define OFF_DICT_KEYS                   0x38    // Dictionary._keys   (KeyCollection OBJECT — do not index)
+#define OFF_DICT_VALUES                 0x40    // Dictionary._values (ValueCollection OBJECT — do not index)
+// Entry<TKey,TValue> = { int hashCode@0x00; int next@0x04; TKey key@0x08; TValue value@... }
+#define OFF_DICT_ENTRY_KEY              0x08    // offset of key inside an Entry
+#define OFF_DICT_ENTRY_VALUE            0x10    // value offset when key is a 4/8-byte scalar (uint, string, ref)
+#define OFF_DICT_ENTRY_STRIDE           0x18    // Entry<uint,X> / Entry<string,X> / Entry<ref,X>
+#define OFF_DICT_ENTRY_VALUE_KEY24      0x20    // value offset when key is a 0x18-byte struct
+#define OFF_DICT_ENTRY_STRIDE_KEY24     0x28    // Entry<HMGPJFPFGNN,X> — 4+4+0x18+8, 8-byte aligned
+
+// HMGPJFPFGNN (the roster/entity id struct) is 0x18 bytes:
+//   uint@0x00 uint@0x04 byte@0x08 byte@0x09 pad ulong@0x10  (both
+//   remaining "fields" at 0x00/0x18 in the dump are STATIC).
+// Proof from the same dump: COW.PlayerData.id@0x10 is this struct and
+// the next instance field (userId) is at PlayerData+0x28 → 0x18 bytes.
+// Reading 0x28 bytes here (the old "40-byte key") pulled the following
+// 0x10 bytes of a DIFFERENT object layout into every comparison, so an
+// entity key could never equal a roster key byte-for-byte.
+#define OFF_ROSTER_KEY_SIZE             0x18
 
 // --- Match / Game State ---
 #define OFF_CURRENT_MATCH               0x90    // MatchGame.m_Match (HGLGCJPLLHH*)
