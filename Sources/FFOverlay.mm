@@ -422,8 +422,8 @@ static uint64_t FFESPBoxHash(FFESPFrame *f, NSArray<FFPlayer *> *players) {
 // offset from the screen centre by `effectiveZoom` restores the pixel
 // geometry the ESP had at hip FOV. Aim keeps using w2sX (it must follow
 // the real camera), only the DRAW goes through this.
-// Hip-fire focal terms, captured while the scope is CLOSED. They are the
-// reference the correction restores the ESP to.
+// Hip-fire focal ROW LENGTHS (see FFGameReader.cameraFocalX) captured
+// while the scope is CLOSED — the geometry the ESP restores itself to.
 static float FFESPHipM0 = 0.f, FFESPHipM5 = 0.f;
 static float FFESPLastKx = 1.f, FFESPLastKy = 1.f;   // diag
 static CGPoint FFESPProject(FFGameReader *reader, FFVector3 w,
@@ -431,11 +431,17 @@ static CGPoint FFESPProject(FFGameReader *reader, FFVector3 w,
     CGPoint s = [reader w2sX:w.x y:w.y z:w.z];
     if (!isfinite(s.x) || !isfinite(s.y) || s.x <= -9990.f) return s;
     float m0 = 0.f, m5 = 0.f;
-    BOOL terms = [reader vpFocalTermsM0:&m0 m5:&m5];
+    BOOL terms = [reader vpFocalRowsR0:&m0 r1:&m5];
     float zoom = [reader effectiveZoom];
+    float aspect = (VH > 1) ? (VW / VH) : 1.78f;
+    // A hip-fire matrix is isotropic: r0 = r1/aspect. Only remember the
+    // reference when that holds AND the scope is really closed — during a
+    // scope transition `effectiveZoom` briefly reads ~1.0 while the matrix
+    // is already scoped, and caching m0 there poisoned kx (log: hipM0
+    // drifting 0.97 → 0.19 → 0.13 within seconds).
+    BOOL hipClean = terms && fabsf(m0 * aspect - m5) < 0.30f * m5;
     if (!(zoom > 1.02f)) {
-        // hip fire: this IS the reference geometry — remember the terms.
-        if (terms) { FFESPHipM0 = m0; FFESPHipM5 = m5; }
+        if (hipClean) { FFESPHipM0 = m0; FFESPHipM5 = m5; }
         FFESPLastKx = FFESPLastKy = 1.f;
         return s;
     }
@@ -448,8 +454,8 @@ static CGPoint FFESPProject(FFGameReader *reader, FFVector3 w,
     // strictly a superset of the previous behaviour).
     float kx = 0.f, ky = 0.f;
     if (terms && FFESPHipM0 > 0.02f && FFESPHipM5 > 0.02f) {
-        kx = FFESPHipM0 / m0;
-        ky = FFESPHipM5 / m5;
+        kx = FFESPHipM0 / m0;      // r0_hip / r0_now
+        ky = FFESPHipM5 / m5;      // r1_hip / r1_now
     }
     if (!(kx > 0.f) || !(ky > 0.f) || kx > 1.6f || ky > 1.6f) {
         kx = ky = 1.f / zoom;                   // fallback: uniform
@@ -618,9 +624,9 @@ static CGPoint FFESPProject(FFGameReader *reader, FFVector3 w,
             (VW > 1 && VH > 1) ? (VW * 0.5f) : 0.f, (VW > 1 && VH > 1) ? (VH * 0.5f) : 0.f]);
         {   // #157: makes the scope compensation auditable from the log
             float m0 = 0.f, m5 = 0.f;
-            BOOL terms = [reader vpFocalTermsM0:&m0 m5:&m5];
+            BOOL terms = [reader vpFocalRowsR0:&m0 r1:&m5];
             FFOLog([NSString stringWithFormat:
-                @"espK(157): kx=%.3f ky=%.3f zoom=%.2f m0=%.2f m5=%.2f hipM0=%.2f hipM5=%.2f (1.000/1.000 = hip size)",
+                @"espK(158): kx=%.3f ky=%.3f zoom=%.2f r0=%.2f r1=%.2f hipR0=%.2f hipR1=%.2f (1.000/1.000 = hip size)",
                 (double)FFESPLastKx, (double)FFESPLastKy,
                 (double)[reader effectiveZoom],
                 terms ? (double)m0 : 0.0, terms ? (double)m5 : 0.0,

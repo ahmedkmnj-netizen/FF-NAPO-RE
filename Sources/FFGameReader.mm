@@ -1849,12 +1849,13 @@ static BOOL FFVPish(const float *m) {
 - (BOOL)vpOK { return _vpOK; }
 - (float)tanH { return _tanH; }
 - (float)screenW { return _screenW; }
-- (BOOL)vpFocalTermsM0:(float *)m0 m5:(float *)m5 {
+- (BOOL)vpFocalRowsR0:(float *)r0 r1:(float *)r1 {
     if (!_vpOK || _vpStale) return NO;
-    float a = fabsf(_vpCur[0]), b = fabsf(_vpCur[5]);
+    float a = sqrtf(_vpCur[0]*_vpCur[0] + _vpCur[4]*_vpCur[4] + _vpCur[8]*_vpCur[8]);
+    float b = sqrtf(_vpCur[1]*_vpCur[1] + _vpCur[5]*_vpCur[5] + _vpCur[9]*_vpCur[9]);
     if (!(a > 0.02f) || !(b > 0.02f)) return NO;
-    if (m0) *m0 = a;
-    if (m5) *m5 = b;
+    if (r0) *r0 = a;
+    if (r1) *r1 = b;
     return YES;
 }
 - (float)screenH { return _screenH; }
@@ -2989,6 +2990,129 @@ static FFBoneSlot *FFBoneSlotFor(uint64_t ent, BOOL create) {
     }
 }
 
+// 2026-12-18 — SKELETON AUTO-DISCOVERY.
+// The user's log killed every hard-coded bone path we had:
+//   Entity+0x48 dict            → 0 (NULL) for every avatar
+//   Player+0x2580..+0x25C0      → produced no head either
+//   Player+0xB8  UMAData        → 0 (NULL)
+//   AvatarPropManager+0xB0      → nothing
+// instead of guessing a fifth time, the reader now WALKS the Player
+// object once, looking for the two shapes a rig can take in this build:
+//   A) UMAData-like : ptr+0x138 → skeleton, skeleton+0x28 → Dictionary
+//      <int, BoneData>, BoneData+0x18 UMATransform, +0x38 = name string
+//   B) a name-keyed Dictionary<string, ITransformNode> hanging directly
+//      off the entity (any offset, not just the dump's 0x48)
+// and logs every candidate with its real offset + the bone names it
+// found. The offset is then latched and used by every later read, so a
+// wrong dump offset costs nothing at runtime.
+static uint64_t sUmaSkelOff = OFF_PLAYER_UMADATA;   // latched UMAData field
+static uint64_t sBoneDictOff = OFF_ENTITY_BONE_DICT; // latched dict field
+static int  sSkelScanTries = 0;   // a wet avatar may scan as empty; retry a few times
+static BOOL sSkelScanLocked = NO;  // stop scanning once an offset was found
+
+- (int)ffDictBoneNames:(uint64_t)dict
+               intKeys:(BOOL)intKeys
+                 names:(NSMutableArray<NSString *> *)names {
+    FFMemory *mem = [FFMemory shared];
+    int32_t cnt = 0, alen = 0;
+    uint64_t entries = 0;
+    if (![mem read:dict + OFF_DICT_COUNT to:&cnt size:4]) return 0;
+    if (cnt <= 0 || cnt > 512) return 0;
+    if (![mem read:dict + OFF_DICT_ENTRIES to:&entries size:8]) return 0;
+    if (entries < 0x100000000ULL || entries > 0x800000000ULL) return 0;
+    if (![mem read:entries + OFF_ARRAY_LENGTH to:&alen size:4]) return 0;
+    if (alen <= 0 || alen > 512) alen = cnt;
+    if (alen > 160) alen = 160;
+    int hits = 0, scanned = 0;
+    for (int i = 0; i < alen && scanned < 48; i++) {
+        uint64_t e = entries + OFF_ARRAY_DATA +
+                     (uint64_t)i * OFF_DICT_ENTRY_STRIDE;
+        uint64_t k = 0, v = 0;
+        if (![mem read:e + OFF_DICT_ENTRY_KEY to:&k size:8]) continue;
+        if (![mem read:e + OFF_DICT_ENTRY_VALUE to:&v size:8]) continue;
+        if (v < 0x100000000ULL || v > 0x800000000ULL) continue;
+        NSString *nm = nil;
+        if (intKeys) {
+            uint64_t ut = 0, sp = 0;
+            if ([mem read:v + OFF_BONEDATA_UMATRANSFORM to:&ut size:8] &&
+                ut > 0x100000000ULL && ut < 0x800000000ULL &&
+                [mem read:ut + OFF_UMATRANSFORM_NAME to:&sp size:8] &&
+                sp > 0x100000000ULL && sp < 0x800000000ULL)
+                nm = [mem readIL2CPPString:sp];
+        } else {
+            if (k < 0x100000000ULL || k > 0x800000000ULL) continue;
+            nm = [mem readIL2CPPString:k];
+        }
+        if (nm.length == 0 || nm.length > 64) continue;
+        scanned++;
+        const char *cs = nm.UTF8String;
+        if (!cs) continue;
+        if (FFBoneNameIsHead(cs) || FFBoneNameIsNeck(cs) || FFBoneNameIsChest(cs)) {
+            hits++;
+            if (names && names.count < 24) [names addObject:nm];
+        }
+    }
+    return hits;
+}
+
+- (void)ffSkeletonScan:(uint64_t)player {
+    if (!player || sSkelScanLocked || sSkelScanTries >= 4) return;
+    sSkelScanTries++;
+    FFMemory *mem = [FFMemory shared];
+    uint64_t offA = 0, dictA = 0, offB = 0, dictB = 0;
+    int hitsA = 0, hitsB = 0;
+    NSMutableArray<NSString *> *namesA = [NSMutableArray array];
+    NSMutableArray<NSString *> *namesB = [NSMutableArray array];
+    for (uint64_t off = 0x10; off <= 0x2900; off += 8) {
+        if (offA && offB) break;
+        uint64_t p1 = 0;
+        if (![mem read:player + off to:&p1 size:8]) continue;
+        if (p1 < 0x100000000ULL || p1 > 0x800000000ULL) continue;
+        if (!offA) {   // shape A: UMAData → skeleton → Dictionary<int,BoneData>
+            uint64_t skel = 0, dict = 0;
+            if ([mem read:p1 + OFF_UMADATA_SKELETON to:&skel size:8] &&
+                skel > 0x100000000ULL && skel < 0x800000000ULL &&
+                [mem read:skel + OFF_UMASKELETON_LOOKUP to:&dict size:8] &&
+                dict > 0x100000000ULL && dict < 0x800000000ULL) {
+                int h = [self ffDictBoneNames:dict intKeys:YES names:namesA];
+                if (h > 0) { offA = off; dictA = dict; hitsA = h; }
+            }
+        }
+        if (!offB) {   // shape B: the object IS a bone dictionary of strings
+            int h = [self ffDictBoneNames:p1 intKeys:NO names:namesB];
+            if (h > 0) { offB = off; dictB = p1; hitsB = h; }
+        }
+    }
+    if (offA) sUmaSkelOff = offA;
+    if (offB) sBoneDictOff = offB;
+    if (offA || offB) sSkelScanLocked = YES;
+    NSString *nA = [namesA componentsJoinedByString:@","];
+    NSString *nB = [namesB componentsJoinedByString:@","];
+    if (nA.length > 300) nA = [nA substringToIndex:300];
+    if (nB.length > 300) nB = [nB substringToIndex:300];
+    [self log:[NSString stringWithFormat:
+        @"skelScan @0x%llX: A(UMAData path)=off 0x%llX dict 0x%llX hits=%d [%@] | "
+        @"B(string bone dict)=off 0x%llX dict 0x%llX hits=%d [%@]",
+        (unsigned long long)player, (unsigned long long)offA,
+        (unsigned long long)dictA, hitsA, nA,
+        (unsigned long long)offB, (unsigned long long)dictB, hitsB, nB]];
+}
+
+- (uint64_t)ffBoneDictAddr:(uint64_t)player {
+    if (!player) return 0;
+    uint64_t d = 0;
+    if ([[FFMemory shared] read:player + sBoneDictOff to:&d size:8] &&
+        d > 0x100000000ULL && d < 0x800000000ULL)
+        return d;
+    if (sBoneDictOff != OFF_ENTITY_BONE_DICT) {
+        d = 0;
+        if ([[FFMemory shared] read:player + OFF_ENTITY_BONE_DICT to:&d size:8] &&
+            d > 0x100000000ULL && d < 0x800000000ULL)
+            return d;
+    }
+    return 0;
+}
+
 // ITransformNode → managed Transform → world position.
 - (BOOL)ffNodeWorld:(uint64_t)node out:(FFVector3 *)out {
     if (!out) return NO;
@@ -3013,9 +3137,8 @@ static FFBoneSlot *FFBoneSlotFor(uint64_t ent, BOOL create) {
     if (outNode) *outNode = 0;
     if (!player || !match) return NO;
     FFMemory *mem = [FFMemory shared];
-    uint64_t dict = 0;
-    if (![mem read:player + OFF_ENTITY_BONE_DICT to:&dict size:8]) return NO;
-    if (dict < 0x100000000ULL || dict > 0x800000000ULL) return NO;
+    uint64_t dict = [self ffBoneDictAddr:player];
+    if (!dict) return NO;
     int32_t count = 0;
     if (![mem read:dict + OFF_DICT_COUNT to:&count size:4] || count <= 0 || count > 512)
         return NO;
@@ -3090,9 +3213,8 @@ static FFBoneSlot *FFBoneSlotFor(uint64_t ent, BOOL create) {
     // 2) the bone dictionary (authoritative)
     uint64_t dict = 0, head = 0, chest = 0, neck = 0;
     BOOL haveDict = NO;
-    if ([mem read:p.address + OFF_ENTITY_BONE_DICT to:&dict size:8] &&
-        dict > 0x100000000ULL && dict < 0x800000000ULL)
-        haveDict = YES;
+    dict = [self ffBoneDictAddr:p.address];          // latched offset (see ffSkeletonScan)
+    if (dict) haveDict = YES;
 
     if (haveDict) {
         NSMutableArray<NSString *> *keys = nil;
@@ -3140,6 +3262,8 @@ static FFBoneSlot *FFBoneSlotFor(uint64_t ent, BOOL create) {
         p.bones = bc;
     }
     if (!head) {
+        // one-shot: find the rig for real instead of guessing again
+        [self ffSkeletonScan:p.address];
         _boneDictMisses++;
         // 2026-12-18: this fired on every refresh (hundreds of lines per
         // second, burying every other diagnostic). One line / 10 s.
@@ -3204,7 +3328,7 @@ static FFBoneSlot *FFBoneSlotFor(uint64_t ent, BOOL create) {
         FFMemory *mem = [FFMemory shared];
         uint64_t uma = 0, skel = 0, dict = 0;
         BOOL chainOK =
-            [mem read:p.address + OFF_PLAYER_UMADATA to:&uma size:8] &&
+            [mem read:p.address + sUmaSkelOff to:&uma size:8] &&
             uma > 0x100000000ULL && uma < 0x800000000ULL &&
             [mem read:uma + OFF_UMADATA_SKELETON to:&skel size:8] &&
             skel > 0x100000000ULL && skel < 0x800000000ULL &&
@@ -3670,9 +3794,8 @@ static FFBoneSlot *FFBoneSlotFor(uint64_t ent, BOOL create) {
     sDiagAt = now;
 
     FFMemory *mem = [FFMemory shared];
-    uint64_t dict = 0;
-    if (![mem read:p.address + OFF_ENTITY_BONE_DICT to:&dict size:8] ||
-        dict < 0x100000000ULL || dict > 0x800000000ULL) {
+    uint64_t dict = [self ffBoneDictAddr:p.address];
+    if (!dict) {
         // pose field probe: 0x2A58 (PlayerNetwork) reads 0 for every
         // remote avatar in this build, so log the three pose candidates
         // side by side — the next build can latch the one that moves.
@@ -3695,10 +3818,27 @@ static FFBoneSlot *FFBoneSlotFor(uint64_t ent, BOOL create) {
 
 - (BOOL)cameraFocalX:(float *)fx y:(float *)fy {
     if (!_vpOK || _vpStale) return NO;
-    float m0 = fabsf(_vpCur[0]), m5 = fabsf(_vpCur[5]);
-    if (!(m0 > 0.05f) || !(m5 > 0.05f)) return NO;
-    if (fx) *fx = 0.5f * _screenW * m0;
-    if (fy) *fy = 0.5f * _screenH * m5;
+    // 2026-12-18 — THE AIM STEP BUG. _vpCur is the VIEW-PROJECTION
+    // product, so every element mixes the camera rotation into the
+    // projection term: |m0| swings with YAW (the user's log: 0.13 …
+    // 0.19 … 0.61 … 0.97 while the true focal never changed) and |m5|
+    // swings with PITCH. Converting a pixel error with either of them
+    // gives a wrong step angle — the loop then overshoots, is clipped by
+    // the 900°/s rate limit and reads back as err=45°/22°/37°.
+    // The focal is the LENGTH of the projection rows, which is invariant
+    // under rotation:
+    //     r0 = |(m0, m4, m8)| = cot(fovH/2)      → fx = (W/2)·r0
+    //     r1 = |(m1, m5, m9)| = cot(fovV/2)      → fy = (H/2)·r1
+    // Hip fire in the log: r0 = 0.97 → 357 px, r1 = 1.73 → 358 px, i.e.
+    // the two agree, which is what square pixels look like.
+    float r0 = sqrtf(_vpCur[0]*_vpCur[0] + _vpCur[4]*_vpCur[4] + _vpCur[8]*_vpCur[8]);
+    float r1 = sqrtf(_vpCur[1]*_vpCur[1] + _vpCur[5]*_vpCur[5] + _vpCur[9]*_vpCur[9]);
+    if (!(r0 > 0.05f) || !(r1 > 0.05f)) return NO;
+    float fxv = 0.5f * _screenW * r0;
+    float fyv = 0.5f * _screenH * r1;
+    if (!(fxv > 1.f) || !(fyv > 1.f)) return NO;
+    if (fx) *fx = fxv;
+    if (fy) *fy = fyv;
     return YES;
 }
 
