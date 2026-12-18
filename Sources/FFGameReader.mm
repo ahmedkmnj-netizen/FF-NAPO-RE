@@ -3162,14 +3162,16 @@ static BOOL sSkelScanLocked = NO;  // stop scanning once an offset was found
     // the entity path's window scan: once one offset yields a bone-height
     // result, latch it globally (same native Transform layout for all).
     static int sBonePosOff = 0;
-    int offs[80]; int nOff = 0;
+    int offs[160]; int nOff = 0;
     if (sBonePosOff) offs[nOff++] = sBonePosOff;
     if (_posOffset > 0 && _posOffset < 0x1000) offs[nOff++] = _posOffset;
     static const int kMore[6] = {0x58, 0xD0, 0x4C, 0x50, 0x54, 0x60};
-    for (int i = 0; i < 6 && nOff < 80; i++) offs[nOff++] = kMore[i];
+    for (int i = 0; i < 6 && nOff < 160; i++) offs[nOff++] = kMore[i];
     int explicitN = nOff;                   // wide sweep only on the
     if (!sBonePosOff) {                     // PROVEN native (nats[0]) —
-        for (int o = 0x10; o <= 0x110 && nOff < 80; o += 4) offs[nOff++] = o;
+        // #168: to 0x200 — Unity builds keep m_WorldPosition in
+        // 0x120..0x1C0, beyond #167's 0x110 cap (nothing learned).
+        for (int o = 0x10; o <= 0x200 && nOff < 160; o += 4) offs[nOff++] = o;
     }                                       // never on managed-as-native
     uint64_t x = 0;
     if (![mem read:node + OFF_NODE_TRANSFORM to:&x size:8]) return NO;
@@ -3207,35 +3209,44 @@ static BOOL sSkelScanLocked = NO;  // stop scanning once an offset was found
             }
         }
     }
-    // #167: nothing passed — dump what the native object ACTUALLY holds
-    // (rate-limited30 s) so the next log shows local-vs-world-vs-garbage
-    // and the correct offset/compose strategy can be chosen.
+    // #168: nothing passed — dump BOTH candidate bases (nA = x+0x10
+    // deref, and x itself) as raw u64s + float3s with dy, to 0x200
+    // (rate-limited 30 s). #167's probe showed nA holds zeros+163.55
+    // but only covered nA and stopped at 0x34.
     {
         static CFAbsoluteTime sPrAt = 0;
         CFAbsoluteTime tPr = CFAbsoluteTimeGetCurrent();
         if (tPr - sPrAt > 30.0) {
             sPrAt = tPr;
-            uint64_t pn = nats[0] ? nats[0] : nats[1];
-            NSMutableString *ms = [NSMutableString string];
-            int shown = 0;
-            if (pn) {
-                for (int o = 0x10; o <= 0x110 && shown < 10; o += 4) {
+            for (int b = 0; b < 2; b++) {
+                uint64_t base = b == 0 ? nats[0] : x;
+                if (!base) continue;
+                NSMutableString *us = [NSMutableString string];
+                for (int o = 0x10; o <= 0x68; o += 8) {
+                    uint64_t u = 0;
+                    if (![mem read:base + (uint64_t)o to:&u size:8]) break;
+                    [us appendFormat:@" %X=%llX", o, (unsigned long long)u];
+                }
+                NSMutableString *fs = [NSMutableString string];
+                int shown = 0;
+                for (int o = 0x10; o <= 0x200 && shown < 14; o += 4) {
                     float f3[3] = {0, 0, 0};
-                    if (![mem read:pn + (uint64_t)o to:f3 size:12]) continue;
+                    if (![mem read:base + (uint64_t)o to:f3 size:12]) continue;
                     if (!isfinite(f3[0]) || !isfinite(f3[1]) || !isfinite(f3[2])) continue;
                     if (f3[0] == 0.f && f3[1] == 0.f && f3[2] == 0.f) continue;
-                    if (fabsf(f3[0]) > 2000.f || fabsf(f3[2]) > 2000.f) continue;
-                    if (f3[1] < -1000.f || f3[1] > 5000.f) continue;
-                    [ms appendFormat:@" %X=(%.2f,%.2f,%.2f)", o,
-                        f3[0], f3[1], f3[2]];
+                    if (fabsf(f3[0]) > 5000.f || fabsf(f3[2]) > 5000.f) continue;
+                    if (f3[1] < -500.f || f3[1] > 5000.f) continue;
+                    [fs appendFormat:@" %X=(%.2f,%.2f,%.2f)dy=%.1f", o,
+                        f3[0], f3[1], f3[2], f3[1] - feet.y];
                     shown++;
                 }
+                [self log:[NSString stringWithFormat:
+                    @"boneProbe%@: node=0x%llX base=0x%llX feet=(%.1f,%.1f,%.1f)u:%@ f:%@",
+                    b == 0 ? @"A" : @"B",
+                    (unsigned long long)node, (unsigned long long)base,
+                    feet.x, feet.y, feet.z, us,
+                    fs.length ? fs : @" none"]];
             }
-            [self log:[NSString stringWithFormat:
-                @"boneProbe: node=0x%llX tr=0x%llX nA=0x%llX feet=(%.1f,%.1f,%.1f)%@",
-                (unsigned long long)node, (unsigned long long)x,
-                (unsigned long long)nats[0], feet.x, feet.y, feet.z,
-                ms.length ? ms : @" (no plausible float3)"]];
         }
     }
     return NO;
