@@ -79,6 +79,8 @@ cd ff && zip -r ../output.ipa Payload
 ## Lỗi đã sửa (bản hiện tại)
 
 `docs/DEEP_ANALYSIS.md` mô tả chi tiết nguyên nhân gốc và cơ chế từng bản sửa.
+`docs/PHAN_TICH_SOURCE_2026-12-18.md` là bản **đối chiếu offset đầy đủ với `dump.cs`**
+(76/76 define) + phân tích luồng chạy + danh sách giá trị phải test trên máy.
 
 | Triệu chứng | Nguyên nhân gốc | Bản sửa |
 |---|---|---|
@@ -87,6 +89,9 @@ cd ff && zip -r ../output.ipa Payload
 | Aim "câm" khi cầm súng | Aim bị chặn bởi `readFireState`, hàm phụ thuộc `classScan` và hay trả `NO` mãi | Aim chỉ bật KHI BẮN (gate strict theo `readFireState`), firing-hold window 1.25s + recoil-hold 0.9s; không còn always-on |
 | Aim giật / không chặt | 30 Hz trên cùng queue với render; nlerp không có deadband; bước quay tính theo nửa góc (gấp đôi); một kênh ghi bị game ghi đè | Tick 60 Hz trên queue riêng; slerp có trần tốc độ + deadband snap; tự dò quy ước pitch; 3 kênh ghi kèm đọc ngược; bỏ ghi lặp khi giá trị còn nguyên |
 | Aim lệch khi ngắm scope | Bán kính FOV tính bằng pixel cố định trong khi view bị zoom | `aimRadiusPxForFov` nhân `zs`, dùng chung một hằng số cho vòng FOV và điều kiện khóa mục tiêu (#135/#144) |
+| CI đỏ 3 run liên tiếp | `p.bones.ok[]` / `pos[]` / `ref` ghi vào **struct property** → clang `expression is not assignable` | ghi qua `FFBoneCache` local rồi gán lại (toàn bộ 5 khối) (#158) |
+| Bone/head luôn rơi về chiều cao pose | duyệt `Dictionary` bằng `_keys@0x38`/`_values@0x40` — hai field đó là **KeyCollection/ValueCollection object** (lazy, thường NULL), không phải mảng | duyệt `_entries@0x18`, entry stride 0x18, value `+0x10` (#158) |
+| Tên / isDead theo roster không bao giờ khớp | đọc & so key **40 byte** trong khi `HMGPJFPFGNN` = **0x18** byte → kéo thêm 0x10 byte của object khác layout vào `memcmp` | `OFF_ROSTER_KEY_SIZE = 0x18`; stride `Dictionary<HMGPJFPFGNN,Player>` = 0x28 (value +0x20) (#158) |
 
 Cài đặt mới (menu **AIMBOT**): `Turn Rate` (900°/s), `Snap` (0.6°), `Rotate Dir
 Fallback`, `Bump Count`, `Pitch Sign`. ESP: boxes tracking TRUE scope zoom
