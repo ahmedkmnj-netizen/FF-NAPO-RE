@@ -3157,17 +3157,20 @@ static BOOL sSkelScanLocked = NO;  // stop scanning once an offset was found
 - (BOOL)ffBoneWorld:(uint64_t)node feet:(FFVector3)feet out:(FFVector3 *)out {
     if (!out || node < 0x100000000ULL || node > 0x800000000ULL) return NO;
     FFMemory *mem = [FFMemory shared];
-    // _posOffset first (the build's proven Transform position field),
-    // then the same class's other plausible Vector3 slots.
-    int offs[7]; int nOff = 0;
+    // #167: LEARNED field offset — the fixed candidate list (0x58 etc.)
+    // failed for every bone (log: bone-world FAIL everywhere), so mirror
+    // the entity path's window scan: once one offset yields a bone-height
+    // result, latch it globally (same native Transform layout for all).
+    static int sBonePosOff = 0;
+    int offs[80]; int nOff = 0;
+    if (sBonePosOff) offs[nOff++] = sBonePosOff;
     if (_posOffset > 0 && _posOffset < 0x1000) offs[nOff++] = _posOffset;
     static const int kMore[6] = {0x58, 0xD0, 0x4C, 0x50, 0x54, 0x60};
-    for (int i = 0; i < 6; i++) {
-        int o = kMore[i];
-        int dup = 0;
-        for (int j = 0; j < nOff; j++) if (offs[j] == o) dup = 1;
-        if (!dup && nOff < 7) offs[nOff++] = o;
-    }
+    for (int i = 0; i < 6 && nOff < 80; i++) offs[nOff++] = kMore[i];
+    int explicitN = nOff;                   // wide sweep only on the
+    if (!sBonePosOff) {                     // PROVEN native (nats[0]) —
+        for (int o = 0x10; o <= 0x110 && nOff < 80; o += 4) offs[nOff++] = o;
+    }                                       // never on managed-as-native
     uint64_t x = 0;
     if (![mem read:node + OFF_NODE_TRANSFORM to:&x size:8]) return NO;
     if (x < 0x100000000ULL || x > 0x800000000ULL) return NO;
@@ -3180,9 +3183,11 @@ static BOOL sSkelScanLocked = NO;  // stop scanning once an offset was found
     for (int ni = 0; ni < 2; ni++) {
         uint64_t nat = nats[ni];
         if (!nat) continue;
-        for (int oi = 0; oi < nOff; oi++) {
+        int lim = (ni == 1) ? explicitN : nOff;
+        for (int oi = 0; oi < lim; oi++) {
+            int o = offs[oi];
             float f3[3] = {0, 0, 0};
-            if (![mem read:nat + (uint64_t)offs[oi] to:f3 size:12]) continue;
+            if (![mem read:nat + (uint64_t)o to:f3 size:12]) continue;
             if (!isfinite(f3[0]) || !isfinite(f3[1]) || !isfinite(f3[2])) continue;
             if (fabsf(f3[0]) > 2000.f || fabsf(f3[2]) > 2000.f) continue;
             if (f3[1] < -100.f || f3[1] > 2000.f) continue;
@@ -3191,9 +3196,46 @@ static BOOL sSkelScanLocked = NO;  // stop scanning once an offset was found
             float dx = f3[0] - feet.x, dz = f3[2] - feet.z;
             if (dy > 0.10f && dy < 2.50f &&
                 fabsf(dx) < 1.80f && fabsf(dz) < 1.80f) {
+                if (sBonePosOff != o) {
+                    sBonePosOff = o;
+                    [self log:[NSString stringWithFormat:
+                        @"bonePos: learned off=0x%X nat=0x%llX = (%.2f,%.2f,%.2f) dy=%.2f",
+                        o, (unsigned long long)nat, f3[0], f3[1], f3[2], dy]];
+                }
                 *out = (FFVector3){f3[0], f3[1], f3[2]};
                 return YES;
             }
+        }
+    }
+    // #167: nothing passed — dump what the native object ACTUALLY holds
+    // (rate-limited30 s) so the next log shows local-vs-world-vs-garbage
+    // and the correct offset/compose strategy can be chosen.
+    {
+        static CFAbsoluteTime sPrAt = 0;
+        CFAbsoluteTime tPr = CFAbsoluteTimeGetCurrent();
+        if (tPr - sPrAt > 30.0) {
+            sPrAt = tPr;
+            uint64_t pn = nats[0] ? nats[0] : nats[1];
+            NSMutableString *ms = [NSMutableString string];
+            int shown = 0;
+            if (pn) {
+                for (int o = 0x10; o <= 0x110 && shown < 10; o += 4) {
+                    float f3[3] = {0, 0, 0};
+                    if (![mem read:pn + (uint64_t)o to:f3 size:12]) continue;
+                    if (!isfinite(f3[0]) || !isfinite(f3[1]) || !isfinite(f3[2])) continue;
+                    if (f3[0] == 0.f && f3[1] == 0.f && f3[2] == 0.f) continue;
+                    if (fabsf(f3[0]) > 2000.f || fabsf(f3[2]) > 2000.f) continue;
+                    if (f3[1] < -1000.f || f3[1] > 5000.f) continue;
+                    [ms appendFormat:@" %X=(%.2f,%.2f,%.2f)", o,
+                        f3[0], f3[1], f3[2]];
+                    shown++;
+                }
+            }
+            [self log:[NSString stringWithFormat:
+                @"boneProbe: node=0x%llX tr=0x%llX nA=0x%llX feet=(%.1f,%.1f,%.1f)%@",
+                (unsigned long long)node, (unsigned long long)x,
+                (unsigned long long)nats[0], feet.x, feet.y, feet.z,
+                ms.length ? ms : @" (no plausible float3)"]];
         }
     }
     return NO;
@@ -4411,12 +4453,12 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
             p.headNode = 0;   // stale → re-resolve on the next scan
         } else {
             // ffBoneWorld could not convert the node at all — say so
-            // (rate-limited) instead of failing silently every tick.
-            static uint64_t sFwEnt = 0;
+            // (GLOBAL rate limit: the per-entity condition spammed one
+            // line per entity switch in run #166).
             static CFAbsoluteTime sFwAt = 0;
             CFAbsoluteTime tFw = CFAbsoluteTimeGetCurrent();
-            if (sFwEnt != p.address || tFw - sFwAt > 10.0) {
-                sFwEnt = p.address; sFwAt = tFw;
+            if (tFw - sFwAt > 10.0) {
+                sFwAt = tFw;
                 [self log:[NSString stringWithFormat:
                     @"headNode bone-world FAIL: ent=0x%llX node=0x%llX",
                     (unsigned long long)p.address,
