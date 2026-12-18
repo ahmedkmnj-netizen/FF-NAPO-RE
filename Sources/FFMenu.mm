@@ -74,6 +74,7 @@
     [self addSlider:@"Turn Rate" min:200 max:1800 value:cfg.aimMaxTurnRate onChange:^(float v){ cfg.aimMaxTurnRate = v; } atY:&y];
     [self addSlider:@"Snap" min:0 max:3 value:cfg.aimSnapDeg onChange:^(float v){ cfg.aimSnapDeg = v; } atY:&y];
     [self addToggle:@"Rotate Dir Fallback" get:^BOOL{ return cfg.aimRotateDirFallback; } set:^(BOOL v){ cfg.aimRotateDirFallback = v; } atY:&y];
+    [self addToggle:@"Drive Camera (real aim)" get:^BOOL{ return cfg.aimDriveCamera; } set:^(BOOL v){ cfg.aimDriveCamera = v; } atY:&y];
     
     // MISC section
     [self addSection:@"MISC" atY:&y];

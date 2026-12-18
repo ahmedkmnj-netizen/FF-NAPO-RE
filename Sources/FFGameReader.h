@@ -47,6 +47,13 @@ float FFPlayerChestHeight(FFPlayer *p);
 // World-space look direction derived from the validated VP matrix
 // (negated row 3). Used to self-calibrate the aim-quaternion convention.
 - (BOOL)viewForward:(float *)out;
+// #161 — camera yaw/pitch (radians) read out of the live view matrix
+- (BOOL)camYawPitchYaw:(float *)yaw pitch:(float *)pitch;
+- (void)camRotTick;                     // resolve the camera yaw/pitch offset
+- (BOOL)camRotReady;                    // resolved + confirmed on 2 orientations
+- (uint64_t)camYawOffResolved;
+- (uint64_t)camPitchOffResolved;
+- (BOOL)camRotDriveYaw:(float)yawRad pitch:(float)pitchRad;
 - (float)aimRadiusPxForFov:(float)fovDeg
                        width:(float)w
                       height:(float)h;

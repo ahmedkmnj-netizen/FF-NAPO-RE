@@ -216,6 +216,9 @@ static NSData *FFSilentWAVData(void) {
         if (!lp || !lp.alive) return;
 
         CFAbsoluteTime nowT = CFAbsoluteTimeGetCurrent();
+        // #161: keep resolving / driving the camera yaw+pitch — the channel
+        // the game itself reads when it builds a shot.
+        [reader camRotTick];
 
         // ---- engagement ------------------------------------------------
         // #143: aimbot engages ONLY while SHOOTING — the fire signal
@@ -744,13 +747,24 @@ static NSData *FFSilentWAVData(void) {
                 if ([mem readU64:cntAddr to:&c] &&
                     [mem writeU64:cntAddr val:c + 1]) wroteCnt = 1;
             }
+            // #161: the REAL channel — write the camera yaw/pitch the game
+            // reads at fire time. Radians; the resolver handles deg/rad+sign.
+            int droveCam = 0;
+            if (cfg.aimDriveCamera && [reader camRotReady]) {
+                float wy = atan2f(dir.x, dir.z);
+                float wpv = asinf(MAX(-1.f, MIN(1.f, dir.y)));
+                if ([reader camRotDriveYaw:wy pitch:wpv]) droveCam = 1;
+            }
             static int sWdLast = -1;
-            int wdNow = (wroteRotDir << 1) | wroteCnt;
+            int wdNow = (droveCam << 2) | (wroteRotDir << 1) | wroteCnt;
             if (wdNow != sWdLast) {
                 sWdLast = wdNow;
                 void (^hW)(NSString *) = reader.logHandler;
                 if (hW) hW([NSString stringWithFormat:
-                    @"aim: channels quat=1 rotdir=%d bumpCount=%d (unconditional)",
+                    @"aim: channels driveCam=%d (off=0x%llX/0x%llX) quat=1 rotdir=%d bumpCount=%d",
+                    droveCam,
+                    (unsigned long long)[reader camYawOffResolved],
+                    (unsigned long long)[reader camPitchOffResolved],
                     wroteRotDir, wroteCnt]);
             }
         }

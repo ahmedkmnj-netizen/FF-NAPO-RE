@@ -3209,6 +3209,19 @@ static BOOL sSkelScanLocked = NO;  // stop scanning once an offset was found
             (unsigned long long)sHeadRef[1].addr]];
         return;
     }
+    // progress heartbeat: without it a resolver that silently matches
+    // nothing looks identical to a resolver that never ran (log 16:59).
+    {
+        static CFAbsoluteTime sHeadLogAt = 0;
+        CFAbsoluteTime hn = CFAbsoluteTimeGetCurrent();
+        if (hn - sHeadLogAt > 6.0) {
+            sHeadLogAt = hn;
+            [self log:[NSString stringWithFormat:
+                @"headResolve: cursor=0x%llX refs=%d latch=0x%llX (no match yet)",
+                (unsigned long long)sHeadScanNext, sHeadRefN,
+                (unsigned long long)sHeadNodeOff]];
+        }
+    }
     if (sHeadScanNext > 0x2900) {
         sHeadScanNext = 0x10;   // wrap: retry with fresher references
         static int sWrapN = 0;
@@ -3218,6 +3231,271 @@ static BOOL sSkelScanLocked = NO;  // stop scanning once an offset was found
                 sWrapN]];
         }
     }
+}
+
+
+// ============================================================================
+// 2026-12-18 (#161) — CAMERA YAW/PITCH AUTO-RESOLVER.
+//
+// Evidence (log 16:59–17:01): the quaternion we write to
+// Player.m_CurrentAimRotation is CORRECT — `err` converges 12° → 4° → 0.0°
+// and the target sits exactly on (368,207) — yet the shot never follows and
+// the crosshair still lives wherever the user put it. `wrote=1 stuck=1` on
+// every single tick says why: the game recomputes that field from the CAMERA
+// at the top of every frame, before the fire path reads it, so an outside
+// process can never win that race. `m_CurrentRotateDirection` and the
+// CallSetAimRotationCount bump are inert too (0x890 is a counter, not a
+// trigger — bumping it does not call SetAimRotation).
+//
+// The only state the game itself reads and we can write is the camera's
+// yaw/pitch. Its offset is not in the dump under a usable name, so it is
+// RESOLVED FROM BEHAVIOUR here: find the float that tracks the camera yaw we
+// read out of the LIVE view matrix (the matrix the ESP already trusts),
+// confirm it on a second, different orientation, then drive it.
+static float ffWrapDegF(float d) {
+    while (d > 180.f) d -= 360.f;
+    while (d < -180.f) d += 360.f;
+    return d;
+}
+static float ffWrapRadF(float r) {
+    while (r > 3.14159265f) r -= 6.283185307f;
+    while (r < -3.14159265f) r += 6.283185307f;
+    return r;
+}
+
+static uint64_t sCamRotObj = 0;
+static uint64_t sCamYawOff = 0, sCamPitchOff = 0;
+static int sCamYawMode = 0, sCamPitchMode = 0;     // 0 = degrees, 1 = radians
+static int sCamYawSign = 1, sCamPitchSign = 1;
+static int sCamRotVer = 0;                          // 1 = resolved + confirmed
+static int sCamRotObjIdx = 0;                       // 0 = local player, 1+ = cameras
+static uint64_t sCamScanOff = 0x10;
+static uint64_t sCamYawCand[16];  static int sCamYawCandMode[16];
+static int sCamYawCandN = 0;
+static uint64_t sCamPitchCand[16]; static int sCamPitchCandMode[16];
+static int sCamPitchCandN = 0;
+static float sCamYawRef = 0.f, sCamPitchRef = 0.f;
+static int sCamSawRef = 0;
+static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
+
+- (BOOL)camYawPitchYaw:(float *)yaw pitch:(float *)pitch {
+    float f[3];
+    if (![self viewForward:f]) return NO;
+    float l = sqrtf(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
+    if (!(l > 1e-4f) || !isfinite(l)) return NO;
+    float y = f[1] / l;
+    if (y > 1.f) y = 1.f;
+    if (y < -1.f) y = -1.f;
+    if (pitch) *pitch = asinf(y);                       // radians, + = up
+    if (yaw)   *yaw   = atan2f(f[0] / l, f[2] / l);     // radians, 0 = +Z
+    return YES;
+}
+
+- (BOOL)camRotReady { return sCamRotVer != 0; }
+- (uint64_t)camYawOffResolved { return sCamYawOff; }
+- (uint64_t)camPitchOffResolved { return sCamPitchOff; }
+
+// the object we are allowed to scan: 0 = local player, 1.. = camera controllers
+- (uint64_t)camRotObjFor:(int)idx {
+    if (idx <= 0) return _localPlayer;
+    FFMemory *mem = [FFMemory shared];
+    if (!_camMgr) return 0;
+    uint64_t arr = 0;
+    if (![mem readU64:_camMgr + 0x40 to:&arr] || arr < 0x100000000ULL) return 0;
+    uint64_t data = 0;
+    int32_t len = 0;
+    uint32_t l32 = 0;
+    if (![mem readU32:arr + 0x18 to:&l32]) return 0;
+    len = (int)l32;
+    if (len <= 0 || len > 16) return 0;
+    if (![mem readU64:arr + 0x20 to:&data] || data < 0x100000000ULL) return 0;
+    int want = idx - 1;
+    if (want >= len) return 0;
+    uint64_t obj = 0;
+    if (![mem readU64:data + (uint64_t)want * 8 to:&obj]) return 0;
+    if (obj < 0x100000000ULL || obj > 0x800000000ULL) return 0;
+    return obj;
+}
+
+- (void)camRotTick {
+    if (sCamRotVer) return;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now - sCamLastScan < 0.05) return;      // throttle: 20 sweeps/s max
+    sCamLastScan = now;
+
+    float yawRad = 0.f, pitchRad = 0.f;
+    if (![self camYawPitchYaw:&yawRad pitch:&pitchRad]) return;
+
+    uint64_t obj = [self camRotObjFor:sCamRotObjIdx];
+    if (!obj) {
+        // nothing to scan at this index; give up quietly after the player
+        if (sCamRotObjIdx == 0) return;
+        sCamRotObjIdx = 0;
+        return;
+    }
+    if (sCamRotObj != obj) {
+        sCamRotObj = obj;
+        sCamScanOff = 0x10;
+        sCamYawCandN = 0;
+        sCamPitchCandN = 0;
+        sCamSawRef = 0;
+    }
+
+    FFMemory *mem = [FFMemory shared];
+    float yawDeg = yawRad * 57.29578f;
+    float pitchDeg = pitchRad * 57.29578f;
+
+    // ---- pass 1: collect candidate offsets by absolute match ----------
+    if (sCamYawCandN == 0 || sCamPitchCandN == 0) {
+        for (int k = 0; k < 64 && sCamScanOff < 0x2600; k++, sCamScanOff += 4) {
+            float v = 0.f;
+            if (![mem readFloat:obj + sCamScanOff to:&v]) continue;
+            if (!isfinite(v)) continue;
+            if (sCamYawCandN < 16 && fabsf(v) <= 400.f &&
+                (fabsf(ffWrapDegF(v - yawDeg)) < 2.0f ||
+                 fabsf(ffWrapDegF(v + yawDeg)) < 2.0f)) {
+                int sign = (fabsf(ffWrapDegF(v - yawDeg)) < 2.0f) ? 1 : -1;
+                if (fabsf(yawDeg) > 5.f) {          // yaw 0 is ambiguous
+                    sCamYawCand[sCamYawCandN] = sCamScanOff;
+                    sCamYawCandMode[sCamYawCandN] = 0;
+                    if (sign < 0) sCamYawCandMode[sCamYawCandN] = 2;   // 2 = deg, negated
+                    sCamYawCandN++;
+                }
+            } else if (sCamYawCandN < 16 && fabsf(v) <= 7.f &&
+                       (fabsf(ffWrapRadF(v - yawRad)) < 0.06f ||
+                        fabsf(ffWrapRadF(v + yawRad)) < 0.06f)) {
+                int sign = (fabsf(ffWrapRadF(v - yawRad)) < 0.06f) ? 1 : -1;
+                if (fabsf(yawRad) > 0.09f) {
+                    sCamYawCand[sCamYawCandN] = sCamScanOff;
+                    sCamYawCandMode[sCamYawCandN] = (sign > 0) ? 1 : 3; // 1 = rad, 3 = rad negated
+                    sCamYawCandN++;
+                }
+            }
+            if (sCamPitchCandN < 16 && fabsf(v) <= 400.f && fabsf(pitchDeg) > 2.f &&
+                (fabsf(v - pitchDeg) < 3.0f || fabsf(v + pitchDeg) < 3.0f ||
+                 fabsf(ffWrapDegF(v - pitchDeg)) < 3.0f ||
+                 fabsf(ffWrapDegF(v + pitchDeg)) < 3.0f)) {
+                sCamPitchCand[sCamPitchCandN] = sCamScanOff;
+                sCamPitchCandMode[sCamPitchCandN] = (fabsf(v - pitchDeg) < 3.0f) ? 0 : 2;
+                sCamPitchCandN++;
+            } else if (sCamPitchCandN < 16 && fabsf(v) <= 7.f && fabsf(pitchRad) > 0.035f &&
+                       (fabsf(v - pitchRad) < 0.06f || fabsf(v + pitchRad) < 0.06f)) {
+                sCamPitchCand[sCamPitchCandN] = sCamScanOff;
+                sCamPitchCandMode[sCamPitchCandN] = (fabsf(v - pitchRad) < 0.06f) ? 1 : 3;
+                sCamPitchCandN++;
+            }
+        }
+        if (sCamScanOff >= 0x2600) {
+            // full sweep of this object done — move on to the next one
+            sCamRotObjIdx++;
+            sCamScanOff = 0x10;
+            sCamYawCandN = 0;
+            sCamPitchCandN = 0;
+            sCamSawRef = 0;
+            sCamRotObj = 0;
+            if (sCamRotObjIdx > 3) sCamRotObjIdx = 0;
+        }
+        if (now - sCamLogAt > 5.0) {
+            sCamLogAt = now;
+            [self log:[NSString stringWithFormat:
+                @"camRot: scanning obj#%d=0x%llX off=0x%llX yaw=%.1f pitch=%.1f cands=%d/%d",
+                sCamRotObjIdx, (unsigned long long)obj,
+                (unsigned long long)sCamScanOff, yawDeg, pitchDeg,
+                sCamYawCandN, sCamPitchCandN]];
+        }
+    }
+
+    // ---- pass 2: confirm the candidates on a DIFFERENT orientation ----
+    if (sCamYawCandN > 0) {
+        if (!sCamSawRef) {
+            sCamYawRef = yawRad;
+            sCamPitchRef = pitchRad;
+            sCamSawRef = 1;
+            return;
+        }
+        float dYaw = ffWrapRadF(yawRad - sCamYawRef);
+        if (fabsf(dYaw) < 0.14f) return;    // < 8°: not enough separation yet
+        int keepYaw = 0, keepPitch = 0;
+        uint64_t yawOff = 0, pitchOff = 0;
+        int yawMode = 0, pitchMode = 0;
+        for (int i = 0; i < sCamYawCandN; i++) {
+            float v = 0.f;
+            if (![mem readFloat:obj + sCamYawCand[i] to:&v] || !isfinite(v)) continue;
+            int mode = sCamYawCandMode[i] % 2;
+            float got = (mode == 0) ? v * 57.29578f : v;
+            float want = (mode == 0) ? yawDeg : yawRad;
+            float tol = (mode == 0) ? 3.0f : 0.09f;
+            float d1 = (mode == 0) ? ffWrapDegF(got - want) : ffWrapRadF(got - want);
+            float d2 = (mode == 0) ? ffWrapDegF(got + want) : ffWrapRadF(got + want);
+            if (fabsf(d1) < tol || fabsf(d2) < tol) {
+                keepYaw++;
+                yawOff = sCamYawCand[i];
+                yawMode = sCamYawCandMode[i];
+            }
+        }
+        for (int i = 0; i < sCamPitchCandN; i++) {
+            float v = 0.f;
+            if (![mem readFloat:obj + sCamPitchCand[i] to:&v] || !isfinite(v)) continue;
+            int mode = sCamPitchCandMode[i] % 2;
+            float got = (mode == 0) ? v : v;
+            float want = (mode == 0) ? pitchDeg : pitchRad;
+            float tol = (mode == 0) ? 4.0f : 0.10f;
+            if (fabsf(got - want) < tol || fabsf(got + want) < tol) {
+                keepPitch++;
+                pitchOff = sCamPitchCand[i];
+                pitchMode = sCamPitchCandMode[i];
+            }
+        }
+        if (keepYaw == 1 && keepPitch <= 1) {
+            sCamYawOff = yawOff;
+            sCamPitchOff = (keepPitch == 1) ? pitchOff : 0;
+            sCamYawMode = yawMode % 2;
+            sCamPitchMode = pitchMode % 2;
+            sCamYawSign = (yawMode >= 2) ? -1 : 1;
+            sCamPitchSign = (pitchMode >= 2) ? -1 : 1;
+            sCamRotVer = 1;
+            [self log:[NSString stringWithFormat:
+                @"camRot OK: obj=0x%llX yawOff=0x%llX yawMode=%@ yawSign=%d "
+                @"pitchOff=0x%llX pitchMode=%@ pitchSign=%d yaw=%.1f pitch=%.1f",
+                (unsigned long long)obj,
+                (unsigned long long)sCamYawOff,
+                sCamYawMode ? @"rad" : @"deg", sCamYawSign,
+                (unsigned long long)sCamPitchOff,
+                sCamPitchMode ? @"rad" : @"deg", sCamPitchSign,
+                yawDeg, pitchDeg]];
+        } else {
+            // ambiguous → restart the sweep with the fresher reference
+            sCamSawRef = 0;
+            sCamYawRef = yawRad;
+            sCamPitchRef = pitchRad;
+            if (now - sCamLogAt > 5.0) {
+                sCamLogAt = now;
+                [self log:[NSString stringWithFormat:
+                    @"camRot: confirm keepYaw=%d keepPitch=%d (need exactly 1 yaw) — rescan",
+                    keepYaw, keepPitch]];
+            }
+            sCamYawCandN = 0;
+            sCamPitchCandN = 0;
+            sCamScanOff = 0x10;
+        }
+    }
+}
+
+// drive the camera (radians in; mode/sign handled here). This is the channel
+// the game itself reads when it builds the shot, so the shot follows.
+- (BOOL)camRotDriveYaw:(float)yawRad pitch:(float)pitchRad {
+    if (!sCamRotVer || !sCamRotObj) return NO;
+    FFMemory *mem = [FFMemory shared];
+    BOOL any = NO;
+    if (sCamYawOff) {
+        float v = (sCamYawMode == 0) ? (yawRad * 57.29578f) : yawRad;
+        if ([mem writeFloat:sCamRotObj + sCamYawOff val:v * (float)sCamYawSign]) any = YES;
+    }
+    if (sCamPitchOff) {
+        float v = (sCamPitchMode == 0) ? (pitchRad * 57.29578f) : pitchRad;
+        if ([mem writeFloat:sCamRotObj + sCamPitchOff val:v * (float)sCamPitchSign]) any = YES;
+    }
+    return any;
 }
 
 - (BOOL)boneNodeFor:(uint64_t)player

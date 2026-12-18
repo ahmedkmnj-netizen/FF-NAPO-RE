@@ -34,6 +34,7 @@
 @property (nonatomic, readonly) BOOL aimAlwaysOn; // kept for binary compat — ALWAYS NO: always-on removed (aim only while shooting)
 @property (nonatomic) BOOL aimBumpCount;       // tăng CallSetAimRotationCount sau mỗi lần ghi
 @property (nonatomic) BOOL aimRotateDirFallback; // ghi m_CurrentRotateDirection khi quat bị ghi đè
+@property (nonatomic) BOOL aimDriveCamera;      // #161: lái yaw/pitch của CAMERA (kênh game thật sự đọc khi bắn)
 @property (nonatomic) float aimMaxTurnRate;    // deg/s — trần tốc độ quay mỗi tick
 @property (nonatomic) float aimSnapDeg;        // deadband (deg) để snap hẳn vào đích
 @property (nonatomic) int aimPitchSign;        // 0 = tự dò, 1 / -1 = ép cố định

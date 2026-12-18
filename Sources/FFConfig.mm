@@ -45,6 +45,7 @@
     _aimAlwaysOn = NO;   // #141/#143 aim-when-shooting ONLY — always-on removed entirely
     _aimBumpCount = YES;
     _aimRotateDirFallback = YES;
+    _aimDriveCamera = YES;
     _aimMaxTurnRate = 900.0f;
     _aimSnapDeg = 0.6f;
     _aimPitchSign = 0;   // 0 = tự dò, ±1 = ép cố định
@@ -82,6 +83,7 @@
     // #136
     [ud setBool:_aimBumpCount forKey:@"aimBumpCount"];
     [ud setBool:_aimRotateDirFallback forKey:@"aimRotateDirFallback"];
+    [ud setBool:_aimDriveCamera forKey:@"aimDriveCamera"];
     [ud setFloat:_aimMaxTurnRate forKey:@"aimMaxTurnRate"];
     [ud setFloat:_aimSnapDeg forKey:@"aimSnapDeg"];
     [ud setInteger:_aimPitchSign forKey:@"aimPitchSign"];
@@ -121,6 +123,8 @@
     if ([ud objectForKey:@"aimBumpCount"]) _aimBumpCount = [ud boolForKey:@"aimBumpCount"];
     if ([ud objectForKey:@"aimRotateDirFallback"])
         _aimRotateDirFallback = [ud boolForKey:@"aimRotateDirFallback"];
+    if ([ud objectForKey:@"aimDriveCamera"])
+        _aimDriveCamera = [ud boolForKey:@"aimDriveCamera"];
     if ([ud objectForKey:@"aimMaxTurnRate"]) _aimMaxTurnRate = [ud floatForKey:@"aimMaxTurnRate"];
     if ([ud objectForKey:@"aimSnapDeg"]) _aimSnapDeg = [ud floatForKey:@"aimSnapDeg"];
     if ([ud objectForKey:@"aimPitchSign"]) _aimPitchSign = [ud integerForKey:@"aimPitchSign"];
