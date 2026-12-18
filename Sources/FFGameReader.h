@@ -138,6 +138,8 @@ float FFPlayerChestHeight(FFPlayer *p);
 - (void)beginFrameVP;
 - (BOOL)vpOK;
 - (float)tanH;     // hip tan-half currently used by project()
+- (float)screenW;  // projection target size (aim focal fallback)
+- (float)screenH;
 - (uint64_t)vpNat; // camera-native VP slot being probed (0 = none)
 - (uint32_t)vpOff; // offset of the matrix inside the native
        // #150: VP matrix probed and applied this frame (vs lookAt fallback)

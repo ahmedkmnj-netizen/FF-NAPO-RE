@@ -502,6 +502,25 @@ static NSData *FFSilentWAVData(void) {
         float focalX = 0.f, focalY = 0.f;
         BOOL haveFocal = [reader cameraFocalX:&focalX y:&focalY] &&
                          focalX > 1.f && focalY > 1.f;
+        BOOL focalFromVP = haveFocal;
+        if (!haveFocal) {
+            // 2026-12-18 (log 16:21): the whole aim fought itself because
+            // `cameraFocalX:` returned NO, so every tick fell into the
+            // ABSOLUTE solve (err 45° / 22° / 37.9° — the step was simply
+            // the 900°/s rate cap) instead of the screen-space closed loop.
+            // focal = (H/2) / tan(halfFov) and tan(halfFov) = tanH/zoom, so
+            // the focal can always be rebuilt from the two values the
+            // reader already publishes for the live VP:
+            //     focalY = (H/2) * zoom / tanH      ( == (H/2) * r1 )
+            float th = [reader tanH];
+            float zoom = [reader effectiveZoom];
+            float sh = [reader screenH];
+            if (th > 0.05f && zoom > 0.5f && sh > 1.f) {
+                focalY = 0.5f * sh * (zoom / th);
+                focalX = focalY;                    // square pixels
+                if (focalY > 40.f && focalY < 20000.f) haveFocal = YES;
+            }
+        }
 
         FFMemory *mem = [FFMemory shared];
         uint64_t aimAddr = lp.address + OFF_PLAYER_AIM_QUAT;
@@ -609,7 +628,13 @@ static NSData *FFSilentWAVData(void) {
         // second choice (it also tracks jump / crouch / prone).
         FFVector3 aimSrc = lp.headPos;
         BOOL srcFromCamPose = NO;
-        if ([reader camPoseValid]) {
+        // 2026-12-18: with a real bone (UMA rig) the local head IS the eye
+        // — the camPose walk was 15–20° off (`viewDiag div=15`) and that
+        // offset was fed straight into the absolute solve.
+        if (lp.headBoneOK) {
+            aimSrc = lp.headPos;
+            srcFromCamPose = NO;
+        } else if ([reader camPoseValid]) {
             float camXYZ[3] = {0.f, 0.f, 0.f};
             [reader camEye:camXYZ];
             if (isfinite(camXYZ[0]) && isfinite(camXYZ[1]) && isfinite(camXYZ[2]) &&
@@ -796,7 +821,7 @@ static NSData *FFSilentWAVData(void) {
             BOOL st = sAimStuck;
             BOOL co = [reader camEyeBoneSource];
             h([NSString stringWithFormat:
-                @"aim(150) lock: %@ addr=0x%llX tgt=[%.1f,%.1f,%.1f] aimT=[%.1f,%.1f,%.1f] eye=[%.1f,%.1f,%.1f] headBest=[%.1f,%.1f,%.1f] scr=(%.0f,%.0f) dist=%.0fm err=%.1fdeg q=(%.3f,%.3f,%.3f,%.3f) ps=%d f=%d a=%d wrote=%d stuck=%d offScr=%d scoped=%d zoom=%.2f vpOK=%d stale=%d alive=%d self=%d mate=%d far=%d off=%d cone=%d tgtMate=%d tgtKn=%d tgtHeadH=%.2f src=%@",
+                @"aim(150) lock: %@ addr=0x%llX tgt=[%.1f,%.1f,%.1f] aimT=[%.1f,%.1f,%.1f] eye=[%.1f,%.1f,%.1f] headBest=[%.1f,%.1f,%.1f] scr=(%.0f,%.0f) dist=%.0fm err=%.1fdeg q=(%.3f,%.3f,%.3f,%.3f) ps=%d f=%d a=%d wrote=%d stuck=%d offScr=%d scoped=%d zoom=%.2f vpOK=%d stale=%d alive=%d self=%d mate=%d far=%d off=%d cone=%d tgtMate=%d tgtKn=%d tgtHeadH=%.2f src=%@ path=%@ foc=%.0f",
                 targetName, best ? best.address : 0ULL,
                 best ? best.worldPos.x : 0.f, best ? best.worldPos.y : 0.f, best ? best.worldPos.z : 0.f,
                 tgt.x, tgt.y, tgt.z,
@@ -810,7 +835,9 @@ static NSData *FFSilentWAVData(void) {
                 rAlive, rSelf, rMate, rFar, rOff, rCone,
                 (best && best.isTeammate) ? 1 : 0,
                 (best && best.knocked) ? 1 : 0,
-                headH2, srcFromCamPose ? @"camPose" : @"headPos"]);
+                headH2, srcFromCamPose ? @"camPose" : @"headPos",
+                (haveScreen && haveFocal) ? (focalFromVP ? @"S" : @"Sv") : @"A",
+                (double)focalY]);
             // #150: candidate-gate summary, once per 6 log ticks — the
             // single number that answers "why is the aim not locking".
             if (nowT - sCandLogAt > 6.0) {

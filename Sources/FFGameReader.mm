@@ -1848,6 +1848,8 @@ static BOOL FFVPish(const float *m) {
 
 - (BOOL)vpOK { return _vpOK; }
 - (float)tanH { return _tanH; }
+- (float)screenW { return _screenW; }
+- (float)screenH { return _screenH; }
 - (uint64_t)vpNat { return _vpNat; }
 - (uint32_t)vpOff { return _vpOff; }
 - (BOOL)vpIsStale { return _vpStale; }
@@ -3131,7 +3133,12 @@ static FFBoneSlot *FFBoneSlotFor(uint64_t ent, BOOL create) {
     }
     if (!head) {
         _boneDictMisses++;
-        if (_boneDictMisses == 1 || (_boneDictMisses % 40) == 0) {
+        // 2026-12-18: this fired on every refresh (hundreds of lines per
+        // second, burying every other diagnostic). One line / 10 s.
+        static CFAbsoluteTime sMissLogAt = 0;
+        CFAbsoluteTime tMiss = CFAbsoluteTimeGetCurrent();
+        if (_boneDictMisses == 1 || tMiss - sMissLogAt > 10.0) {
+            sMissLogAt = tMiss;
             [self log:[NSString stringWithFormat:
                 @"bones: no head node @0x%llX (dict=%d) — using pose fallback %.2fm (poses ok %d/%d)",
                 (unsigned long long)p.address, haveDict ? 1 : 0,
@@ -3140,6 +3147,156 @@ static FFBoneSlot *FFBoneSlotFor(uint64_t ent, BOOL create) {
     } else {
         _boneDictMisses = 0;
     }
+}
+
+// 2026-12-18 — bone source #3: the UMA skeleton (name-keyed).
+//
+// The user's log after build #156 proves the first two sources are dead in
+// this build: every entity reports "dict=0" (Entity+0x48 is NULL) and the
+// Player ITransformNode slots at +0x2580 either are NULL as well or never
+// point at a live Transform (no "head from Player nodes" line was ever
+// printed). What a live avatar DOES always carry is its UMA rig:
+//
+//   Player+0xB8  UMAData  →  +0x138 UMASkeleton
+//   UMASkeleton+0x28  Dictionary<int, BoneData>
+//   Entry<int,BoneData>: hash 0x00, next 0x04, key 0x08, value 0x10 (stride 0x18)
+//   BoneData+0x10  Transform   (boneTransform — world-usable)
+//   BoneData+0x18  UMATransform
+//   UMATransform+0x38  string name    ← "Head" / "Bip01 Head" / "Neck" …
+//
+// That is a real name-keyed bone map, so head/neck/chest can be matched by
+// name (same matchers the dictionary path uses) and the aim finally has a
+// genuine head point for standing, crouching, crawling, sitting and
+// knocked-down poses. Transform pointers are cached per entity (the rig is
+// rebuilt on respawn), positions are read live on every call.
+- (BOOL)ffUMABonesFor:(FFPlayer *)p
+                 head:(FFVector3 *)outHead
+                chest:(FFVector3 *)outChest
+                 neck:(FFVector3 *)outNeck {
+    if (!p || !p.address) return NO;
+    typedef struct { uint64_t ent; CFAbsoluteTime at; uint64_t h, c, n; int ok; } FFUMAHit;
+    static FFUMAHit sU[64];
+    static int sUn = 0;
+    CFAbsoluteTime tNow = CFAbsoluteTimeGetCurrent();
+    FFUMAHit *hit = NULL;
+    for (int i = 0; i < sUn; i++) if (sU[i].ent == p.address) { hit = &sU[i]; break; }
+    if (!hit) {
+        if (sUn < 64) hit = &sU[sUn++];
+        else hit = &sU[(int)(p.address & 63)];
+        hit->ent = p.address; hit->at = 0; hit->ok = 0;
+        hit->h = hit->c = hit->n = 0;
+    }
+    // rescan when the rig is unknown (retry 2 s) or old (10 s)
+    BOOL needScan = (hit->at == 0) ||
+                    (hit->ok == 0 && tNow - hit->at > 2.0) ||
+                    (tNow - hit->at > 10.0);
+    if (needScan) {
+        hit->at = tNow;
+        hit->ok = 0; hit->h = hit->c = hit->n = 0;
+        FFMemory *mem = [FFMemory shared];
+        uint64_t uma = 0, skel = 0, dict = 0;
+        BOOL chainOK =
+            [mem read:p.address + OFF_PLAYER_UMADATA to:&uma size:8] &&
+            uma > 0x100000000ULL && uma < 0x800000000ULL &&
+            [mem read:uma + OFF_UMADATA_SKELETON to:&skel size:8] &&
+            skel > 0x100000000ULL && skel < 0x800000000ULL &&
+            [mem read:skel + OFF_UMASKELETON_LOOKUP to:&dict size:8] &&
+            dict > 0x100000000ULL && dict < 0x800000000ULL;
+        int32_t cnt = 0, alen = 0;
+        uint64_t entries = 0;
+        if (chainOK) {
+            [mem read:dict + OFF_DICT_COUNT to:&cnt size:4];
+            if (!([mem read:dict + OFF_DICT_ENTRIES to:&entries size:8] &&
+                  entries > 0x100000000ULL && entries < 0x800000000ULL &&
+                  [mem read:entries + OFF_ARRAY_LENGTH to:&alen size:4] &&
+                  cnt > 0 && cnt <= 512 && alen > 0 && alen <= 512))
+                chainOK = NO;
+        }
+        if (chainOK) {
+            NSMutableArray<NSString *> *names = nil;
+            if (_boneKeysLoggedFor != p.address) names = [NSMutableArray array];
+            int found = 0;
+            for (int i = 0; i < alen; i++) {
+                uint64_t e = entries + OFF_ARRAY_DATA +
+                             (uint64_t)i * OFF_DICT_ENTRY_STRIDE;
+                uint64_t bd = 0;
+                if (![mem read:e + OFF_DICT_ENTRY_VALUE to:&bd size:8]) continue;
+                if (bd < 0x100000000ULL || bd > 0x800000000ULL) continue;
+                uint64_t ut = 0, tr = 0;
+                if (![mem read:bd + OFF_BONEDATA_UMATRANSFORM to:&ut size:8]) continue;
+                if (![mem read:bd + OFF_BONEDATA_TRANSFORM to:&tr size:8]) continue;
+                if (tr < 0x100000000ULL || tr > 0x800000000ULL) continue;
+                NSString *nm = nil;
+                if (ut > 0x100000000ULL && ut < 0x800000000ULL) {
+                    uint64_t sp = 0;
+                    if ([mem read:ut + OFF_UMATRANSFORM_NAME to:&sp size:8] &&
+                        sp > 0x100000000ULL && sp < 0x800000000ULL)
+                        nm = [mem readIL2CPPString:sp];
+                }
+                if (nm.length == 0 || nm.length > 64) continue;
+                if (names && names.count < 32) [names addObject:nm];
+                const char *cs = nm.UTF8String;
+                if (!cs) continue;
+                if (hit->h == 0 && FFBoneNameIsHead(cs))            { hit->h = tr; found++; }
+                else if (hit->c == 0 && FFBoneNameIsChest(cs))      { hit->c = tr; found++; }
+                else if (hit->n == 0 && FFBoneNameIsNeck(cs))       { hit->n = tr; found++; }
+            }
+            hit->ok = (hit->h != 0) ? 1 : 0;
+            if (names.count) {
+                _boneKeysLoggedFor = p.address;
+                NSString *joined = [names componentsJoinedByString:@","];
+                if (joined.length > 420) joined = [joined substringToIndex:420];
+                [self log:[NSString stringWithFormat:
+                    @"bones: UMA rig @0x%llX n=%d head=0x%llX chest=0x%llX neck=0x%llX names=[%@]",
+                    (unsigned long long)p.address, (int)alen,
+                    (unsigned long long)hit->h, (unsigned long long)hit->c,
+                    (unsigned long long)hit->n, joined]];
+            }
+        } else {
+            static CFAbsoluteTime sUMAMissAt = 0;
+            if (tNow - sUMAMissAt > 10.0) {
+                sUMAMissAt = tNow;
+                [self log:[NSString stringWithFormat:
+                    @"bones: UMA chain missing @0x%llX (uma=0x%llX skel=0x%llX dict=0x%llX) — using pose fallback %.2fm",
+                    (unsigned long long)p.address, (unsigned long long)uma,
+                    (unsigned long long)skel, (unsigned long long)dict,
+                    FFBoneHeadHeightForPose(p.pose)]];
+            }
+        }
+    }
+    if (!hit->ok) return NO;
+
+    FFVector3 wp = p.worldPos;
+    BOOL got = NO;
+    if (hit->h) {
+        FFVector3 bp;
+        if ([self posExtFull:hit->h pos:&bp rot:NULL]) {
+            float dy = bp.y - wp.y;
+            if (dy > -0.80f && dy < 2.80f &&
+                fabsf(bp.x - wp.x) < 1.80f && fabsf(bp.z - wp.z) < 1.80f) {
+                bp.y += 0.10f;              // skull base → hit centre
+                if (outHead) *outHead = bp;
+                got = YES;
+            }
+        }
+    }
+    if (!got) return NO;
+    if (outChest) {
+        FFVector3 cp;
+        if (hit->c && [self posExtFull:hit->c pos:&cp rot:NULL] &&
+            (cp.y - wp.y) > -0.80f && (cp.y - wp.y) < 2.40f) {
+            *outChest = cp;
+        } else {
+            float hh = (outHead ? outHead->y : wp.y) - wp.y;
+            *outChest = (FFVector3){wp.x, wp.y + hh * 0.72f, wp.z};
+        }
+    }
+    if (outNeck) {
+        FFVector3 np;
+        if (hit->n && [self posExtFull:hit->n pos:&np rot:NULL] &&
+            (np.y - wp.y) > -0.80f && (np.y - wp.y) < 2.40f) *outNeck = np;
+    }
+    return YES;
 }
 
 // 2026-12-18 — bone fallback #2 (the one that actually exists in 1.135.2).
@@ -3279,6 +3436,31 @@ static FFBoneSlot *FFBoneSlotFor(uint64_t ent, BOOL create) {
                 return YES;
             }
             p.headNode = 0;   // stale → re-resolve on the next scan
+        }
+    }
+
+    // ---- fallback: UMA skeleton, name-keyed (see ffUMABonesFor) --------
+    {
+        FFVector3 uh = {0, 0, 0}, uc = {0, 0, 0}, un = {0, 0, 0};
+        if ([self ffUMABonesFor:p head:&uh chest:&uc neck:&un]) {
+            p.headPos    = uh;
+            p.chestPos   = uc;
+            p.headHeight = uh.y - wp.y;
+            p.headBoneOK = YES;
+            {
+                FFBoneCache bc = p.bones;
+                bc.pos[0] = uh;
+                bc.pos[1] = uc;
+                bc.pos[2] = un;
+                bc.ok[0] = 1;
+                bc.ok[1] = 1;
+                bc.ok[2] = (un.y != 0.f) ? 1 : 0;
+                bc.ref = wp;
+                p.bones = bc;
+            }
+            float hhU = p.headHeight;
+            if (hhU > 0.15f && hhU < 2.40f) p.stanceDown = (hhU < 1.35f);
+            return YES;
         }
     }
 

@@ -185,6 +185,22 @@
 // root Transform (dump: COW.GamePlay.Player -> NAOBLNFAEJC 0x2580 …
 // KLKFBKEJOCK 0x25C0, DEMCFCGEGFM Transform 0x25C8). Used as the bone
 // fallback when Entity+0x48 (m_cachedTransformNodeDic) is NULL.
+// 2026-12-18 — bone source that is ALWAYS populated for a live avatar:
+//   Player.DIGDEDABKMB @0xB8  : UMAData        (dump line 1336200)
+//   UMAData.skeleton         @0x138 : UMASkeleton
+//   UMASkeleton.boneHashDataLookup @0x28 : Dictionary<int, BoneData>
+//   BoneData.boneTransform   @0x10 : Transform
+//   BoneData.umaTransform    @0x18 : UMATransform
+//   UMATransform.name        @0x38 : string   <-- the only place the
+//   build still exposes bone NAMES, so head/neck/chest can be matched
+//   by name even when Entity+0x48 is NULL (which it is, every match).
+#define OFF_PLAYER_UMADATA              0xB8
+#define OFF_UMADATA_SKELETON            0x138
+#define OFF_UMASKELETON_LOOKUP          0x28
+#define OFF_BONEDATA_TRANSFORM          0x10
+#define OFF_BONEDATA_UMATRANSFORM       0x18
+#define OFF_UMATRANSFORM_NAME           0x38
+
 #define OFF_PLAYER_BONE_NODE0           0x2580
 #define OFF_PLAYER_BONE_NODE_COUNT      11
 #define OFF_PLAYER_BONE_ROOT_TRANSFORM  0x25C8

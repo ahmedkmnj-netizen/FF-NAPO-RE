@@ -422,13 +422,15 @@ static uint64_t FFESPBoxHash(FFESPFrame *f, NSArray<FFPlayer *> *players) {
 // offset from the screen centre by `effectiveZoom` restores the pixel
 // geometry the ESP had at hip FOV. Aim keeps using w2sX (it must follow
 // the real camera), only the DRAW goes through this.
+static float FFESPLastK = 1.f;   // diag: the correction actually applied
 static CGPoint FFESPProject(FFGameReader *reader, FFVector3 w,
                             CGFloat VW, CGFloat VH) {
     CGPoint s = [reader w2sX:w.x y:w.y z:w.z];
     if (!isfinite(s.x) || !isfinite(s.y) || s.x <= -9990.f) return s;
     float zoom = [reader effectiveZoom];
-    if (!(zoom > 1.02f)) return s;              // hip fire → untouched
+    if (!(zoom > 1.02f)) { FFESPLastK = 1.f; return s; }   // hip fire → untouched
     float k = 1.f / zoom;
+    FFESPLastK = k;
     if (k < 0.08f) k = 0.08f;                   // 12.5× scope max correction
     CGFloat cx = VW * 0.5f, cy = VH * 0.5f;
     s.x = cx + (s.x - cx) * k;
@@ -587,6 +589,8 @@ static CGPoint FFESPProject(FFGameReader *reader, FFVector3 w,
             (double)[reader camEyeY], [reader camEyeBoneSource] ? 1 : 0,
             (unsigned long long)[reader vpNat], (unsigned int)[reader vpOff],
             (VW > 1 && VH > 1) ? (VW * 0.5f) : 0.f, (VW > 1 && VH > 1) ? (VH * 0.5f) : 0.f]);
+        FFOLog([NSString stringWithFormat:@"espK(156): espK=%.3f zoom=%.2f (1.000 = hip size)",
+                (double)FFESPLastK, (double)[reader effectiveZoom]]);
     }
 
     // #103: WHY blank? one line per ≥5 s with per-gate counts.
