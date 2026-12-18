@@ -4334,7 +4334,40 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
                 }
                 return YES;
             }
+            // #165: THE decisive diagnostic — refreshBones keeps handing
+            // us the dict's ADMNGLOGIDL(bone_Head) value (step2c logs
+            // head=0x…), but every device log still shows h=1.62/bone=0,
+            // i.e. this branch rejects it. Log the actual walk result so
+            // the next log shows WHICH gate fails and with what numbers
+            // (dy≈0 → the matrix walk landed on the avatar root;
+            // dy≈wp+… → double-compose; ffN=0 → the walk itself broke).
+            {
+                static uint64_t sRejEnt = 0;
+                static CFAbsoluteTime sRejAt = 0;
+                CFAbsoluteTime tRej = CFAbsoluteTimeGetCurrent();
+                if (sRejEnt != p.address || tRej - sRejAt > 10.0) {
+                    sRejEnt = p.address; sRejAt = tRej;
+                    [self log:[NSString stringWithFormat:
+                        @"headNode reject: ent=0x%llX node=0x%llX dy=%.2f dx=%.2f dz=%.2f wp=(%.1f,%.1f,%.1f)",
+                        (unsigned long long)p.address,
+                        (unsigned long long)p.headNode, dy,
+                        bp.x - wp.x, bp.z - wp.z, wp.x, wp.y, wp.z]];
+                }
+            }
             p.headNode = 0;   // stale → re-resolve on the next scan
+        } else {
+            // ffNodeWorld could not convert the node at all — say so
+            // (rate-limited) instead of failing silently every tick.
+            static uint64_t sFwEnt = 0;
+            static CFAbsoluteTime sFwAt = 0;
+            CFAbsoluteTime tFw = CFAbsoluteTimeGetCurrent();
+            if (sFwEnt != p.address || tFw - sFwAt > 10.0) {
+                sFwEnt = p.address; sFwAt = tFw;
+                [self log:[NSString stringWithFormat:
+                    @"headNode ffNodeWorld FAIL: ent=0x%llX node=0x%llX",
+                    (unsigned long long)p.address,
+                    (unsigned long long)p.headNode]];
+            }
         }
     }
 
@@ -4733,16 +4766,42 @@ void FFDeathLatchClearAll(void) {
                 ([self posExtFull:g0 pos:&gp rot:NULL] && isfinite(gp.y)))
                 gdy = gp.y - p.worldPos.y;
         }
+        // #165: walk the dict's head VALUE (h2) and the first three
+        // 0x718-group slots through ffNodeWorld — the dy values decide
+        // the next fix: dy≈0 for everything ⇒ the native matrix walk
+        // lands on the avatar root for every bone; real dys ⇒ the
+        // problem is only in refreshHeadFor's gate.
+        float hdy = -999.f;
+        int hFn = 0;
+        if (h2 > 0x100000000ULL && h2 < 0x800000000ULL) {
+            FFVector3 hp = {0, 0, 0};
+            if ([self ffNodeWorld:h2 out:&hp]) {
+                hFn = 1;
+                hdy = hp.y - p.worldPos.y;
+            }
+        }
+        float gd3[3] = {-999.f, -999.f, -999.f};
+        for (int gi = 0; gi < 3; gi++) {
+            uint64_t gn = 0;
+            [mem read:p.address + OFF_PLAYER_NODE_GROUP0 + (uint64_t)gi * 8
+                    to:&gn size:8];
+            if (gn < 0x100000000ULL || gn > 0x800000000ULL) continue;
+            FFVector3 gp = {0, 0, 0};
+            if ([self ffNodeWorld:gn out:&gp])
+                gd3[gi] = gp.y - p.worldPos.y;
+        }
         uint8_t kb2 = 0;
         [mem read:p.address + OFF_PLAYER_KNOCKED_BLEED to:&kb2 size:1];
         [self log:[NSString stringWithFormat:
             @"boneMapDiag: dict=0 @0x%llX → %@ pose[flight=%d net=%d preknock=%d shadow=0x%llX pose=%d move=%d] hp=%d/%d h=%.2f | "
-            @"hlp=0x%llX d2=0x%llX k2=[%@] h2=0x%llX g718=0x%llX dy=%.2f kb=%d",
+            @"hlp=0x%llX d2=0x%llX k2=[%@] h2=0x%llX g718=0x%llX dy=%.2f kb=%d | "
+            @"hd2=%d/%.2f g3=[%.2f,%.2f,%.2f]",
             (unsigned long long)p.address, [self boneStateFor:p],
             q1, q2, q3, (unsigned long long)sh, q4, q5, p.hp, p.maxHp,
             FFPlayerHeadHeight(p),
             (unsigned long long)helper, (unsigned long long)dict2, keys2s,
-            (unsigned long long)h2, (unsigned long long)g0, gdy, kb2]];
+            (unsigned long long)h2, (unsigned long long)g0, gdy, kb2,
+            hFn, hdy, gd3[0], gd3[1], gd3[2]]];
         return;
     }
     NSMutableArray<NSString *> *keys = [NSMutableArray array];
