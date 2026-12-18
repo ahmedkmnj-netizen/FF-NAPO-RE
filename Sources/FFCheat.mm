@@ -12,6 +12,14 @@
 #include <math.h>
 #include <unistd.h>
 #include <stdatomic.h>
+
+// #164: the ESP overlay's HIP-normalised projection (FFOverlay.mm) —
+// the aim-lock cone tests targets in the SAME space the FOV ring is
+// drawn in (zoom-stable UI circle), so locking behaves identically at
+// hip and scope instead of inflating every offset by the magnification
+// while scoped. Boxes use the separate TRUE-position FFESPProject.
+extern CGPoint FFESPHipProject(FFGameReader *reader, FFVector3 w,
+                               CGFloat VW, CGFloat VH);
 #ifndef MIN
 #define MIN(a,b) ((a)<(b)?(a):(b))
 #endif
@@ -360,7 +368,15 @@ static NSData *FFSilentWAVData(void) {
             // point are the SAME point — the live head bone (headPos).
             // Using worldPos + a constant here was the reason a crouching
             // or knocked enemy never entered the cone at head height.
-            CGPoint hs = [reader w2sX:p.headPos.x y:p.headPos.y z:p.headPos.z];
+            // #164: gate in HIP space (FFESPHipProject) — the same space
+            // the FOV ring is drawn in — NOT raw w2sX: while scoped the
+            // raw projection inflates every offset by the magnification,
+            // the ring (hip px) stayed put and almost everything was
+            // cone-rejected ("aim/ESP lệch khi mở scope"). Boxes are a
+            // separate TRUE projection (FFESPProject). Steering further
+            // below still uses the true w2sX residual.
+            CGPoint hs = FFESPHipProject(reader, p.headPos,
+                                         [reader screenW], [reader screenH]);
             if (!isfinite(hs.x) || !isfinite(hs.y) || hs.x < -9990.f) { rOff++; continue; }
             float dx = (float)hs.x - (float)screenCenter.x;
             float dy = (float)hs.y - (float)screenCenter.y;

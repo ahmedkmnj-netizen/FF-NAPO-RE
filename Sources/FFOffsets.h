@@ -219,6 +219,32 @@
 #define OFF_PLAYER_BONE_NODE_COUNT      11
 #define OFF_PLAYER_BONE_ROOT_TRANSFORM  0x25C8
 
+// --- #164: named bone-node cache on Player (dump v1.135.2) ---------------
+// The FFEX source (v1.132.1, Offsets.h) reads Head/Chest/Body/Neck/
+// Shoulder/Leg ITransformNode* directly from Player — its old group was
+// 0x6D0..0x700. In THIS dump the equivalent run is 19× ITransformNode
+// (0x718..0x778, 0x788..0x7B0) + 1× Transform (0x780, leg/root) sitting
+// right before PlayerAttributes@0x7E8 — the same slot FFEX documented
+// (old attr 0x768 → new 0x7E8). Which slot is the HEAD is not named in
+// the dump, so refreshHeadFor picks the HIGHEST node inside the body
+// envelope (two-pass: standing then crouch/down).
+#define OFF_PLAYER_NODE_GROUP0          0x718
+#define OFF_PLAYER_NODE_GROUP_COUNT     20   // 0x718..0x7B0, stride 8
+
+// Player.EODMMLFFFEK : Player.JOACEPLLDFP @0x16B8 — the instance behind
+// Player.GetTransformNode(name) (dump1337350/1332564). Its field +0x10
+// is Dictionary<string, Player.ADMNGLOGIDL> — the game's own runtime
+// bone-name cache; each value has Transform @0x10 (same layout as
+// TransformNode). Filled by the game for hit/prop resolution on REMOTES
+// even when Entity+0x48 / UMAData / AvatarPropManager are all NULL.
+#define OFF_PLAYER_BONE_HELPER          0x16B8
+#define OFF_BONE_HELPER_DICT            0x10
+
+// Knockdown flag (dump1337212): Player.IsKnockedDownBleed — a real bool,
+// old FFEX offset 0x1258 → current 0x13C8. OR-ed into p.knocked as an
+// independent signal next to the EPhysXPose posture.
+#define OFF_PLAYER_KNOCKED_BLEED        0x13C8
+
 // --- Transform chain (engine fields STRIPPED from metadata — native via m_CachedPtr) ---
 #define OFF_MANAGED_CACHED_PTR          0x10    // UnityEngine.Object.m_CachedPtr → native Transform
 

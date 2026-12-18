@@ -3912,6 +3912,41 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
                 head = node;
         }
     }
+    // 2c) #164 — Player's OWN GetTransformNode helper (dump-verified):
+    // Player.EODMMLFFFEK : JOACEPLLDFP @0x16B8, its Dictionary<string,
+    // Player.ADMNGLOGIDL> @+0x10. The game fills it through
+    // GetTransformNode(name) while resolving hit/prop bones, so REMOTE
+    // avatars carry "Head"/"Chest" entries here even though Entity+0x48,
+    // UMAData@0xB8 and AvatarPropManager+0xB0 are all NULL in 1.135.2
+    // (every device log: dict=0, uma=0x0, node=0x0). Values are
+    // ADMNGLOGIDL — Transform @0x10, the same layout ffScanBoneDict
+    // already understands.
+    if (!head) {
+        uint64_t helper = 0, dict2 = 0;
+        if ([mem read:p.address + OFF_PLAYER_BONE_HELPER to:&helper size:8] &&
+            helper > 0x100000000ULL && helper < 0x800000000ULL &&
+            [mem read:helper + OFF_BONE_HELPER_DICT to:&dict2 size:8] &&
+            dict2 > 0x100000000ULL && dict2 < 0x800000000ULL) {
+            NSMutableArray<NSString *> *keys2 = nil;
+            if (_boneKeysLoggedFor != p.address) keys2 = [NSMutableArray array];
+            // ffScanBoneDict zeroes its outputs first — keep anything the
+            // earlier Entity-dict pass already found if this one is empty.
+            uint64_t chestSave = chest, neckSave = neck;
+            [self ffScanBoneDict:dict2 head:&head chest:&chest neck:&neck keys:keys2];
+            if (!head) { chest = chestSave; neck = neckSave; }
+            if (keys2.count) {
+                _boneKeysLoggedFor = p.address;
+                NSString *joined2 = [keys2 componentsJoinedByString:@","];
+                if (joined2.length > 400) joined2 = [joined2 substringToIndex:400];
+                [self log:[NSString stringWithFormat:
+                    @"bones: nodeDict via Player+0x16B8 dict=0x%llX count=%lu keys=[%@] "
+                    @"head=0x%llX chest=0x%llX neck=0x%llX",
+                    (unsigned long long)dict2, (unsigned long)keys2.count, joined2,
+                    (unsigned long long)head, (unsigned long long)chest,
+                    (unsigned long long)neck]];
+            }
+        }
+    }
     p.headNode = head;
     p.chestNode = chest ? chest : neck;
     {
@@ -4156,23 +4191,42 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
     // found — never a standing knee, never a hat/weapon node above the
     // skull. The 1.30 m horizontal column rejects sideways weapon tips
     // in both passes.
-    FFVector3 cand[OFF_PLAYER_BONE_NODE_COUNT];
-    float candDy[OFF_PLAYER_BONE_NODE_COUNT];
+    // #164: TWO node groups — the legacy 0x2580 slots AND the dump-found
+    // named group 0x718..0x7B0 (FFEX's Head/Chest/Body/Neck run; see
+    // FFOffsets.h). A slot may hold a TransformNode (→ ffNodeWorld reads
+    // Transform @0x10) or a raw Unity Transform (0x780 leg/root → try
+    // posExtFull on the pointer itself); both are attempted.
+    FFVector3 cand[32];
+    float candDy[32];
     int candN = 0;
-    for (int i = 0; i < OFF_PLAYER_BONE_NODE_COUNT; i++) {
-        uint64_t node = 0;
-        if (![mem read:p.address + OFF_PLAYER_BONE_NODE0 + (uint64_t)i * 8
-                    to:&node size:8]) continue;
-        if (node < 0x100000000ULL || node > 0x800000000ULL) continue;
-        nonNull++;
-        FFVector3 bp;
-        if (![self ffNodeWorld:node out:&bp]) continue;
-        float dy = bp.y - wp.y;
-        if (fabsf(bp.x - wp.x) > 1.30f || fabsf(bp.z - wp.z) > 1.30f) continue;
-        if (candN < OFF_PLAYER_BONE_NODE_COUNT) {
-            cand[candN] = bp;
-            candDy[candN] = dy;
-            candN++;
+    static const uint64_t kNodeGroupBases[2] = { OFF_PLAYER_BONE_NODE0,
+                                                 OFF_PLAYER_NODE_GROUP0 };
+    static const int kNodeGroupCounts[2] = { OFF_PLAYER_BONE_NODE_COUNT,
+                                             OFF_PLAYER_NODE_GROUP_COUNT };
+    for (int g = 0; g < 2; g++) {
+        for (int i = 0; i < kNodeGroupCounts[g]; i++) {
+            uint64_t node = 0;
+            if (![mem read:p.address + kNodeGroupBases[g] + (uint64_t)i * 8
+                        to:&node size:8]) continue;
+            if (node < 0x100000000ULL || node > 0x800000000ULL) continue;
+            nonNull++;
+            FFVector3 bp;
+            if (![self ffNodeWorld:node out:&bp]) {
+                // raw Transform field (or a node ffNodeWorld rejected):
+                // interpret the pointer itself as a managed Transform
+                if (![self posExtFull:node pos:&bp rot:NULL]) continue;
+                if (!isfinite(bp.x) || !isfinite(bp.y) || !isfinite(bp.z) ||
+                    fabsf(bp.x) > 2000.f || fabsf(bp.z) > 2000.f ||
+                    bp.y < -100.f || bp.y > 2000.f ||
+                    (bp.x == 0.f && bp.y == 0.f && bp.z == 0.f)) continue;
+            }
+            float dy = bp.y - wp.y;
+            if (fabsf(bp.x - wp.x) > 1.30f || fabsf(bp.z - wp.z) > 1.30f) continue;
+            if (candN < 32) {
+                cand[candN] = bp;
+                candDy[candN] = dy;
+                candN++;
+            }
         }
     }
     // pass 1: standing-height window
@@ -4370,7 +4424,7 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
             if (sNodeLogEnt != p.address) {
                 sNodeLogEnt = p.address;
                 [self log:[NSString stringWithFormat:
-                    @"bones: head from Player nodes @0x%llX (slots=%d/11) h=%.2fm down=%d",
+                    @"bones: head from Player nodes @0x%llX (slots=%d/31) h=%.2fm down=%d",
                     (unsigned long long)p.address, slots, hhR, p.stanceDown ? 1 : 0]];
             }
             return YES;
@@ -4584,7 +4638,12 @@ void FFDeathLatchClearAll(void) {
     if (mx > 0 && hp > mx) mx = hp;     // never a >100% bar
 
     BOOL hpDead     = (hp == 0 && mx > 0);
-    BOOL knocked    = (p.pose == POSE_KNOCKDOWN);
+    // #164: OR the dump-verified IsKnockedDownBleed bool (Player+0x13C8,
+    // old FFEX 0x1258) with the posture — an independent "downed but
+    // alive" signal for the corpse/knocked styling.
+    uint8_t kb = 0;
+    [mem read:p.address + OFF_PLAYER_KNOCKED_BLEED to:&kb size:1];
+    BOOL knocked    = (p.pose == POSE_KNOCKDOWN) || (kb != 0);
     // #163: one decision point — tri-state roster + observed death +
     // latch. A roster MISS (-1) can no longer resurrect a corpse, and
     // the latch keeps the state stable between the 2 Hz scan, the 15 Hz
@@ -4651,11 +4710,39 @@ void FFDeathLatchClearAll(void) {
             [mem read:sh + OFF_SHADOW_POSE to:&q4 size:4];
             [mem read:sh + OFF_SHADOW_MOVE to:&q5 size:4];
         }
+        // #164: probe the two NEW dump-found sources on the same line —
+        // (a) Player+0x16B8 GetTransformNode helper → bone-name dict,
+        // (b) the 0x718 named-node group (FFEX-style) — ptr + world dy.
+        uint64_t helper = 0, dict2 = 0, g0 = 0;
+        [mem read:p.address + OFF_PLAYER_BONE_HELPER to:&helper size:8];
+        if (helper > 0x100000000ULL && helper < 0x800000000ULL)
+            [mem read:helper + OFF_BONE_HELPER_DICT to:&dict2 size:8];
+        NSMutableArray<NSString *> *k2 = [NSMutableArray array];
+        uint64_t h2 = 0, c2 = 0, n2 = 0;
+        NSString *keys2s = @"-";
+        if (dict2 > 0x100000000ULL && dict2 < 0x800000000ULL) {
+            [self ffScanBoneDict:dict2 head:&h2 chest:&c2 neck:&n2 keys:k2];
+            keys2s = k2.count ? [k2 componentsJoinedByString:@","] : @"(empty)";
+            if (keys2s.length > 120) keys2s = [keys2s substringToIndex:120];
+        }
+        [mem read:p.address + OFF_PLAYER_NODE_GROUP0 to:&g0 size:8];
+        float gdy = -999.f;
+        if (g0 > 0x100000000ULL && g0 < 0x800000000ULL) {
+            FFVector3 gp = {0, 0, 0};
+            if ([self ffNodeWorld:g0 out:&gp] ||
+                ([self posExtFull:g0 pos:&gp rot:NULL] && isfinite(gp.y)))
+                gdy = gp.y - p.worldPos.y;
+        }
+        uint8_t kb2 = 0;
+        [mem read:p.address + OFF_PLAYER_KNOCKED_BLEED to:&kb2 size:1];
         [self log:[NSString stringWithFormat:
-            @"boneMapDiag: dict=0 @0x%llX → %@ pose[flight=%d net=%d preknock=%d shadow=0x%llX pose=%d move=%d] hp=%d/%d h=%.2f",
+            @"boneMapDiag: dict=0 @0x%llX → %@ pose[flight=%d net=%d preknock=%d shadow=0x%llX pose=%d move=%d] hp=%d/%d h=%.2f | "
+            @"hlp=0x%llX d2=0x%llX k2=[%@] h2=0x%llX g718=0x%llX dy=%.2f kb=%d",
             (unsigned long long)p.address, [self boneStateFor:p],
             q1, q2, q3, (unsigned long long)sh, q4, q5, p.hp, p.maxHp,
-            FFPlayerHeadHeight(p)]];
+            FFPlayerHeadHeight(p),
+            (unsigned long long)helper, (unsigned long long)dict2, keys2s,
+            (unsigned long long)h2, (unsigned long long)g0, gdy, kb2]];
         return;
     }
     NSMutableArray<NSString *> *keys = [NSMutableArray array];

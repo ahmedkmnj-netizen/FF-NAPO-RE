@@ -99,10 +99,12 @@ cd ff && zip -r ../output.ipa Payload
 | Tên / isDead theo roster không bao giờ khớp | đọc & so key **40 byte** trong khi `HMGPJFPFGNN` = **0x18** byte → kéo thêm 0x10 byte của object khác layout vào `memcmp` | `OFF_ROSTER_KEY_SIZE = 0x18`; stride `Dictionary<HMGPJFPFGNN,Player>` = 0x28 (value +0x20) (#158) |
 | **#163:** xác báo HP rỗng↔nửa + box sống↔chết chập chờn | roster 2 trạng thái (miss = sống) + `updateFromAddress` suy `alive` từ pool sinh tồn 100/200 → 66 ms "sống nửa máu" mỗi 0.5 s | Roster **3 trạng thái** (−1/0/1) + **death latch** theo địa chỉ (chỉ clear khi roster báo sống 2 lần liên tiếp; 12 s TTL; đổi trận clear); áp `alive=NO/hp=0/charDead=YES` **ngay lúc publish** (#163) |
 | **#163:** aim về một chỗ cố định theo từng địch, dừng ở thân không lên đầu | `camRotDriveYaw` ghi **giá trị tuyệt đối** `atan2/asin` mỗi tick (mỗi địch = 1 hướng cố định, ghi đè vòng sai số); `camRotTick` kẹt "yaw-only" vĩnh viễn khi quét lúc nhìn ngang (không có kênh pitch); resolver đầu nhận bả vai/đầu gối (envelope −0.8…2.8 m) | Vòng kín **theo sai số màn hình** (bước tăng dần `gain·atan(err/focal)`, chạy ngoài `canSkip`, tự lật dấu `sCamDSignY/P`); probe **ghi phục hồi** giá trị gốc; **pitch-only continuation** (cursor riêng + probe stage-3) → kênh dọc; envelope đầu siết [0.30,2.15]/2-pass [1.25,2.15]↔[0.35,1.45], quét 1.45–2.05 (#163) |
+| **#164:** aim vẫn không bám **đầu thật** (mọi nguồn rỗng trên remote); box sai vị trí/kích thước khi scope (user chọn "bám địch thật"); knocked bị sọc như chết | `Entity+0x48`, UMA `+0xB8`, `AvatarPropManager+0xB0` **đều NULL** trên mọi avatar remote (log: `dict=0 uma=0 node=0`) → `headPos` = `wp+1.62 m` hằng số; cổng lock dùng `w2sX` (không gian thật) trong khi vòng FOV vẽ theo focal hip → lệch `k×` khi zoom; `IsKnockedDownBleed` còn ở offset cũ 0x1258 | Nguồn đầu MỚI dump-verified: **`Player+0x16B8`** (helper `GetTransformNode` → `Dictionary<string,Transform>`), **nhóm node `0x718..0x7B0`** (19×`ITransformNode` + `Transform@0x780`, quét 2 nhóm + `posExtFull` fallback, envelope 2-pass #163); **cổng lock → `FFESPHipProject`** (cùng không gian vòng FOV), **box/snapline → `FFESPProject` TRUE** (bám đúng vị trí + kích thước khi zoom theo yêu cầu); **knocked OR `0x13C8`** (dump 1.135.2); `boneMapDiag` mở rộng `hlp/d2/k2/g718/dy/kb` (#164) |
 
 Cài đặt mới (menu **AIMBOT**): `Turn Rate` (900°/s), `Snap` (0.6°), `Rotate Dir
-Fallback`, `Bump Count`, `Pitch Sign`. ESP: boxes tracking TRUE scope zoom
-(project/FOV/cone đều nhân `_adsZ`), lookAt fallback zooms likewise.
+Fallback`, `Bump Count`, `Pitch Sign`. ESP (#164): boxes/snapline dùng
+projection **TRUE** theo scope (bám địch), vòng FOV + cổng lock giữ không gian
+hip ổn định; lookAt fallback vẫn nhân zoom.
 
 ## Credits
 

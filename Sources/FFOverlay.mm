@@ -426,8 +426,23 @@ static uint64_t FFESPBoxHash(FFESPFrame *f, NSArray<FFPlayer *> *players) {
 // while the scope is CLOSED — the geometry the ESP restores itself to.
 static float FFESPHipM0 = 0.f, FFESPHipM5 = 0.f;
 static float FFESPLastKx = 1.f, FFESPLastKy = 1.f;   // diag
-static CGPoint FFESPProject(FFGameReader *reader, FFVector3 w,
-                            CGFloat VW, CGFloat VH) {
+// #164 — TRUE-position projection (chosen directly by the user): boxes
+// and snaplines use the RAW scoped matrix, so a box sits exactly on the
+// zoomed enemy at the zoomed size (fixes "box sai kích thước / không
+// bám địch" while scoped). The #156 hip-normalised projection survives
+// as FFESPHipProject below: the aim-lock cone uses THAT one, because
+// the FOV ring it is checked against is a zoom-stable UI circle (Fix E,
+// #163) — ring+gate stay angular, boxes stay world-anchored.
+CGPoint FFESPProject(FFGameReader *reader, FFVector3 w,
+                     CGFloat VW, CGFloat VH) {
+    (void)VW; (void)VH;
+    return [reader w2sX:w.x y:w.y z:w.z];
+}
+
+// #164: hip-normalised screen space (FOV ring + aim-lock cone).
+// NON-static — FFCheat gates target selection through it.
+CGPoint FFESPHipProject(FFGameReader *reader, FFVector3 w,
+                        CGFloat VW, CGFloat VH) {
     CGPoint s = [reader w2sX:w.x y:w.y z:w.z];
     if (!isfinite(s.x) || !isfinite(s.y) || s.x <= -9990.f) return s;
     float m0 = 0.f, m5 = 0.f;
