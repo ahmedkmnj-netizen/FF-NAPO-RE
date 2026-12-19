@@ -4992,6 +4992,36 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
             return YES;
         }
     }
+
+    // ================================================================
+    // #192 — NEVER hand the aim a 1.62 m guess while a REAL head for this
+    // same body is still in hand.
+    // ================================================================
+    // The +0x710 chain drops out for a tick now and then (recycled entity,
+    // a teleport, a distant avatar whose pose object is not refreshed), and
+    // every dropout used to replace the measured head with the pose
+    // constant — the 14:47 log shows exactly that on Nam673x55:
+    //
+    //   headBest=[-0.3,10.8,44.3]  = feet + 1.62   (tgtHeadH=1.62)
+    //
+    // while KHAIKYSEVEN in the same second had a real 1.10 m crouched head.
+    // The last accepted head for the entity is stored in the player's own
+    // bone cache (p.bones.pos[0], only ever written by a successful
+    // measurement above), so it is safe to reuse while it still describes
+    // the same body: inside the height envelope, within 2 m of the feet.
+    {
+        FFBoneCache bc2 = p.bones;
+        if (bc2.ok[0]) {
+            float jx = bc2.pos[0].x - wp.x, jy = bc2.pos[0].y - wp.y,
+                  jz = bc2.pos[0].z - wp.z;
+            if (jy > 0.25f && jy < 2.30f && (jx * jx + jz * jz) < 4.00f) {
+                p.headPos    = bc2.pos[0];
+                p.headHeight = jy;
+                p.headBoneOK = YES;
+                return YES;
+            }
+        }
+    }
     return NO;
 }
 
@@ -5308,13 +5338,31 @@ void FFDeathLatchClearAll(void) {
     for (int i = 0; i < 16; i++)
         if (sMemo[i].e == entity) { slot = i; break; }
     BOOL ok = NO;
+    int  hitChain = -1;
+    int  missWhy = 0;            // 1 no pointer, 2 height band, 3 lateral
+    float missDy = 0.f, missLat = 0.f;
     FFVector3 got = (FFVector3){0, 0, 0};
     FFMemory *mem = [FFMemory shared];
+    // Three chains, all proven by the 14:39/14:47 graph hunts on the local
+    // avatar. 0x710 is the animated pose object and is tried first; the
+    // others are the same head/neck read off neighbouring objects, used
+    // when an entity's 0x710 chain is not up yet:
+    //   entity+0x710 → +0x104 / +0x114   dy=1.34, lateral 0.00
+    //   entity+0xBB8 → +0x18C / +0x1B4   dy=1.29, lateral 0.42
+    //   entity+0xF18 → +0x04C            dy=1.29, lateral 0.42
+    static const struct { int ptr, a, b; } kChain[3] = {
+        { 0x710, 0x104, 0x114 },
+        { 0xBB8, 0x18C, 0x1B4 },
+        { 0xF18, 0x04C, 0x04C },
+    };
+    for (int c = 0; c < 3 && !ok; c++) {
     uint64_t obj = 0;
-    if ([mem read:entity + 0x710 to:&obj size:8] &&
-        obj >= 0x100000000ULL && obj <= 0x800000000ULL) {
-        static const int kOff[2] = { 0x104, 0x114 };
+    if (![mem read:entity + (uint64_t)kChain[c].ptr to:&obj size:8] ||
+        obj < 0x100000000ULL || obj > 0x800000000ULL) { if (!missWhy) missWhy = 1; continue; }
+    {
+        const int kOff[2] = { kChain[c].a, kChain[c].b };
         for (int i = 0; i < 2 && !ok; i++) {
+            if (i == 1 && kOff[1] == kOff[0]) break;
             float v[3] = {0, 0, 0};
             if (![mem read:obj + (uint64_t)kOff[i] to:v size:12]) continue;
             if (!isfinite(v[0]) || !isfinite(v[1]) || !isfinite(v[2])) continue;
@@ -5326,11 +5374,15 @@ void FFDeathLatchClearAll(void) {
             // only a sanity net against a stale pointer on a recycled
             // entity. It has to admit a PRONE head (~0.3 m) — the old
             // 1.0 m floor sent every crawling enemy back to 1.62.
-            if (dy < 0.30f || dy > 2.25f) continue;
-            if (dx * dx + dz * dz > 1.20f * 1.20f) continue;
+            missDy = dy;
+            missLat = sqrtf(dx * dx + dz * dz);
+            if (dy < 0.30f || dy > 2.25f) { if (!missWhy) missWhy = 2; continue; }
+            if (dx * dx + dz * dz > 1.20f * 1.20f) { if (!missWhy) missWhy = 3; continue; }
             got = (FFVector3){ v[0], v[1], v[2] };
+            hitChain = c;
             ok = YES;
         }
+    }
     }
     if (ok) {
         if (slot < 0) { slot = sMemoNext; sMemoNext = (sMemoNext + 1) & 15; }
@@ -5338,6 +5390,19 @@ void FFDeathLatchClearAll(void) {
         sMemo[slot].h = got;
         sMemo[slot].f = feet;
         sMemo[slot].t = tNow;
+        {
+            static CFAbsoluteTime sChainAt = 0;
+            CFAbsoluteTime tC = CFAbsoluteTimeGetCurrent();
+            if (hitChain > 0 && tC - sChainAt > 8.0) {
+                sChainAt = tC;
+                void (^hc)(NSString *) = self.logHandler;
+                if (hc) hc([NSString stringWithFormat:
+                    @"posePos: chain %d (entity+0x%X) carried e=0x%llX — "
+                    @"0x710 was not usable for this one",
+                    hitChain, kChain[hitChain].ptr,
+                    (unsigned long long)entity]);
+            }
+        }
         if (out) *out = got;
         return YES;
     }
@@ -5346,6 +5411,22 @@ void FFDeathLatchClearAll(void) {
         if (fdx * fdx + fdz * fdz < 1.00f) {   // feet still where they were
             if (out) *out = sMemo[slot].h;
             return YES;
+        }
+    }
+    // One miss line per 8 s tells us WHICH chain breaks per entity — that
+    // is the difference between "this enemy has no 0x710 pointer" and
+    // "the pointer is there but the triple is not a head".
+    {
+        static CFAbsoluteTime sMissAt = 0;
+        CFAbsoluteTime tM = CFAbsoluteTimeGetCurrent();
+        if (tM - sMissAt > 8.0) {
+            sMissAt = tM;
+            void (^hm)(NSString *) = self.logHandler;
+            if (hm) hm([NSString stringWithFormat:
+                @"posePos: MISS e=0x%llX why=%d dy=%.2f lat=%.2f "
+                @"(why: 1=no pointer 2=height band 3=lateral)",
+                (unsigned long long)entity, missWhy,
+                (double)missDy, (double)missLat]);
         }
     }
     if (slot >= 0) sMemo[slot].e = 0;
