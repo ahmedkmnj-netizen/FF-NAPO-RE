@@ -697,9 +697,27 @@ static NSData *FFSilentWAVData(void) {
             float dxs = (float)tScr.x - (float)screenCenter.x;
             float dys = (float)tScr.y - (float)screenCenter.y;
             errPx = sqrtf(dxs * dxs + dys * dys);
+            // #199 — THE OSCILLATION. `err` in the device log swings
+            // 12.3° → 0.7° → 12.4° on the SAME target within one second
+            // and never settles. That is this learner: a WALKING enemy
+            // re-opens the residual every tick (we correct, he moves, the
+            // residual grows by >6 px), 12 of those in a row flipped the
+            // sign convention, the next ticks then steered the WRONG WAY
+            // until it flipped back — the crosshair swings past the head
+            // and back to where it started. A growing residual only means
+            // "our sign is wrong" when the TARGET ITSELF is not moving;
+            // when it is, growth is the enemy's own velocity. So the
+            // target's per-tick motion now gates the counter.
+            static FFVector3 sPrevTgtSgn;
+            static BOOL sPrevTgtSeen = NO;
+            float tmx = tgt.x - sPrevTgtSgn.x;
+            float tmz = tgt.z - sPrevTgtSgn.z;
+            float tgtMoved = sqrtf(tmx * tmx + tmz * tmz);
+            BOOL tgtStill = (!sPrevTgtSeen) || (tgtMoved < 0.06f);
+            sPrevTgtSgn = tgt; sPrevTgtSeen = YES;
             if (sPrevErrPx > 0.f) {
-                if (errPx > sPrevErrPx + 6.f) sWorseTicks++;
-                else if (errPx < sPrevErrPx - 2.f) sWorseTicks = 0;
+                if (errPx > sPrevErrPx + 6.f && tgtStill) sWorseTicks++;
+                else if (errPx < sPrevErrPx - 2.f || !tgtStill) sWorseTicks = 0;
             }
             sPrevErrPx = errPx;
             if (sWorseTicks >= 12) {
@@ -716,8 +734,9 @@ static NSData *FFSilentWAVData(void) {
                     sSignLogAt = nowT;
                     void (^hS)(NSString *) = reader.logHandler;
                     if (hS) hS([NSString stringWithFormat:
-                        @"aim: residual growing → flipped aim convention (yaw=%d pitch=%d camY=%d camP=%d)",
-                        sSignYaw, sSignPitch, sCamDSignY, sCamDSignP]);
+                        @"aim: residual growing while target still (err=%.0fpx) → flipped aim convention "
+                        @"(yaw=%d pitch=%d camY=%d camP=%d)",
+                        errPx, sSignYaw, sSignPitch, sCamDSignY, sCamDSignP]);
                 }
             }
         } else {

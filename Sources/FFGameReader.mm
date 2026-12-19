@@ -4817,12 +4817,13 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
                 void (^hs)(NSString *) = self.logHandler;
                 if (hs) hs([NSString stringWithFormat:
                     @"posePos: %d/%d entity ticks got a head — fresh=%d "
-                    @"carried=%d (measured ≤1 s ago, re-anchored on the live "
-                    @"feet) fallback=%d", sPoseOK, sPoseAll,
+                    @"carried=%d (stance height only, ≤3 s, X/Z re-read "
+                    @"every tick) fallback=%d latRej=%d (head not over its "
+                    @"own body)", sPoseOK, sPoseAll,
                     sPoseFreshN, sPoseCarriedN,
-                    sPoseAll - sPoseFreshN - sPoseCarriedN]);
+                    sPoseAll - sPoseFreshN - sPoseCarriedN, sPoseLatN]);
                 sPoseOK = 0; sPoseAll = 0;
-                sPoseFreshN = 0; sPoseCarriedN = 0;
+                sPoseFreshN = 0; sPoseCarriedN = 0; sPoseLatN = 0;
             }
             return YES;
         }
@@ -5380,7 +5381,7 @@ void FFDeathLatchClearAll(void) {
 // #198 — how the head was obtained this window: a fresh chain read, a
 // carried measurement, or the pose table. Reported together so "measured"
 // can never quietly mean "guessed".
-static int sPoseFreshN = 0, sPoseCarriedN = 0;
+static int sPoseFreshN = 0, sPoseCarriedN = 0, sPoseLatN = 0;
 
 - (BOOL)ffPosePos:(uint64_t)entity feet:(FFVector3)feet out:(FFVector3 *)out {
     if (!entity || entity < 0x100000000ULL || entity > 0x800000000ULL) return NO;
@@ -5451,7 +5452,18 @@ static int sPoseFreshN = 0, sPoseCarriedN = 0;
         missDy = dy;
         missLat = sqrtf(dx * dx + dz * dz);
         if (dy < 0.30f || dy > 2.25f) { if (!missWhy) missWhy = 2; continue; }
-        if (dx * dx + dz * dz > 1.20f * 1.20f) { if (!missWhy) missWhy = 3; continue; }
+        // #199 — 1.20 m was three times too generous and it is the reason
+        // the crosshair parked somewhere that was not the head. A real head
+        // sits ON the body's column: every verified hit in the device logs
+        // has dx 0.00–0.09, dz 0.00–0.13 (lean adds ~0.3 m at most). A
+        // 1.20 m tolerance therefore accepted a NEIGHBOURING avatar's head
+        // — a teammate standing 1 m to the side — and the aim pointed there
+        // while the real head moved away, which reads exactly as "aim cứ
+        // aim về chỗ đầu lúc địch đứng im".
+        if (dx * dx + dz * dz > 0.45f * 0.45f) {
+            sPoseLatN++;                        // #199: off-column head
+            if (!missWhy) missWhy = 3; continue;
+        }
         got = (FFVector3){ v[0], v[1], v[2] };
         ok = YES;
     }
@@ -5520,7 +5532,7 @@ static int sPoseFreshN = 0, sPoseCarriedN = 0;
                         }
                     }
                     if (dy < 1.00f || dy > 2.10f) continue;
-                    if (dx * dx + dz * dz > 0.60f * 0.60f) continue;
+                    if (dx * dx + dz * dz > 0.45f * 0.45f) continue;
                     got = (FFVector3){ a, b, c2 };
                     ok = YES;
                     hitOff = off; hitIn = o;
@@ -5631,21 +5643,27 @@ static int sPoseFreshN = 0, sPoseCarriedN = 0;
     // jumped 30–90 cm the instant the chain dropped a tick, which is
     // exactly what a player sees as "aim không theo đầu khi nó chạy/nhảy".
     //
-    // The measured quantity that IS stable for a body over a second is the
-    // head's OFFSET from the feet (dy = 0.94 crouched … 1.51 standing, and
-    // the small forward lean dx/dz). So store the offset, and re-apply it
-    // to the feet as they are read NOW — the head then follows the run and
-    // the jump exactly, and keeps the stance that was really measured.
-    // Valid for 1 s, and only while the body has not teleported.
-    if (slot >= 0 && (tNow - sMemo[slot].t) < 1.00) {
-        float mdx = sMemo[slot].h.x - sMemo[slot].f.x;
+    // The measured quantity that IS stable for a body is its STANCE HEIGHT
+    // (dy = 0.94 crouched … 1.51 standing, 0.32–0.56 knocked down). So
+    // store dy, and re-apply it to the feet as they are read NOW — the
+    // head column then follows the run and the jump exactly, because X and
+    // Z are never remembered. Only while the body has not teleported.
+    // 3 s: the stance (dy) of a body is stable for seconds — a body that
+    // was standing 2 s ago is still standing. X/Z are re-read every tick,
+    // so a longer window cannot make the point stale, only the height.
+    if (slot >= 0 && (tNow - sMemo[slot].t) < 3.00) {
+        // Only the HEIGHT is carried. The sideways lean measured a moment
+        // ago belongs to a moment ago — carrying it moved the aim point up
+        // to 1.8 m off the body (log: tgt=(34.5,9.0,72.8) but the target
+        // point used (35.0,10.5,71.0)). X and Z always come from the feet
+        // that were read THIS tick, so the head column is current even when
+        // the chain drops out; only the stance height is remembered.
         float mdy = sMemo[slot].h.y - sMemo[slot].f.y;
-        float mdz = sMemo[slot].h.z - sMemo[slot].f.z;
         float fdx = feet.x - sMemo[slot].f.x, fdz = feet.z - sMemo[slot].f.z;
         if (fdx * fdx + fdz * fdz < 625.0f &&      // < 25 m: not a respawn
             mdy > 0.30f && mdy < 2.25f) {
             sPoseCarriedN++;
-            got = (FFVector3){ feet.x + mdx, feet.y + mdy, feet.z + mdz };
+            got = (FFVector3){ feet.x, feet.y + mdy, feet.z };
             if (out) *out = got;
             return YES;
         }
