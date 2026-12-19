@@ -3858,10 +3858,11 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
             sCamPitchSign = sCamYawSign;
             sCamRotVer = 2;
             [self log:[NSString stringWithFormat:
-                @"camRot OK(neighbour): pitch=0x%X (yaw 0x%llX +0x%X) moved "
+                @"camRot OK(neighbour): pitch=0x%llX (yaw 0x%llX +0x%llX) moved "
                 @"%.1f deg — VERTICAL aim channel LIVE",
-                sNbOff, (unsigned long long)sCamYawOff,
-                sNbOff - (int)sCamYawOff, movedNb * 57.29578f]];
+                (unsigned long long)sNbOff, (unsigned long long)sCamYawOff,
+                (unsigned long long)sNbOff - (unsigned long long)sCamYawOff,
+                movedNb * 57.29578f]];
         }
         return;
     }
