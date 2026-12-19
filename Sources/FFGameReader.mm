@@ -5651,10 +5651,12 @@ void FFDeathLatchClearAll(void) {
     // position, different stance) is still visible.
     {
         float want[2][3] = {
-            { feet.x, feet.y + 1.62f, feet.z },
+            { feet.x, feet.y + HH_STANDING, feet.z },   // #195: was 1.62
             { feet.x, feet.y, feet.z }
         };
-        const char *what[2] = { "HEAD@1.62m", "FEET" };
+        char what[2][16];
+        snprintf(what[0], sizeof(what[0]), "HEAD@%.2fm", (double)HH_STANDING);
+        snprintf(what[1], sizeof(what[1]), "FEET");
         for (int w = 0; w < 2; w++) {
             int hitN = 0;
             for (int i = 0; i + 8 <= 0x100; i += 4) {
