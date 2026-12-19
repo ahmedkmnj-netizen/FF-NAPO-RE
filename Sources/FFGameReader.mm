@@ -35,6 +35,7 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
 @interface FFGameReader (FFDiag183)
 - (void)ffNodeDump:(uint64_t)node tag:(NSString *)tag feet:(FFVector3)feet;
 - (void)ffGraphHunt:(uint64_t)entity feet:(FFVector3)feet tag:(NSString *)tag;
+- (BOOL)ffPosePos:(uint64_t)entity feet:(FFVector3)feet out:(FFVector3 *)out;
 @end
 
 @implementation FFGameReader {
@@ -4715,6 +4716,63 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
     }
 
     // ================================================================
+    // #190 — HEAD SOURCE #P: THE ANIMATED POSE OBJECT (Player+0x710)
+    // ================================================================
+    // Tried FIRST: it is two reads, it is the only source that has ever
+    // returned a real head (see ffPosePos:), and everything under it is
+    // either the static bind pose or a height guess. If it fails the
+    // chain below is untouched — no behaviour is removed, only fronted.
+    {
+        FFVector3 pp;
+        if ([self ffPosePos:p.address feet:wp out:&pp]) {
+            float dy = pp.y - wp.y;
+            p.headPos    = pp;
+            p.headHeight = dy;
+            p.headBoneOK = YES;
+            // chest on the same lean axis, 72 % of the way up
+            p.chestPos = (FFVector3){ wp.x + (pp.x - wp.x) * 0.72f,
+                                      wp.y + dy * 0.72f,
+                                      wp.z + (pp.z - wp.z) * 0.72f };
+            p.stanceDown = (dy < 1.35f);
+            {
+                FFBoneCache bc = p.bones;
+                bc.pos[0] = p.headPos;
+                bc.pos[1] = p.chestPos;
+                bc.ok[0]  = 1;
+                bc.ok[1]  = 1;
+                bc.ref    = wp;
+                p.bones   = bc;
+            }
+            static uint64_t sPoseEnt = 0;
+            static CFAbsoluteTime sPoseAt = 0;
+            static int sPoseOK = 0, sPoseAll = 0;
+            static CFAbsoluteTime sPoseSumAt = 0;
+            CFAbsoluteTime tP = CFAbsoluteTimeGetCurrent();
+            sPoseAll++;
+            sPoseOK++;
+            if (sPoseEnt != p.address || (tP - sPoseAt) > 15.0) {
+                sPoseEnt = p.address; sPoseAt = tP;
+                void (^hp)(NSString *) = self.logHandler;
+                if (hp) hp([NSString stringWithFormat:
+                    @"posePos: %@ e=0x%llX +0x710 head=(%.2f,%.2f,%.2f) dy=%.2f "
+                    @"dx=%.2f dz=%.2f %@",
+                    p.name.length ? p.name : @"?", (unsigned long long)p.address,
+                    pp.x, pp.y, pp.z, dy, pp.x - wp.x, pp.z - wp.z,
+                    p.stanceDown ? @"DOWN" : @"stand"]);
+            }
+            if (tP - sPoseSumAt > 20.0) {
+                sPoseSumAt = tP;
+                void (^hs)(NSString *) = self.logHandler;
+                if (hs) hs([NSString stringWithFormat:
+                    @"posePos: %d/%d head reads real (Player+0x710) — the rest "
+                    @"fall through to the bone chain", sPoseOK, sPoseAll]);
+                sPoseOK = 0; sPoseAll = 0;
+            }
+            return YES;
+        }
+    }
+
+    // ================================================================
     // 2026-12-19 — HEAD SOURCE #0: THE GAME'S OWN BONE CACHE
     // ================================================================
     // Player+0x16B8 (JOACEPLLDFP) → +0x10 Dictionary<string,
@@ -5210,6 +5268,55 @@ void FFDeathLatchClearAll(void) {
 // within 1.2 m laterally). The local player is used because the answer is
 // known exactly. If a bone position is reachable at depth 1 this finds it;
 // if not, the question is answered for good.
+// #190 — THE HEAD, FOUND.
+// #189's graph walk answered on its first run (13:49 log):
+//
+//   bones: GRAPH HUNT local HIT entity+0x710 → 0x1381C8000 +0x104
+//                                    = (67.42,12.78,15.42) dy=1.34 dx=0.00 dz=0.00
+//   bones: GRAPH HUNT local HIT entity+0x710 → 0x1381C8000 +0x114
+//                                    = (67.42,12.78,15.42) dy=1.34 dx=0.00 dz=0.00
+//
+// feet were (67.42,11.44,15.42) on that tick. So `Player+0x710` points
+// straight at a pose object that carries the LIVE head at +0x104 (written
+// twice, +0x114 is the same triple) — exactly on the spine axis above the
+// feet, 1.34 m up. It is not the static bind pose: that thing is at
+// Player+0x16B8 and holds only identity quaternions.
+//
+// 1.34 m instead of the 1.62 m fallback is the whole story behind the
+// `err=8…14°` lines: we have been aiming 28 cm over every helmet, so the
+// solver had to keep dragging the view down and the crosshair never
+// settled. This also gives the real crouch/prone height for free (dy
+// collapses when the avatar sits), and the lateral component makes lean
+// and prone-body aim correct, which a height offset can never do.
+//
+// Cheap on purpose — two pointer/float reads per entity per tick, no
+// sweeps — because it now runs for EVERY entity on the 60 Hz aim path.
+- (BOOL)ffPosePos:(uint64_t)entity feet:(FFVector3)feet out:(FFVector3 *)out {
+    if (!entity || entity < 0x100000000ULL || entity > 0x800000000ULL) return NO;
+    FFMemory *mem = [FFMemory shared];
+    uint64_t obj = 0;
+    if (![mem read:entity + 0x710 to:&obj size:8]) return NO;
+    if (obj < 0x100000000ULL || obj > 0x800000000ULL) return NO;
+    static const int kOff[2] = { 0x104, 0x114 };
+    for (int i = 0; i < 2; i++) {
+        float v[3] = {0, 0, 0};
+        if (![mem read:obj + (uint64_t)kOff[i] to:v size:12]) continue;
+        if (!isfinite(v[0]) || !isfinite(v[1]) || !isfinite(v[2])) continue;
+        if (fabsf(v[0]) > 2000.f || fabsf(v[2]) > 2000.f) continue;
+        if (v[1] < -100.f || v[1] > 2000.f) continue;
+        float dy = v[1] - feet.y;
+        float dx = v[0] - feet.x, dz = v[2] - feet.z;
+        // A head lives 1.0…2.25 m above the feet (the same window the
+        // graph hunt used, which is what produced the hit) and stays
+        // within a metre of the feet column even when prone or leaning.
+        if (dy < 1.00f || dy > 2.25f) continue;
+        if (dx * dx + dz * dz > 1.00f * 1.00f) continue;
+        if (out) *out = (FFVector3){ v[0], v[1], v[2] };
+        return YES;
+    }
+    return NO;
+}
+
 - (void)ffGraphHunt:(uint64_t)entity feet:(FFVector3)feet tag:(NSString *)tag {
     if (!entity || entity < 0x100000000ULL || entity > 0x800000000ULL) return;
     FFMemory *mem = [FFMemory shared];
