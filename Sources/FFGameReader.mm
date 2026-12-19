@@ -5974,8 +5974,23 @@ static int sPoseFreshN = 0, sPoseCarriedN = 0, sPoseLatN = 0;
 - (void)ffLockProbe:(uint64_t)entity name:(NSString *)name feet:(FFVector3)feet {
     static CFAbsoluteTime sAt = 0;
     static uint64_t sEnt = 0;
+    static CFAbsoluteTime sAnyAt = 0;
+    static int sProbeN = 0;
     CFAbsoluteTime tNow = CFAbsoluteTimeGetCurrent();
+    // ============================================================
+    // #208 — THE PROBE WAS COSTING 18–33 ms PER HIT, DURING THE FIGHT.
+    // The 21:59 log pairs every probe burst with a frame-time spike:
+    //     perf: up=0.53ms  →  perf: up=18.70ms / 19.33ms / 33.62ms
+    // and each burst is ~25 log lines plus a one-hop graph hunt over
+    // 101–115 objects, emitted from the SAME queue the 60 Hz aim rides.
+    // The old throttle was `per entity, 15 s` — useless: the lock changes
+    // entity every ~2 s, so it re-fired on every switch. It is now also
+    // throttled GLOBALLY: one probe burst per 20 s, period. Diagnostics
+    // must never outrank the aim loop.
+    // ============================================================
     if (entity == sEnt && tNow - sAt < 15.0) return;
+    if (tNow - sAnyAt < 20.0) { sEnt = entity; sAt = tNow; return; }
+    sAnyAt = tNow; sProbeN++;
     sEnt = entity; sAt = tNow;
     if (!entity || entity < 0x100000000ULL || entity > 0x800000000ULL) return;
     FFMemory *mem = [FFMemory shared];

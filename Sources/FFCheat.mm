@@ -752,24 +752,56 @@ static NSData *FFSilentWAVData(void) {
         static FFVector3 sLeadPrev = {0.f, 0.f, 0.f};
         static float    sLeadVel[3] = {0.f, 0.f, 0.f};
         static CFAbsoluteTime sLeadAt = 0;
+        static CFAbsoluteTime sLeadVelAt = 0;
         static float    sLeadLast[3] = {0.f, 0.f, 0.f};
         {
             uint64_t ea = best ? best.address : 0;
-            float dtt = (float)(nowT - sLeadAt);
             BOOL same = (ea == sLeadEnt) && (sLeadEnt != 0);
-            if (same && dtt > 0.004f && dtt < 0.40f) {
-                float vx = (tgt.x - sLeadPrev.x) / dtt;
-                float vy = (tgt.y - sLeadPrev.y) / dtt;
-                float vz = (tgt.z - sLeadPrev.z) / dtt;
-                float vm = sqrtf(vx * vx + vy * vy + vz * vz);
-                if (vm < 16.f) {            // >16 m/s = a bad read, not speed
-                    const float a = 0.30f;  // ~3-tick time constant
-                    sLeadVel[0] += (vx - sLeadVel[0]) * a;
-                    sLeadVel[1] += (vy - sLeadVel[1]) * a;
-                    sLeadVel[2] += (vz - sLeadVel[2]) * a;
-                }
-            } else {
+            // ============================================================
+            // #208 — WHY `lead` WAS ALWAYS (0.0,0.0,0.0).
+            // The 21:59 log prints `lead=(0.0,0.0,0.0)` on EVERY locked
+            // tick while the target is running 3–7 m/s (tgt x −30.6 →
+            // −27.9 → −25.1 in one second, dist 4–11 m). With no lead the
+            // aim is always pointed where the enemy WAS, which is exactly
+            // "địch chạy thì aim không theo".
+            // Cause: velocity was `delta / dtt` with dtt = the time since
+            // the PREVIOUS AIM TICK (~16 ms). But the target position is
+            // only re-read when it actually changes — the reader returns a
+            // 0 delta on most of the 60 Hz ticks (cache / unchanged), so
+            // the exponential average was fed 0.000 a few dozen times and
+            // decayed to zero; on the tick where the position finally did
+            // move, the delta was 0.3–0.5 m over 16 ms = 20–31 m/s and the
+            // `vm < 16` sanity gate REJECTED it. Net effect: velocity was
+            // permanently 0 for every body without a tracker sample.
+            // Fix: measure over the time since the previous DISTINCT
+            // position sample, not since the previous tick.
+            // ============================================================
+            float dtt = (float)(nowT - sLeadAt);
+            if (!same) {
                 sLeadVel[0] = sLeadVel[1] = sLeadVel[2] = 0.f;
+                sLeadVelAt = nowT;
+            } else {
+                float dmx = tgt.x - sLeadPrev.x;
+                float dmy = tgt.y - sLeadPrev.y;
+                float dmz = tgt.z - sLeadPrev.z;
+                float dm  = sqrtf(dmx * dmx + dmy * dmy + dmz * dmz);
+                if (dm > 0.030f && dtt > 0.006f && dtt < 0.35f) {
+                    float vx = dmx / dtt, vy = dmy / dtt, vz = dmz / dtt;
+                    float vm = sqrtf(vx * vx + vy * vy + vz * vz);
+                    if (vm < 16.f) {          // >16 m/s = a bad read, not speed
+                        const float a = 0.45f;   // ~2-sample time constant
+                        sLeadVel[0] += (vx - sLeadVel[0]) * a;
+                        sLeadVel[1] += (vy - sLeadVel[1]) * a;
+                        sLeadVel[2] += (vz - sLeadVel[2]) * a;
+                        sLeadVelAt = nowT;
+                    }
+                }
+                // a body that stopped moving stops being led after 0.30 s
+                // (otherwise the crosshair keeps overshooting a standing
+                // enemy — the same class of bug as the oscillating aim).
+                if (nowT - sLeadVelAt > 0.30) {
+                    sLeadVel[0] = sLeadVel[1] = sLeadVel[2] = 0.f;
+                }
             }
             // #204: the tracker measures the FEET velocity over the last
             // 5 aim ticks on a dense 60 Hz ring — that is a real motion
@@ -784,7 +816,16 @@ static NSData *FFSilentWAVData(void) {
                     sLeadVel[2] = sTrkVel[2];
                 }
             }
-            sLeadEnt = ea; sLeadPrev = tgt; sLeadAt = nowT;
+            // #208 — advance the reference point ONLY when the sample is
+            // new; `sLeadAt` is the timestamp of that sample, so the next
+            // division uses the real interval instead of one frame.
+            if (!same ||
+                sqrtf((tgt.x - sLeadPrev.x) * (tgt.x - sLeadPrev.x) +
+                      (tgt.y - sLeadPrev.y) * (tgt.y - sLeadPrev.y) +
+                      (tgt.z - sLeadPrev.z) * (tgt.z - sLeadPrev.z)) > 0.030f) {
+                sLeadPrev = tgt; sLeadAt = nowT;
+            }
+            sLeadEnt = ea;
             float sp = sqrtf(sLeadVel[0]*sLeadVel[0] +
                              sLeadVel[1]*sLeadVel[1] +
                              sLeadVel[2]*sLeadVel[2]);
@@ -1206,7 +1247,7 @@ static NSData *FFSilentWAVData(void) {
                         float turnAvg = sVpTurnN ? (sVpTurnSum / (float)sVpTurnN) : 0.f;
                         void (^hVR)(NSString *) = reader.logHandler;
                         if (hVR) hVR([NSString stringWithFormat:
-                            @"aimView(207): viewErr=%.1fdeg (view vs the POINT) "
+                            @"aimView(208): viewErr=%.1fdeg (view vs the POINT) "
                             @"turn=%.2fdeg/tick moved=%d still=%d of %d",
                             (double)dReal, (double)turnAvg,
                             sVpMoved, sVpStill, sVpTurnN]);
