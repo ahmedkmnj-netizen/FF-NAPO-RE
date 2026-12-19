@@ -747,6 +747,37 @@ static NSData *FFSilentWAVData(void) {
                 srcFromCamPose = YES;
             }
         }
+        // #188 — EYE JUMP GUARD. At 3–8 m the eye position is the dominant
+        // error term (0.6 m at 6 m = 5.7° of aim). The 13:23 log shows the
+        // eye snapping 3.8 m in one tick (-19.7 → -15.9) while the target
+        // stood still (tien124309, tgt identical for 7 ticks): that is
+        // exactly the 4–7° "err zig-zag that never settles" at short range,
+        // and it is a bad read, not a real teleport — the camera-moved lines
+        // around it report ~1 m/s of ordinary walking.
+        {
+            static FFVector3 sEyePrev;
+            static CFAbsoluteTime sEyeAt = 0, sEyeLog = 0;
+            static BOOL sEyeSeen = NO;
+            float jx = aimSrc.x - sEyePrev.x;
+            float jy = aimSrc.y - sEyePrev.y;
+            float jz = aimSrc.z - sEyePrev.z;
+            float jump = sqrtf(jx * jx + jy * jy + jz * jz);
+            if (sEyeSeen && (nowT - sEyeAt) < 0.40f && jump > 3.0f) {
+                aimSrc = sEyePrev;              // keep the last sane eye
+                if (nowT - sEyeLog > 1.0) {
+                    sEyeLog = nowT;
+                    void (^hj)(NSString *) = reader.logHandler;
+                    if (hj) hj([NSString stringWithFormat:
+                        @"aim: eye jump %.1fm rejected (kept "
+                        @"%.1f,%.1f,%.1f)", jump,
+                        aimSrc.x, aimSrc.y, aimSrc.z]);
+                }
+            } else {
+                sEyePrev = aimSrc;
+                sEyeAt = nowT;
+                sEyeSeen = YES;
+            }
+        }
         FFAimVec3 dir = {tgt.x - aimSrc.x, tgt.y - aimSrc.y, tgt.z - aimSrc.z};
         float fl = sqrtf(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);
         if (fl < 0.3f) return;

@@ -3291,9 +3291,20 @@ static BOOL sSkelScanLocked = NO;  // stop scanning once an offset was found
     static const int kMore[6] = {0x58, 0xD0, 0x4C, 0x50, 0x54, 0x60};
     for (int i = 0; i < 6 && nOff < 160; i++) offs[nOff++] = kMore[i];
     int explicitN = nOff;                   // wide sweep only on the
-    if (!sBonePosOff) {                     // PROVEN native (nats[0]) —
-        // #168: to 0x200 — Unity builds keep m_WorldPosition in
-        // 0x120..0x1C0, beyond #167's 0x110 cap (nothing learned).
+    // #187 — the wide sweep used to run on EVERY call for EVERY node while
+    // nothing was latched. The 13:22 log shows what that costs:
+    //   perf: up=232.54ms reads=307801/s   (then 260ms / 331k, 300ms / 355k)
+    // and it stopped the moment a (wrong) offset got latched
+    //   bonePos: learned off=0xD0 … dy=0.10
+    // i.e. 2500 reads per bone call bought a FOOT-level field and made the
+    // whole update loop take 300 ms. The wide sweep is now globally
+    // rate-limited and the accept band is a real BONE height (dy ≥ 0.90),
+    // so a root/feet field can never latch again.
+    static CFAbsoluteTime sWideAt = 0;
+    CFAbsoluteTime nowB = CFAbsoluteTimeGetCurrent();
+    BOOL allowWide = (nowB - sWideAt > 0.40);
+    if (allowWide) sWideAt = nowB;
+    if (!sBonePosOff && allowWide) {
         for (int o = 0x10; o <= 0x200 && nOff < 160; o += 4) offs[nOff++] = o;
     }                                       // never on managed-as-native
     uint64_t x = 0;
@@ -3319,8 +3330,13 @@ static BOOL sSkelScanLocked = NO;  // stop scanning once an offset was found
             if (f3[0] == 0.f && f3[1] == 0.f && f3[2] == 0.f) continue;
             float dy = f3[1] - feet.y;
             float dx = f3[0] - feet.x, dz = f3[2] - feet.z;
-            if (dy > 0.10f && dy < 2.50f &&
-                fabsf(dx) < 1.80f && fabsf(dz) < 1.80f) {
+            // #187 — a bone we care about (chest 1.2 m, head 1.5–1.7 m)
+            // never sits below 0.90 m, and it sits over the feet, not a
+            // metre and a half to the side. dy>0.10 accepted the avatar
+            // ROOT (dy=0.10, CONSTANT for every avatar) — the exact false
+            // positive #169/#170 already documented.
+            if (dy > 0.90f && dy < 2.35f &&
+                fabsf(dx) < 1.00f && fabsf(dz) < 1.00f) {
                 if (sBonePosOff != o) {
                     sBonePosOff = o;
                     [self log:[NSString stringWithFormat:
@@ -5165,6 +5181,71 @@ void FFDeathLatchClearAll(void) {
 // passed nothing. The node itself is findable every single frame
 // (`bones: nodeDict via Player+0x16B8 … head=0x…`), so print its bytes and
 // read the layout off the log instead of searching for it.
+// #187 — automated HEAD hunt inside a bone-dict value.
+// The 13:22 dump settled the layout question: the thing the resolver calls
+// "the head node" is NOT a Transform. Its bytes are
+//
+//   +00 = shared ptr, +08 = 0, +10 = ptr, +18 = ptr, +20 = 0, +28 = 0
+//   … repeated five times with stride 0x30 (same shared ptr every time)
+//
+// i.e. a container of FIVE entries, each carrying two pointers, and the
+// pointer the composer follows (+0x10 → native) leads to an object with no
+// coordinate anywhere in its first 0x80 bytes. So instead of guessing a
+// sixth offset, follow every pointer in all five entries (managed → +0x10
+// native, and the pointer as a native itself) and scan each object for a
+// triple that IS the head: feet + 1.0 … 2.25 m, within 1.2 m laterally.
+// That is the only thing left between us and real bone positions, and this
+// prints exactly what to latch if it exists.
+- (void)ffHeadHunt:(uint64_t)node feet:(FFVector3)feet tag:(NSString *)tag {
+    if (!node || node < 0x100000000ULL || node > 0x800000000ULL) return;
+    FFMemory *mem = [FFMemory shared];
+    int hits = 0;
+    for (int slot = 0; slot < 5 && hits < 3; slot++) {
+        for (int sel = 0; sel < 2 && hits < 3; sel++) {
+            uint64_t p = 0;
+            if (![mem read:node + (uint64_t)(0x10 + slot * 0x30 + sel * 8)
+                      to:&p size:8]) continue;
+            if (p < 0x100000000ULL || p > 0x800000000ULL) continue;
+            uint64_t nats[2] = {0, p};
+            uint64_t n0 = 0;
+            if ([mem read:p + 0x10 to:&n0 size:8] &&
+                n0 > 0x100000000ULL && n0 < 0x800000000ULL) nats[0] = n0;
+            for (int ni = 0; ni < 2 && hits < 3; ni++) {
+                uint64_t nat = nats[ni];
+                if (!nat) continue;
+                uint8_t buf[0x200];
+                memset(buf, 0, sizeof(buf));
+                if (![mem read:nat to:buf size:sizeof(buf)]) continue;
+                for (int off = 0x10; off + 8 <= 0x200; off += 4) {
+                    float a = 0, b = 0, c = 0;
+                    memcpy(&a, buf + off, 4);
+                    memcpy(&b, buf + off + 4, 4);
+                    memcpy(&c, buf + off + 8, 4);
+                    if (!isfinite(a) || !isfinite(b) || !isfinite(c)) continue;
+                    if (fabsf(a) > 2000.f || fabsf(c) > 2000.f) continue;
+                    if (b < -100.f || b > 2000.f) continue;
+                    float dy = b - feet.y;
+                    float dx = a - feet.x, dz = c - feet.z;
+                    if (dy < 1.00f || dy > 2.25f) continue;
+                    if (fabsf(dx) > 1.20f || fabsf(dz) > 1.20f) continue;
+                    hits++;
+                    [self log:[NSString stringWithFormat:
+                        @"bones: HEAD HUNT %@ HIT slot=%d sel=+0x%X nat=%d "
+                        @"0x%llX off=+0x%X = (%.2f,%.2f,%.2f) dy=%.2f "
+                        @"dx=%.2f dz=%.2f",
+                        tag, slot, 0x10 + sel * 8, ni,
+                        (unsigned long long)nat, off, a, b, c,
+                        dy, dx, dz]];
+                }
+            }
+        }
+    }
+    if (!hits)
+        [self log:[NSString stringWithFormat:
+            @"bones: HEAD HUNT %@ — no (feet+1.0..2.25) triple in any of "
+            @"the 5 dict slots", tag]];
+}
+
 - (void)ffNodeDump:(uint64_t)node tag:(NSString *)tag feet:(FFVector3)feet {
     if (!node || node < 0x100000000ULL || node > 0x800000000ULL) return;
     FFMemory *mem = [FFMemory shared];
@@ -5259,6 +5340,7 @@ void FFDeathLatchClearAll(void) {
             @"bones: DUMP %@ has NO native hop (tr=0x%llX nat=0x%llX)",
             tag, (unsigned long long)tr, (unsigned long long)nat]];
     }
+    [self ffHeadHunt:node feet:feet tag:tag];
 }
 
 - (void)boneMapDiag:(FFPlayer *)p {
