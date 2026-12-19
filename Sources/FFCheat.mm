@@ -255,6 +255,9 @@ static NSData *FFSilentWAVData(void) {
         float sTrkVel[3] = {0.f, 0.f, 0.f};
         BOOL  sTrkHave = NO;
         float sTrkLag = 0.f;
+        // #214 — declared HERE (not at the lead block) because the
+        // `aimHead:` line, which sits above it, now prints the lead.
+        static float sLeadLastA[3] = {0.f, 0.f, 0.f};
         static uint64_t sPrimeAddr = 0;   // #204: body whose head ring stays warm
         int sTrkSrc = 0;                  // #207: 1 tracker, 2 pose chain, 3 table, 0 none
         static int sVpMoved = 0, sVpStill = 0, sVpTurnN = 0;
@@ -268,6 +271,20 @@ static NSData *FFSilentWAVData(void) {
 
         FFPlayer *lp = [reader localPlayer];
         if (!lp || !lp.alive) return;
+        // #213 — HP 0 while `alive` is still YES (the corpse latch takes a
+        // moment). Aiming from a dead body is 10-25 m off and looks exactly
+        // like "the aim flies at a fixed spot".
+        if (lp.hp <= 0) {
+            static CFAbsoluteTime sDeadLog = 0;
+            CFAbsoluteTime td = CFAbsoluteTimeGetCurrent();
+            if (td - sDeadLog > 3.0) {
+                sDeadLog = td;
+                void (^hd)(NSString *) = reader.logHandler;
+                if (hd) hd([NSString stringWithFormat:
+                    @"aim(214): local hp=%d — dead, aim gated", lp.hp]);
+            }
+            return;
+        }
 
         CFAbsoluteTime nowT = CFAbsoluteTimeGetCurrent();
         // #161: keep resolving / driving the camera yaw+pitch — the channel
@@ -737,10 +754,39 @@ static NSData *FFSilentWAVData(void) {
                         t.name.length ? t.name : @"?"]);
                 }
                 void (^hh)(NSString *) = reader.logHandler;
+                // #214 — the line the user asked for: the head point's
+                // OWN lateral offset and its measured speed. `off=` is
+                // head − feet (so a non-zero x/z proves the point is not
+                // just a height); `spd=`/`v=` is the 60 Hz feet velocity
+                // the lead is driven by. If `spd` stays 0.0 while the
+                // enemy runs, the velocity source is broken again.
+                static uint64_t sHdEnt = 0;
+                static FFVector3 sHdPrev = {0.f, 0.f, 0.f};
+                static CFAbsoluteTime sHdAt = 0;
+                float spd = 0.f, vx = 0.f, vy2 = 0.f, vz = 0.f;
+                if (sHdEnt == t.address && sHdAt > 0) {
+                    float dt2 = (float)(nowT - sHdAt);
+                    if (dt2 > 0.02f && dt2 < 1.2f) {
+                        vx = (t.headPos.x - sHdPrev.x) / dt2;
+                        vy2 = (t.headPos.y - sHdPrev.y) / dt2;
+                        vz = (t.headPos.z - sHdPrev.z) / dt2;
+                        spd = sqrtf(vx * vx + vy2 * vy2 + vz * vz);
+                    }
+                }
+                sHdEnt = t.address;
+                sHdPrev = t.headPos; sHdAt = nowT;
                 if (hh) hh([NSString stringWithFormat:
-                    @"aimHead: %@ wp=(%.1f,%.1f,%.1f) head=(%.1f,%.1f,%.1f) tgt=%d kn=%d",
+                    @"aimHead: %@ wp=(%.1f,%.1f,%.1f) head=(%.1f,%.1f,%.1f) "
+                    @"off=(%.2f,%.2f,%.2f) spd=%.1fm/s v=(%.1f,%.1f) "
+                    @"src=%d trk=%d lead=(%.2f,%.2f,%.2f) tgt=%d kn=%d",
                     t.name.length ? t.name : @"?", t.worldPos.x, t.worldPos.y, t.worldPos.z,
                     t.headPos.x, t.headPos.y, t.headPos.z,
+                    (double)(t.headPos.x - t.worldPos.x),
+                    (double)(t.headPos.y - t.worldPos.y),
+                    (double)(t.headPos.z - t.worldPos.z),
+                    (double)spd, (double)vx, (double)vz,
+                    sTrkSrc, sTrkHave ? 1 : 0,
+                    (double)sLeadLastA[0], (double)sLeadLastA[1], (double)sLeadLastA[2],
                     cfg.aimBone, t.knocked ? 1 : 0]);
             }
         }
@@ -808,7 +854,6 @@ static NSData *FFSilentWAVData(void) {
         static float    sLeadVel[3] = {0.f, 0.f, 0.f};
         static CFAbsoluteTime sLeadAt = 0;
         static CFAbsoluteTime sLeadVelAt = 0;
-        static float    sLeadLast[3] = {0.f, 0.f, 0.f};
         {
             uint64_t ea = best ? best.address : 0;
             BOOL same = (ea == sLeadEnt) && (sLeadEnt != 0);
@@ -840,7 +885,13 @@ static NSData *FFSilentWAVData(void) {
                 float dmy = tgt.y - sLeadPrev.y;
                 float dmz = tgt.z - sLeadPrev.z;
                 float dm  = sqrtf(dmx * dmx + dmy * dmy + dmz * dmz);
-                if (dm > 0.030f && dtt > 0.006f && dtt < 0.35f) {
+                // #214 — 3 cm per 16 ms is 1.8 m/s: a WALKING enemy
+                // (1.2-1.6 m/s) never produced a sample at all, so the
+                // first ticks after a stand→walk transition had no
+                // velocity exactly when the user needs it most. 1.5 cm is
+                // 0.9 m/s at 60 Hz — still above read noise, well below
+                // walking speed.
+                if (dm > 0.015f && dtt > 0.006f && dtt < 0.35f) {
                     float vx = dmx / dtt, vy = dmy / dtt, vz = dmz / dtt;
                     float vm = sqrtf(vx * vx + vy * vy + vz * vz);
                     if (vm < 16.f) {          // >16 m/s = a bad read, not speed
@@ -862,13 +913,28 @@ static NSData *FFSilentWAVData(void) {
             // 5 aim ticks on a dense 60 Hz ring — that is a real motion
             // sample, not a difference between two aim points that a bad
             // read can corrupt. Prefer it whenever it is available.
+            // ============================================================
+            // #214 — THIS IS WHY `lead` WAS ALWAYS (0.0,0.0,0.0).
+            // The tracker publishes a feet velocity `fv` from its 60 Hz
+            // ring, but when the ring has fewer than 6 samples (the aim
+            // only runs during a fire/ADS burst — `aim idle: … (gated)` on
+            // most lines) `fv` is still (0,0,0), and `tm < 12` waved that
+            // ZERO straight through, overwriting the good EMA velocity
+            // above. Net effect: no lead, ever — the crosshair is always
+            // pointed where the enemy WAS, which is exactly
+            // "địch bắt đầu chuyển động là trượt đầu".
+            // A tracker sample is now only accepted when it is a real
+            // motion sample, measured from the FEET ring (not from head
+            // point deltas, which the 0.28 m column filter flattens).
+            // ============================================================
             if (sTrkHave) {
                 float tm = sqrtf(sTrkVel[0]*sTrkVel[0] + sTrkVel[1]*sTrkVel[1] +
                                  sTrkVel[2]*sTrkVel[2]);
-                if (tm < 12.f) {
+                if (tm > 0.60f && tm < 12.f) {
                     sLeadVel[0] = sTrkVel[0];
                     sLeadVel[1] = sTrkVel[1];
                     sLeadVel[2] = sTrkVel[2];
+                    sLeadVelAt = nowT;
                 }
             }
             // #208 — advance the reference point ONLY when the sample is
@@ -877,18 +943,26 @@ static NSData *FFSilentWAVData(void) {
             if (!same ||
                 sqrtf((tgt.x - sLeadPrev.x) * (tgt.x - sLeadPrev.x) +
                       (tgt.y - sLeadPrev.y) * (tgt.y - sLeadPrev.y) +
-                      (tgt.z - sLeadPrev.z) * (tgt.z - sLeadPrev.z)) > 0.030f) {
+                      (tgt.z - sLeadPrev.z) * (tgt.z - sLeadPrev.z)) > 0.015f) {
                 sLeadPrev = tgt; sLeadAt = nowT;
             }
             sLeadEnt = ea;
             float sp = sqrtf(sLeadVel[0]*sLeadVel[0] +
                              sLeadVel[1]*sLeadVel[1] +
                              sLeadVel[2]*sLeadVel[2]);
-            sLeadLast[0] = sLeadVel[0];
-            sLeadLast[1] = sLeadVel[1];
-            sLeadLast[2] = sLeadVel[2];
+            sLeadLastA[0] = sLeadVel[0];
+            sLeadLastA[1] = sLeadVel[1];
+            sLeadLastA[2] = sLeadVel[2];
             if (sp > 0.35f) {
-                const float LEAD_S = 0.055f;   // loop latency, seconds
+                // #214 — 55 ms was the pure loop latency, but the miss the
+                // user reports happens at the START of the motion, where
+                // three delays stack: the 60 Hz feet read (16 ms), the
+                // step-converged rotation (2-3 ticks, 35-50 ms) and the
+                // run animation itself (the head is 10-20 cm ahead of the
+                // body column for the first 200 ms of a run — measured on
+                // the +0xBB8/+0xF18 chains, dy 1.28-1.30 while running vs
+                // 1.34 standing). 80 ms covers all three.
+                const float LEAD_S = 0.080f;   // loop + animation latency
                 float lx = sLeadVel[0] * LEAD_S;
                 float ly = sLeadVel[1] * LEAD_S;
                 float lz = sLeadVel[2] * LEAD_S;
@@ -899,7 +973,7 @@ static NSData *FFSilentWAVData(void) {
                 // the head; 0.35 m is the largest real per-55 ms motion
                 // of a sprinting enemy (6.4 m/s).
                 float lm = sqrtf(lx * lx + ly * ly + lz * lz);
-                if (lm > 0.35f) { float k = 0.35f / lm; lx *= k; ly *= k; lz *= k; }
+                if (lm > 0.45f) { float k = 0.45f / lm; lx *= k; ly *= k; lz *= k; }
                 tgt.x += lx; tgt.y += ly; tgt.z += lz;
             }
         }
@@ -1203,7 +1277,12 @@ static NSData *FFSilentWAVData(void) {
             float jy = aimSrc.y - sEyePrev.y;
             float jz = aimSrc.z - sEyePrev.z;
             float jump = sqrtf(jx * jx + jy * jy + jz * jz);
-            if (sEyeSeen && (nowT - sEyeAt) < 0.40f && jump > 3.0f) {
+            // #213 — 12 m, not 3 m, and only when the pivot is a BODY. With
+            // the camera pivot a jump is a real camera move (spectate
+            // switch / respawn) and pinning the old point is what kept the
+            // aim pointing at a fixed spot for whole seconds.
+            float jumpLim = srcFromCamPose ? 12.0f : 3.0f;
+            if (sEyeSeen && (nowT - sEyeAt) < 0.40f && jump > jumpLim) {
                 aimSrc = sEyePrev;              // keep the last sane eye
                 if (nowT - sEyeLog > 1.0) {
                     sEyeLog = nowT;
@@ -1217,6 +1296,92 @@ static NSData *FFSilentWAVData(void) {
                 sEyePrev = aimSrc;
                 sEyeAt = nowT;
                 sEyeSeen = YES;
+            }
+        }
+        // ============================================================
+        // #213 — THE PIVOT MUST BE THE CAMERA, NOT A BODY.
+        // 22:51 log (build 211): every aim line was computed from
+        //   eye=[36.9,9.6,77.4]      ← lp.headPos, FROZEN for 30 s
+        // while `viewDiag eye=` walked 39,78 → 17,73 and the camera
+        // teleported twice (`cam moved` 12.2 m / 10.5 m in one sample).
+        // The yaw that came out of that pivot was
+        //   raw yaw=-92.4 cam=(-86.0) / raw yaw=-134.7 cam=(-44.2) dView=90.5
+        // i.e. the game turned the view ~90-100° AWAY from the enemy, and
+        // `err` sat at 9-15° for thirty seconds. That is what "aim vào một
+        // vị trí cố định" is: the crosshair is computed from a point that
+        // is not where the player is.
+        // The camera position is the ONLY source that (a) is live, (b) is
+        // the pivot the projection itself uses, so the commanded rotation
+        // actually lands on the projected dot.
+        {
+            float cx[3] = {0.f, 0.f, 0.f};
+            [reader camEye:cx];
+            BOOL camJunk = !(isfinite(cx[0]) && isfinite(cx[1]) && isfinite(cx[2])) ||
+                           cx[1] < 0.3f || cx[1] > 500.f ||
+                           (fabsf(cx[0]) < 0.01f && fabsf(cx[2]) < 0.01f);
+            float bx = lp.worldPos.x, by = lp.worldPos.y + 1.2f, bz = lp.worldPos.z;
+            float dcb = -1.f;
+            if (!camJunk) {
+                float qx = cx[0] - bx, qy = cx[1] - by, qz = cx[2] - bz;
+                dcb = sqrtf(qx * qx + qy * qy + qz * qz);
+            }
+            // A far camera is either (a) SPECTATING — the camera follows
+            // another body and jumps 10-25 m between samples — or (b) a
+            // FROZEN camera read (the #143 m_LocalPosition that never
+            // moves). They need opposite handling, and the difference is
+            // motion: a frozen value does not change between ticks.
+            static FFVector3 sCamPrev; static CFAbsoluteTime sCamPrevAt = 0;
+            BOOL camMoves = NO;
+            if (sCamPrevAt > 0) {
+                float mx = cx[0] - sCamPrev.x, my = cx[1] - sCamPrev.y,
+                      mz = cx[2] - sCamPrev.z;
+                if (mx * mx + my * my + mz * mz > 0.0025f) camMoves = YES;  // > 5 cm
+            }
+            sCamPrev = (FFVector3){cx[0], cx[1], cx[2]};
+            sCamPrevAt = nowT;
+            static CFAbsoluteTime sPivotLog = 0;
+            if (!camJunk && dcb > 8.0f && !camMoves) {
+                // frozen camera: keep the body pivot (old behaviour) but say so
+                if (nowT - sPivotLog > 5.0) {
+                    sPivotLog = nowT;
+                    void (^hf)(NSString *) = reader.logHandler;
+                    if (hf) hf([NSString stringWithFormat:
+                        @"aim(214): camera FROZEN %.1fm from body — "
+                        @"pivot falls back to the head", dcb]);
+                }
+                camJunk = YES;
+            }
+            if (!camJunk && dcb > 8.0f) {
+                // The third-person camera orbits the body at 1.5-3.5 m. Ten
+                // to twenty-five metres means the camera is following a
+                // DIFFERENT body — spectating after death. Nothing we write
+                // can hit anyone from there; keep the ESP, drop the aim.
+                if (nowT - sPivotLog > 3.0) {
+                    sPivotLog = nowT;
+                    void (^hp2)(NSString *) = reader.logHandler;
+                    if (hp2) hp2([NSString stringWithFormat:
+                        @"aim(214): camera %.1fm from local body "
+                        @"(cam %.1f,%.1f,%.1f body %.1f,%.1f,%.1f) — "
+                        @"spectating, aim gated",
+                        dcb, cx[0], cx[1], cx[2], bx, by, bz]);
+                }
+                return;
+            }
+            if (!camJunk) {
+                aimSrc = (FFVector3){cx[0], cx[1], cx[2]};
+                srcFromCamPose = YES;
+                // the camera is authoritative — a camera jump is a real
+                // move (spectate switch, respawn), never a bad read, so
+                // the eye-jump guard must not pin the old point.
+                static CFAbsoluteTime sPivotOkLog = 0;
+                if (nowT - sPivotOkLog > 10.0) {
+                    sPivotOkLog = nowT;
+                    void (^hp3)(NSString *) = reader.logHandler;
+                    if (hp3) hp3([NSString stringWithFormat:
+                        @"aimPivot(214): src=cam d=%.1fm (%.1f,%.1f,%.1f) "
+                        @"body=%.1f,%.1f,%.1f",
+                        dcb, cx[0], cx[1], cx[2], bx, by, bz]);
+                }
             }
         }
         FFAimVec3 dir = {tgt.x - aimSrc.x, tgt.y - aimSrc.y, tgt.z - aimSrc.z};
@@ -1348,7 +1513,7 @@ static NSData *FFSilentWAVData(void) {
                         float turnAvg = sVpTurnN ? (sVpTurnSum / (float)sVpTurnN) : 0.f;
                         void (^hVR)(NSString *) = reader.logHandler;
                         if (hVR) hVR([NSString stringWithFormat:
-                            @"aimView(211): viewErr=%.1fdeg (view vs the POINT) "
+                            @"aimView(214): viewErr=%.1fdeg (view vs the POINT) "
                             @"turn=%.2fdeg/tick kView=%.2f moved=%d still=%d of %d",
                             (double)dReal, (double)turnAvg, (double)sViewK,
                             sVpMoved, sVpStill, sVpTurnN]);
@@ -1449,7 +1614,7 @@ static NSData *FFSilentWAVData(void) {
                 sFocLog = nowT;
                 void (^hf)(NSString *) = reader.logHandler;
                 if (hf) hf([NSString stringWithFormat:
-                    @"aimFoc(211): focK=%.2f pxErr=%.0fpx→%.1fdeg viewErr=%.1fdeg "
+                    @"aimFoc(214): focK=%.2f pxErr=%.0fpx→%.1fdeg viewErr=%.1fdeg "
                     @"(focal %.0f → %.0f)",
                     (double)sFocK, (double)pxErr, (double)angPxDeg,
                     (double)vErrDeg, (double)focalY, (double)focalUseY]);
@@ -1720,7 +1885,7 @@ static NSData *FFSilentWAVData(void) {
                 srcFromCamPose ? @"camPose" : @"headPos",
                 (haveScreen && haveFocal) ? (focalFromVP ? @"S" : @"Sv") : @"A",
                 (double)focalY,
-                sLeadLast[0], sLeadLast[1], sLeadLast[2],
+                sLeadLastA[0], sLeadLastA[1], sLeadLastA[2],
                 sTrkHave ? 1 : 0, (double)sTrkLag,
                 (sTrkSrc == 1) ? "track" :
                 ((sTrkSrc == 2) ? "pose" : ((sTrkSrc == 3) ? "table" :
