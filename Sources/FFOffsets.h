@@ -308,3 +308,61 @@
 // --- Version ---
 #define FF_VERSION                      "1.135.2"
 #define METADATA_VERSION                31
+
+// ============================================================
+// 2026-12-19 — AIM / GAME-ASSIST / FEATURE OFFSETS
+// Every value below was read straight out of the v1.135.2 dump that
+// ships in dump.7z (line numbers quoted so the next re-audit is a diff,
+// not a guess).
+// ============================================================
+
+// --- MatchGame ----------------------------------------------------------
+// dump 376622: MatchGame.m_GameModeSetting @0x98 (GameModeSetting)
+#define OFF_MATCH_GAMEMODESETTING       0x98
+
+// --- GameModeSetting (dump 337432, internal class, COW) -----------------
+// The per-match rule set the game itself consults. It is REPLACED when a
+// new match starts, so anything written here is re-asserted by the cheat
+// every couple of seconds (FFAimCoreAssistOff / FFFeaturesTick).
+#define OFF_GMSET_BAN_AIMASSIST         0xC8    // dump 337506 bool BanAimAssist
+#define OFF_GMSET_AUTOFIRE_AVAILABLE    0xCF    // dump 337512 bool AutoFireAvailable
+#define OFF_GMSEC_TRAP_RESCUE_MS        0x680   // dump 337863 int  TrapRescureTimeMS
+#define OFF_GMSEC_RESCUE_RATIO          0x10EC  // dump 338559 float RescueAssistTimeRatio
+
+// --- Player: aim assist (dump 1336528 / 1336537) ------------------------
+#define OFF_PLAYER_AIMASSIST            0x6B8   // PAANDJMBFPK m_AimAssist (interface)
+#define OFF_PLAYER_AIMASSIST_MODE       0x6E0   // EAimAssist AEMKEONCNGA (0=AllOn 1=OffOnSighting 2=AllOff)
+#define EAIMASSIST_ALL_ON               0
+#define EAIMASSIST_OFF_ON_SIGHTING      1
+#define EAIMASSIST_ALL_OFF              2
+
+// --- PlayerAttributes (dump 1500694, Attr = Player+0x7E8) ---------------
+#define OFF_ATTR_CAN_AIMASSIST_STROP    0xBC    // bool  CanAimassistOnStrop
+#define OFF_ATTR_RELOAD_NO_CONSUME      0x110   // bool  ReloadNoConsumeAmmoclip
+#define OFF_ATTR_SHOOT_NORELOAD         0x111   // bool  ShootNoReload
+#define OFF_ATTR_WEAPON_RELOAD_SCALE    0x17C   // float BuffWeaponReloadScale
+#define OFF_ATTR_WEAPON_MOVESPEED_SCALE 0x180   // float BuffWeaponMoveSpeedScale
+#define OFF_ATTR_INFINITE_HEALER        0x2B4   // bool  Eighth_GP_InfiniteHealer
+#define OFF_ATTR_FALLING_SPEED_SCALE    0x2C4   // float FallingSpeedUpScale
+#define OFF_ATTR_RUNSPEED_SCALE         0x2C8   // float RunSpeedUpScale
+#define OFF_ATTR_FORCE_RUN_DASH_SPEED   0x3D0   // float ForceSetRunAndDashSpeed
+#define OFF_ATTR_REVIVE_CARD_DISCOUNT   0x3F0   // int   ReviveCardDiscount
+
+// --- IL2CPP managed entry points (resolved at runtime by FFManaged.mm) --
+// Transform.get_position        RVA 0x8D99E5C  (UnityEngine.Transform)
+// Player.SetAimRotation         RVA 0x5D...    (COW.GamePlay.Player, 2 args)
+// Player.SetEAimAssitMode       RVA 0x5D...    (EAimAssist, 1 arg)
+// GameFacade.CurrentGameModeSetting RVA 0x5DAC940 (static, COW.GameFacade)
+// These are NOT offsets inside an object — they are method bodies reached
+// through il2cpp_class_get_method_from_name + Il2CppMethodInfo.methodPointer.
+#define OFF_TRANSFORM_POS_METHOD_RVA    0x8D99E5C
+#define OFF_CURRENT_MODESET_METHOD_RVA  0x5DAC940
+
+// --- Bone rig names (script.json StringLiteral_* table) -----------------
+// Free Fire's UMA rig, NOT Unity's default "Bip001 Head" rig:
+//   bone_Root bone_Hips bone_Pelvis bone_Spine bone_Spine01 bone_Spine1
+//   bone_Neck bone_Head bone_LeftClav bone_RightClav bone_LeftArm ...
+// The head lookup is therefore "bone_Head" → normalised "bonehead".
+#define FF_BONE_HEAD_NAME               "bone_Head"
+#define FF_BONE_NECK_NAME               "bone_Neck"
+#define FF_BONE_CHEST_NAME              "bone_Spine01"

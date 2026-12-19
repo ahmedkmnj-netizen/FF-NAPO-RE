@@ -5,6 +5,8 @@
 #import "FFConfig.h"
 #import "FFOffsets.h"
 #import "FFBone.h"
+#import "FFBoneSolver.h"
+#import "FFManaged.h"
 #import <UIKit/UIKit.h>
 #include <math.h>
 #include <string.h>
@@ -4455,6 +4457,66 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
         FFBoneCache bc = p.bones;
         bc.ref = wp;
         p.bones = bc;
+    }
+
+    // ================================================================
+    // 2026-12-19 — HEAD SOURCE #0: THE GAME'S OWN BONE CACHE
+    // ================================================================
+    // Player+0x16B8 (JOACEPLLDFP) → +0x10 Dictionary<string,
+    // ADMNGLOGIDL>, keyed by the UMA rig names this build actually
+    // ships ("bone_Head", "bone_Neck", "bone_Spine01" …), each value
+    // holding a MANAGED UnityEngine.Transform at +0x10. The world
+    // position of that Transform is read with the engine's own
+    // get_position() through the in-process IL2CPP bridge, so this is
+    // the animated skull of the avatar — it follows crouch/prone/jump
+    // by construction and needs no envelope guesswork.
+    //
+    // Everything below it (native Transform wallet scans, matrix-tree
+    // walks, the pose table) stays as fallback for the frames where
+    // the dictionary is not up yet (spawn/teleport) — but when this
+    // succeeds the head is REAL, which is what the aim core needs.
+    {
+        float feet[3] = { wp.x, wp.y, wp.z };
+        FFBoneHit bh;
+        if (FFBoneSolve(p.address, feet, &bh) && bh.hasHead) {
+            float dy = bh.head[1] - wp.y;
+            float dx = bh.head[0] - wp.x, dz = bh.head[2] - wp.z;
+            if (dy > -0.80f && dy < 2.60f &&
+                sqrtf(dx * dx + dz * dz) < 1.80f) {
+                p.headPos     = (FFVector3){ bh.head[0], bh.head[1], bh.head[2] };
+                p.headHeight  = dy;
+                p.headBoneOK  = YES;
+                p.headNode    = bh.headNode;
+                if (bh.hasChest) p.chestPos = (FFVector3){ bh.chest[0], bh.chest[1], bh.chest[2] };
+                else             p.chestPos = (FFVector3){ wp.x, wp.y + dy * 0.72f, wp.z };
+                if (dy > 0.15f && dy < 2.40f) p.stanceDown = (dy < 1.35f);
+                {
+                    FFBoneCache bc = p.bones;
+                    bc.pos[0] = p.headPos;
+                    bc.pos[1] = p.chestPos;
+                    bc.ok[0] = 1;
+                    bc.ok[1] = 1;
+                    bc.ref = wp;
+                    p.bones = bc;
+                }
+                static uint64_t sBoneSrcEnt = 0;
+                static int      sBoneSrc = 0;
+                static CFAbsoluteTime sBoneSrcAt = 0;
+                CFAbsoluteTime tB = CFAbsoluteTimeGetCurrent();
+                if (sBoneSrcEnt != p.address || sBoneSrc != bh.source ||
+                    (tB - sBoneSrcAt) > 15.0) {
+                    sBoneSrcEnt = p.address; sBoneSrc = bh.source; sBoneSrcAt = tB;
+                    void (^hb)(NSString *) = self.logHandler;
+                    if (hb) hb([NSString stringWithFormat:
+                        @"HEAD[%d] %@ key=%@ h=%.2fm keys=%d node=0x%llX",
+                        bh.source, p.name.length ? p.name : @"?",
+                        bh.headKey[0] ? [NSString stringWithUTF8String:bh.headKey] : @"-",
+                        (double)dy, bh.keys,
+                        (unsigned long long)bh.headNode]);
+                }
+                return YES;
+            }
+        }
     }
     if (p.headNode) {
         FFVector3 bp;

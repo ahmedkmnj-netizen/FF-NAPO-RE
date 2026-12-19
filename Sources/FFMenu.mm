@@ -75,11 +75,20 @@
     [self addSlider:@"Snap" min:0 max:3 value:cfg.aimSnapDeg onChange:^(float v){ cfg.aimSnapDeg = v; } atY:&y];
     [self addToggle:@"Rotate Dir Fallback" get:^BOOL{ return cfg.aimRotateDirFallback; } set:^(BOOL v){ cfg.aimRotateDirFallback = v; } atY:&y];
     [self addToggle:@"Drive Camera (real aim)" get:^BOOL{ return cfg.aimDriveCamera; } set:^(BOOL v){ cfg.aimDriveCamera = v; } atY:&y];
+    // 2026-12-19 — aim pipeline (FFAimCore.h)
+    [self addToggle:@"Kill Game Assist" get:^BOOL{ return cfg.aimKillGameAssist; } set:^(BOOL v){ cfg.aimKillGameAssist = v; } atY:&y];
+    [self addToggle:@"Aim via Game API" get:^BOOL{ return cfg.aimManagedWrite; } set:^(BOOL v){ cfg.aimManagedWrite = v; } atY:&y];
+    [self addToggle:@"Silent Aim" get:^BOOL{ return cfg.aimSilent; } set:^(BOOL v){ cfg.aimSilent = v; } atY:&y];
     
     // MISC section
     [self addSection:@"MISC" atY:&y];
     [self addToggle:@"No Recoil" get:^BOOL{ return cfg.noRecoil; } set:^(BOOL v){ cfg.noRecoil = v; } atY:&y];
     [self addToggle:@"Speed Hack" get:^BOOL{ return cfg.speedHack; } set:^(BOOL v){ cfg.speedHack = v; } atY:&y];
+    [self addSlider:@"Speed x" min:1.0 max:4.0 value:cfg.speedMultiplier onChange:^(float v){ cfg.speedMultiplier = v; } atY:&y];
+    // 2026-12-19 — port từ FFEX (dylib) sang offset v1.135.2 (FFFeatures.h)
+    [self addToggle:@"Fast Fire" get:^BOOL{ return cfg.fastFire; } set:^(BOOL v){ cfg.fastFire = v; } atY:&y];
+    [self addToggle:@"Fast Medkit" get:^BOOL{ return cfg.fastMedkit; } set:^(BOOL v){ cfg.fastMedkit = v; } atY:&y];
+    [self addToggle:@"Fast Revive" get:^BOOL{ return cfg.fastRevive; } set:^(BOOL v){ cfg.fastRevive = v; } atY:&y];
     
     // Save button
     UIButton *saveBtn = [UIButton buttonWithType:UIButtonTypeSystem];

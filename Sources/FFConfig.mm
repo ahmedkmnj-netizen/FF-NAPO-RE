@@ -49,11 +49,17 @@
     _aimMaxTurnRate = 900.0f;
     _aimSnapDeg = 0.6f;
     _aimPitchSign = 0;   // 0 = tự dò, ±1 = ép cố định
+    _aimManagedWrite = YES;   // aim qua API của game (FFAimCore)
+    _aimSilent = NO;          // silent aim mặc định TẮT (bullet đi theo đầu, tâm không xoay)
+    _aimKillGameAssist = YES; // tắt aim assist body-lock của game
     
     // MISC defaults
     _noRecoil = NO;
     _speedHack = NO;
-    _speedMultiplier = 1.5f;
+    _speedMultiplier = 2.0f;
+    _fastFire = NO;
+    _fastMedkit = NO;
+    _fastRevive = NO;
 }
 
 // ============================================================
@@ -87,11 +93,17 @@
     [ud setFloat:_aimMaxTurnRate forKey:@"aimMaxTurnRate"];
     [ud setFloat:_aimSnapDeg forKey:@"aimSnapDeg"];
     [ud setInteger:_aimPitchSign forKey:@"aimPitchSign"];
+    [ud setBool:_aimManagedWrite forKey:@"aimManagedWrite"];
+    [ud setBool:_aimSilent forKey:@"aimSilent"];
+    [ud setBool:_aimKillGameAssist forKey:@"aimKillGameAssist"];
     
     // MISC
     [ud setBool:_noRecoil forKey:@"noRecoil"];
     [ud setBool:_speedHack forKey:@"speedHack"];
     [ud setFloat:_speedMultiplier forKey:@"speedMultiplier"];
+    [ud setBool:_fastFire forKey:@"fastFire"];
+    [ud setBool:_fastMedkit forKey:@"fastMedkit"];
+    [ud setBool:_fastRevive forKey:@"fastRevive"];
     
     [ud synchronize];
 }
@@ -128,11 +140,17 @@
     if ([ud objectForKey:@"aimMaxTurnRate"]) _aimMaxTurnRate = [ud floatForKey:@"aimMaxTurnRate"];
     if ([ud objectForKey:@"aimSnapDeg"]) _aimSnapDeg = [ud floatForKey:@"aimSnapDeg"];
     if ([ud objectForKey:@"aimPitchSign"]) _aimPitchSign = [ud integerForKey:@"aimPitchSign"];
+    if ([ud objectForKey:@"aimManagedWrite"]) _aimManagedWrite = [ud boolForKey:@"aimManagedWrite"];
+    if ([ud objectForKey:@"aimSilent"]) _aimSilent = [ud boolForKey:@"aimSilent"];
+    if ([ud objectForKey:@"aimKillGameAssist"]) _aimKillGameAssist = [ud boolForKey:@"aimKillGameAssist"];
     
     // MISC
     if ([ud objectForKey:@"noRecoil"]) _noRecoil = [ud boolForKey:@"noRecoil"];
     if ([ud objectForKey:@"speedHack"]) _speedHack = [ud boolForKey:@"speedHack"];
     if ([ud objectForKey:@"speedMultiplier"]) _speedMultiplier = [ud floatForKey:@"speedMultiplier"];
+    if ([ud objectForKey:@"fastFire"]) _fastFire = [ud boolForKey:@"fastFire"];
+    if ([ud objectForKey:@"fastMedkit"]) _fastMedkit = [ud boolForKey:@"fastMedkit"];
+    if ([ud objectForKey:@"fastRevive"]) _fastRevive = [ud boolForKey:@"fastRevive"];
 }
 
 @end

@@ -36,7 +36,8 @@ static int ffHeadBlacklisted(const char *n) {
         "headgear", "headband", "headshot", "headpic", "headicon",
         "headline", "header", "headup", "headlight", "headhud",
         "headname", "headtext", "headmark", "headtag", "headui",
-        "headboneattach", "headshape", "headdeco", "headequip"
+        "headboneattach", "headshape", "headdeco", "headequip",
+        "hairbonehead", "hairhead", "hathead", "helmethead"
     };
     for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
         if (strstr(n, bad[i])) return 1;
@@ -47,7 +48,7 @@ static int ffHeadBlacklisted(const char *n) {
 static int ffHeadPrefixOK(const char *n) {
     if (memcmp(n, "head", 4) != 0) return 0;
     static const char *suf[] = {
-        "", "jnt", "joint", "bone", "b", "l", "r", "m",
+        "", "n", "jnt", "joint", "bone", "b", "l", "r", "m",
         "1", "2", "3", "4", "5", "6", "7", "8", "9",
         "01", "02", "03", "bip", "bip01", "node", "tr"
     };
@@ -61,7 +62,8 @@ int FFBoneNameIsHead(const char *name) {
     char n[64];
     int len = FFBoneNorm(name, n, sizeof(n));
     if (len < 4 || len > 18) return 0;          // "head" .. "mixamorighead"
-    if (!ffEndsWith(n, "head") && !ffHeadPrefixOK(n)) return 0;
+    if (!ffEndsWith(n, "head") && !ffEndsWith(n, "headn") &&
+        !ffHeadPrefixOK(n)) return 0;
     if (ffHeadBlacklisted(n)) return 0;
     return 1;
 }
@@ -76,17 +78,29 @@ int FFBoneNameIsNeck(const char *name) {
 }
 
 int FFBoneNameIsChest(const char *name) {
+    return FFBoneChestScore(name) > 0;
+}
+
+// 2026-12-19 — CHEST PRIORITY. Free Fire's UMA rig exposes
+// bone_Spine / bone_Spine01 / bone_Spine1 / bone_Spine2, and a
+// Dictionary walk returns them in ARBITRARY order, so "first match
+// wins" could latch the waist bone (bone_Spine) as the chest. Score
+// them instead and keep the highest one:
+//   4 = bone_Spine2/3 (upper chest, behind the plate)
+//   3 = bone_Spine01 / bone_Spine1 / *Chest*
+//   2 = bone_Spine (waist — last resort, still above the hips)
+int FFBoneChestScore(const char *name) {
     char n[64];
     int len = FFBoneNorm(name, n, sizeof(n));
     if (len < 4) return 0;
-    if (strstr(n, "chest") || strstr(n, "upperchest")) {
+    if (strstr(n, "chest")) {
         if (strstr(n, "chestbox") || strstr(n, "chestloot") ||
             strstr(n, "chestprop") || strstr(n, "chestvfx")) return 0;
-        return 1;
+        return 3;
     }
-    // spine1/spine2/spine01/spine02 — the Unity chest bone aliases.
-    if (strstr(n, "spine1") || strstr(n, "spine2") || strstr(n, "spine3"))
-        return 1;
+    if (strstr(n, "spine2") || strstr(n, "spine3")) return 4;
+    if (strstr(n, "spine01") || strstr(n, "spine1")) return 3;
+    if (strstr(n, "spine")) return 2;
     return 0;
 }
 

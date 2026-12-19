@@ -27,6 +27,8 @@ int FFBoneNameIsHead(const char *name);
 // 1 = neck bone, 1 = chest/spine bone.
 int FFBoneNameIsNeck(const char *name);
 int FFBoneNameIsChest(const char *name);
+// 0 = not a chest bone, higher = better chest candidate.
+int FFBoneChestScore(const char *name);
 
 // Stance → head/chest height (metres above the entity's feet). Used ONLY
 // when the skeleton cannot be read; the live bone always wins.

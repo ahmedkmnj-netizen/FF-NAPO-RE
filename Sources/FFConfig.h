@@ -38,11 +38,19 @@
 @property (nonatomic) float aimMaxTurnRate;    // deg/s — trần tốc độ quay mỗi tick
 @property (nonatomic) float aimSnapDeg;        // deadband (deg) để snap hẳn vào đích
 @property (nonatomic) int aimPitchSign;        // 0 = tự dò, 1 / -1 = ép cố định
+// 2026-12-19 — aim pipeline (see FFAimCore.h)
+@property (nonatomic) BOOL aimManagedWrite;     // Player.SetAimRotation qua IL2CPP (kênh game thật)
+@property (nonatomic) BOOL aimSilent;           // silent aim: chỉ ghi đúng lúc bắn rồi trả lại
+@property (nonatomic) BOOL aimKillGameAssist;   // tắt aim assist của game (BanAimAssist + EAimAssist.AllOff)
 
 // MISC
 @property (nonatomic) BOOL noRecoil;
 @property (nonatomic) BOOL speedHack;
 @property (nonatomic) float speedMultiplier;
+// 2026-12-19 — MISC port từ FFEX (dylib) sang offset v1.135.2
+@property (nonatomic) BOOL fastFire;            // ShootNoReload + ReloadNoConsumeAmmoclip + reload scale
+@property (nonatomic) BOOL fastMedkit;          // PlayerAttributes.InfiniteHealer
+@property (nonatomic) BOOL fastRevive;          // GameModeSetting rescue ratio / trap rescue ms
 
 // Save/Load
 - (void)save;

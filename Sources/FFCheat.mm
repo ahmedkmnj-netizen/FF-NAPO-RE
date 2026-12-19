@@ -4,6 +4,10 @@
 #import "FFGameReader.h"
 #import "FFMemory.h"
 #import "FFConfig.h"
+#import "FFAimCore.h"
+#import "FFFeatures.h"
+#import "FFBoneSolver.h"
+#import "FFManaged.h"
 #import "FFOffsets.h"
 #import "FFAim.h"
 #include "FFAimMath.h"
@@ -178,6 +182,33 @@ static NSData *FFSilentWAVData(void) {
         FFConfig *cfg = [FFConfig shared];
         if (cfg.espEnabled) {
             [[FFOverlay shared] drawPlayers:[FFGame shared].players];
+        }
+
+        // ============================================================
+        // 2026-12-19 — MISC FEATURES (FFFeatures.h)
+        // ============================================================
+        // speed x2 / fast fire / fast medkit / fast revive, written into
+        // the live PlayerAttributes + GameModeSetting of THIS match.
+        // Runs on the ESP tick (10 Hz internally) because these are
+        // config values, not per-frame state.
+        uint64_t matchNow = [FFGame shared].matchInstance;
+        static uint64_t sMatchSeen = 0;
+        if (matchNow != sMatchSeen) {
+            sMatchSeen = matchNow;
+            FFFeaturesReset();
+            FFAimCoreBeginMatch();
+            FFBoneInvalidateAll();
+            FFMgrInit();
+        }
+        {
+            FFFeaturesCfg fc;
+            fc.speedX2     = cfg.speedHack;
+            fc.speedMult   = cfg.speedMultiplier;
+            fc.fastFire    = cfg.fastFire;
+            fc.fastMedkit  = cfg.fastMedkit;
+            fc.fastRevive  = cfg.fastRevive;
+            FFPlayer *lpF = [[FFGameReader shared] localPlayer];
+            FFFeaturesTick(lpF.address, matchNow, &fc);
         }
     }
 }
@@ -676,6 +707,47 @@ static NSData *FFSilentWAVData(void) {
         float fl = sqrtf(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);
         if (fl < 0.3f) return;
         dir.x /= fl; dir.y /= fl; dir.z /= fl;
+
+        // ============================================================
+        // 2026-12-19 — AIM CORE (FFAimCore.h)
+        // ============================================================
+        // Two independent problems, two independent fixes:
+        //
+        // (1) THE GAME'S OWN AIM ASSIST. Free Fire's assist
+        //     (Player.m_AimAssist @0x6B8 / EAimAssist) locks the
+        //     crosshair to the enemy BODY collider and re-derives the
+        //     view from it every frame. Once it parks on the torso the
+        //     crosshair stops climbing — this is the "tâm game bắt vào
+        //     người rồi thì hết lên đầu" report. FFAimCoreAssistOff
+        //     clears the mode flag (GameModeSetting.BanAimAssist@0xC8)
+        //     and sets the player's own mode to EAimAssist.AllOff.
+        //
+        // (2) THE AIM CHANNEL. When this build happens to run
+        //     in-process (dylib injection), Player.SetAimRotation is
+        //     called through IL2CPP — the game's own setter, so the
+        //     shot direction and the aim state agree. As an external
+        //     reader that path is unavailable and the camera loop
+        //     below stays the driving channel; nothing breaks.
+        {
+            uint64_t matchG = [FFGame shared].matchInstance;
+            if (cfg.aimKillGameAssist)
+                FFAimCoreAssistOff(matchG, lp.address, YES);
+            if (cfg.aimManagedWrite || cfg.aimSilent) {
+                float eye[3] = { aimSrc.x, aimSrc.y, aimSrc.z };
+                float tg3[3] = { tgt.x, tgt.y, tgt.z };
+                BOOL ok = FFAimCoreAimAt(lp.address, eye, tg3,
+                                         cfg.aimSilent, trigFire);
+                static CFAbsoluteTime sACLog = 0;
+                if (nowT - sACLog > 4.0) {
+                    sACLog = nowT;
+                    void (^hAC)(NSString *) = reader.logHandler;
+                    if (hAC) hAC([NSString stringWithFormat:@"%@ | %@ | %@ | ok=%d",
+                                  FFAimCoreStatus(), FFMgrStatusString(),
+                                  FFBoneStatusString(), ok ? 1 : 0]);
+                }
+            }
+            FFAimCoreEndTick();
+        }
 
         // ---- the step ---------------------------------------------------
         float q[4];

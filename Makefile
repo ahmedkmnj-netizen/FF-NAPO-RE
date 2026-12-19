@@ -19,6 +19,10 @@ NAPOESP_FILES = \
     Sources/FFConfig.mm \
     Sources/FFAntiDetect.mm \
     Sources/FFBone.mm \
+    Sources/FFBoneSolver.mm \
+    Sources/FFManaged.mm \
+    Sources/FFAimCore.mm \
+    Sources/FFFeatures.mm \
     Sources/FFAimMath.c
 
 NAPOESP_CFLAGS = -fobjc-arc -Wno-deprecated-declarations -Wno-unused-variable -Wno-unused-function
