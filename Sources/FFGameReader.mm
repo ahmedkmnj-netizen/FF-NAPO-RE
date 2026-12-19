@@ -4334,11 +4334,11 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
                         (unsigned long long)neck]];
                     // #183 — the LOCAL head node, whose ground truth we
                     // know exactly (it must sit ≈1.6 m above p.worldPos).
-                    static int sDumpedLocal = 0;
-                    if (!sDumpedLocal && head) {
-                        sDumpedLocal = 1;
+                    // #186 — repeat with the 30 s nodeDict line. A one-shot
+                    // dump was already spent before the 12:56 paste began,
+                    // so it never reached the log.
+                    if (head)
                         [self ffNodeDump:head tag:@"local-head" feet:p.worldPos];
-                    }
                 }
             }
         }
@@ -5168,7 +5168,7 @@ void FFDeathLatchClearAll(void) {
 - (void)ffNodeDump:(uint64_t)node tag:(NSString *)tag feet:(FFVector3)feet {
     if (!node || node < 0x100000000ULL || node > 0x800000000ULL) return;
     FFMemory *mem = [FFMemory shared];
-    uint8_t buf[0x80];
+    uint8_t buf[0x100];
     memset(buf, 0, sizeof(buf));
     if (![mem read:node to:buf size:sizeof(buf)]) {
         [self log:[NSString stringWithFormat:
@@ -5177,23 +5177,57 @@ void FFDeathLatchClearAll(void) {
         return;
     }
     [self log:[NSString stringWithFormat:
-        @"bones: DUMP %@ node=0x%llX feet=(%.2f,%.2f,%.2f) — floats +0x00..+0x7F",
+        @"bones: DUMP %@ node=0x%llX feet=(%.2f,%.2f,%.2f) — floats +0x00..+0xFF",
         tag, (unsigned long long)node, feet.x, feet.y, feet.z]];
-    for (int half = 0; half < 2; half++) {
-        NSMutableString *s = [NSMutableString string];
+    for (int q = 0; q < 4; q++) {
+        NSMutableString *sv = [NSMutableString string];
         for (int i = 0; i < 0x40; i += 4) {
-            int off = half * 0x40 + i;
+            int off = q * 0x40 + i;
             uint32_t bits = 0;
             float f = 0.f;
             memcpy(&bits, buf + off, 4);
             memcpy(&f, buf + off, 4);
             if (isfinite(f) && fabsf(f) < 1.0e5f)
-                [s appendFormat:@"+%02X=%.4g ", off, f];
+                [sv appendFormat:@"+%02X=%.4g ", off, f];
             else
-                [s appendFormat:@"+%02X=0x%08X ", off, bits];
+                [sv appendFormat:@"+%02X=0x%08X ", off, bits];
         }
-        [self log:[NSString stringWithFormat:@"bones: DUMP %@ %@",
-                   tag, s]];
+        [self log:[NSString stringWithFormat:@"bones: DUMP %@ %@", tag, sv]];
+    }
+    // #186 — MATCH the dump against a position we already know instead of
+    // eyeballing offsets. For the LOCAL player the head is exactly
+    // feet + ~1.6 m and the feet are exactly feet, so any float triple in
+    // here that equals one of those IS the world position field, and the
+    // offset it sits at is then valid for every other avatar node too.
+    // The nearest triple is reported as well, so a near-miss (local-space
+    // position, different stance) is still visible.
+    {
+        float want[2][3] = {
+            { feet.x, feet.y + 1.62f, feet.z },
+            { feet.x, feet.y, feet.z }
+        };
+        const char *what[2] = { "HEAD@1.62m", "FEET" };
+        for (int w = 0; w < 2; w++) {
+            int hitN = 0;
+            for (int i = 0; i + 8 <= 0x100; i += 4) {
+                float a = 0, b = 0, c = 0;
+                memcpy(&a, buf + i, 4);
+                memcpy(&b, buf + i + 4, 4);
+                memcpy(&c, buf + i + 8, 4);
+                if (!isfinite(a) || !isfinite(b) || !isfinite(c)) continue;
+                if (fabsf(a - want[w][0]) > 0.75f) continue;
+                if (fabsf(b - want[w][1]) > 0.75f) continue;
+                if (fabsf(c - want[w][2]) > 0.75f) continue;
+                hitN++;
+                [self log:[NSString stringWithFormat:
+                    @"bones: DUMP %@ *** %s MATCH @+0x%X = (%.2f,%.2f,%.2f)",
+                    tag, what[w], i, a, b, c]];
+            }
+            if (!hitN)
+                [self log:[NSString stringWithFormat:
+                    @"bones: DUMP %@ — no %s match in +0x00..+0xFF",
+                    tag, what[w]]];
+        }
     }
     // Follow the managed Transform hop the composer uses, so the next line
     // shows the object the C++ side actually reads.
@@ -5202,23 +5236,23 @@ void FFDeathLatchClearAll(void) {
         tr > 0x100000000ULL && tr < 0x800000000ULL &&
         [mem read:tr + OFF_MANAGED_CACHED_PTR to:&nat size:8] &&
         nat > 0x100000000ULL && nat < 0x800000000ULL) {
-        uint8_t nb[0x60];
+        uint8_t nb[0x80];
         memset(nb, 0, sizeof(nb));
         if ([mem read:nat to:nb size:sizeof(nb)]) {
-            NSMutableString *s = [NSMutableString string];
-            for (int off = 0; off < 0x60; off += 4) {
+            NSMutableString *sv = [NSMutableString string];
+            for (int off = 0; off < 0x80; off += 4) {
                 uint32_t bits = 0;
                 float f = 0.f;
                 memcpy(&bits, nb + off, 4);
                 memcpy(&f, nb + off, 4);
                 if (isfinite(f) && fabsf(f) < 1.0e5f)
-                    [s appendFormat:@"+%02X=%.4g ", off, f];
+                    [sv appendFormat:@"+%02X=%.4g ", off, f];
                 else
-                    [s appendFormat:@"+%02X=0x%08X ", off, bits];
+                    [sv appendFormat:@"+%02X=0x%08X ", off, bits];
             }
             [self log:[NSString stringWithFormat:
                 @"bones: DUMP %@ native=0x%llX (via 0x%llX+0x10) %@",
-                tag, (unsigned long long)nat, (unsigned long long)tr, s]];
+                tag, (unsigned long long)nat, (unsigned long long)tr, sv]];
         }
     } else {
         [self log:[NSString stringWithFormat:
@@ -5318,10 +5352,11 @@ void FFDeathLatchClearAll(void) {
         uint8_t kb2 = 0;
         [mem read:p.address + OFF_PLAYER_KNOCKED_BLEED to:&kb2 size:1];
         // #183 — one remote head node per session, raw.
-        static int sDumpedRemote = 0;
-        if (!sDumpedRemote && h2) {
-            sDumpedRemote = 1;
-            [self ffNodeDump:h2 tag:@"remote-head" feet:p.worldPos];
+        // #186 — every 5th diag line (~50 s) so it cannot be missed.
+        {
+            static int sDumpTick = 0;
+            if (h2 && (sDumpTick++ % 5) == 0)
+                [self ffNodeDump:h2 tag:@"remote-head" feet:p.worldPos];
         }
         [self log:[NSString stringWithFormat:
             @"boneMapDiag: dict=0 @0x%llX → %@ pose[flight=%d net=%d preknock=%d shadow=0x%llX pose=%d move=%d] hp=%d/%d h=%.2f | "
