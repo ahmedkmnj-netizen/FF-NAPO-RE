@@ -185,20 +185,37 @@ BOOL FFMgrGetTransformPos(uint64_t transformObj, float out[3]) {
 // first triplet that a caller-side validator considers sane.
 BOOL FFMgrGetTransformPosNative(uint64_t transformObj, float out[3]) {
     if (!out || !transformObj) return NO;
-    uint64_t cached = 0;
-    if (![[FFMemory shared] read:transformObj + OFF_MANAGED_CACHED_PTR
-                              to:&cached size:8]) return NO;
-    if (cached < 0x100000000ULL || cached > 0x800000000ULL) return NO;
-    static const int kPos[] = { 0x90, 0xA0, 0xB0, 0x58, 0xD0, 0x4C };
-    for (unsigned i = 0; i < sizeof(kPos) / sizeof(kPos[0]); i++) {
-        float v[3] = { 0, 0, 0 };
-        if (![[FFMemory shared] read:cached + (uint64_t)kPos[i] to:v size:12]) continue;
-        if (!isfinite(v[0]) || !isfinite(v[1]) || !isfinite(v[2])) continue;
-        if (fabsf(v[0]) > 5000.f || fabsf(v[2]) > 5000.f) continue;
-        if (v[1] < -500.f || v[1] > 5000.f) continue;
-        if (v[0] == 0.f && v[1] == 0.f && v[2] == 0.f) continue;
-        out[0] = v[0]; out[1] = v[1]; out[2] = v[2];
-        return YES;
+    // IMPORTANT (device log 12:02:09): in this build the object reachable
+    // from Entity.m_CachedTransform / a bone node reads m_CachedPtr@+0x10
+    // as ZERO, so the old "require a native wallet" gate rejected every
+    // valid transform before trying anything. _posOffset (0x58) is the
+    // field this codebase already learned at runtime for entity roots, so
+    // it is tried FIRST and directly on the object we were given, then on
+    // the +0x10 indirection, then on the wider Unity arm64 candidates.
+    // Deliberately narrow: only +0x58 (the field this codebase already
+    // learned for entity roots). Wide-guessing here would hand the aim an
+    // arbitrary plausible float — the geometric scan in FFBoneSolver.mm is
+    // the only place allowed to guess, because there a candidate must land
+    // in the head-height band of two different entities before it is used.
+    static const int kFirst[] = { 0x58 };
+    uint64_t bases[2] = { transformObj, 0 };
+    uint64_t inner = 0;
+    if ([[FFMemory shared] read:transformObj + OFF_MANAGED_CACHED_PTR
+                             to:&inner size:8] && inner > 0x100000000ULL &&
+        inner < 0x800000000ULL)
+        bases[1] = inner;
+    for (int b = 0; b < 2; b++) {
+        if (!bases[b]) continue;
+        for (unsigned i = 0; i < sizeof(kFirst) / sizeof(kFirst[0]); i++) {
+            float v[3] = { 0, 0, 0 };
+            if (![[FFMemory shared] read:bases[b] + (uint64_t)kFirst[i] to:v size:12]) continue;
+            if (!isfinite(v[0]) || !isfinite(v[1]) || !isfinite(v[2])) continue;
+            if (fabsf(v[0]) > 5000.f || fabsf(v[2]) > 5000.f) continue;
+            if (v[1] < -500.f || v[1] > 5000.f) continue;
+            if (v[0] == 0.f && v[1] == 0.f && v[2] == 0.f) continue;
+            out[0] = v[0]; out[1] = v[1]; out[2] = v[2];
+            return YES;
+        }
     }
     return NO;
 }

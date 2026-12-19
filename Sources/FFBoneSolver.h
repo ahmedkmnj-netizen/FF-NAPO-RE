@@ -87,6 +87,8 @@ NSString *FFBoneKeysOfEntity(uint64_t ent);   // "bone_Head,bone_Neck,…"
 BOOL FFBoneComposeWorld(uint64_t boneTr, uint64_t rootTr,
                         const float rootWorld[3], float out[3]);
 NSString *FFBoneTRSStatus(void);
+// #175: the auto-resolved bone-position layout ("src: LATCHED p2+0x58").
+NSString *FFBoneSrcStatus(void);
 
 #ifdef __cplusplus
 }

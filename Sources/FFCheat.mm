@@ -741,9 +741,10 @@ static NSData *FFSilentWAVData(void) {
                 if (nowT - sACLog > 4.0) {
                     sACLog = nowT;
                     void (^hAC)(NSString *) = reader.logHandler;
-                    if (hAC) hAC([NSString stringWithFormat:@"%@ | %@ | %@ | ok=%d",
+                    if (hAC) hAC([NSString stringWithFormat:@"%@ | %@ | %@ | %@ | ok=%d",
                                   FFAimCoreStatus(), FFMgrStatusString(),
-                                  FFBoneStatusString(), ok ? 1 : 0]);
+                                  FFBoneStatusString(), FFBoneSrcStatus(),
+                                  ok ? 1 : 0]);
                 }
             }
             FFAimCoreEndTick();

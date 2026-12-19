@@ -94,6 +94,171 @@ static uint64_t sCurRootTr = 0;   // entity Transform* for the current solve
 BOOL FFBoneComposeWorld(uint64_t boneTr, uint64_t rootTr,
                         const float rootWorld[3], float out[3]);
 
+static uint64_t sCurEnt = 0;
+
+// ============================================================
+// 2026-12-19 (#175) — BONE POSITION AUTO-RESOLVER
+// ============================================================
+// Device log 12:02:09 proved the NODE side is solved:
+//
+//   nodeDict via Player+0x16B8 count=18
+//   keys=[bone_Root,…,bone_Neck,bone_Head] head=0x13F0D5810
+//
+// and that the POSITION side is the only thing left:
+//
+//   chase#1: tr=0x13F399940 nat=0x0        ← m_CachedPtr@+0x10 is ZERO
+//   r58 = (0.00,0.00,0.00)                 ← +0x58 zero on a bone node
+//
+// So in THIS build a bone node carries no cached world position, and the
+// "Transform" reachable from it is not a managed wrapper with a
+// m_CachedPtr (the external reader cannot call get_position anyway).
+// The world position therefore has to be RESOLVED, not looked up — same
+// idea as the camera yaw/pitch resolver, with a much better oracle:
+// a HEAD bone has to sit 1.3–2.1 m above the entity's own feet and at
+// most 0.95 m to the side. That is a geometric fact about the avatar,
+// so a wrong candidate cannot survive it.
+//
+//   path 1  node      + off
+//   path 2  Transform + off          (Transform = node+0x10)
+//   path 3  Transform2+ off          (Transform2 = Transform+0x10)
+//
+// Each (path, off) is evaluated on EVERY entity seen; the layout is a
+// property of the build, so a candidate is latched only after it holds
+// for TWO different entities. Cost: 12 triplet reads per 0.5 s while
+// unresolved, ONE read per entity after — cheaper than the dictionary
+// walk it feeds.
+// ============================================================
+
+// A candidate layout seen on exactly one entity. It is only latched after
+// the SAME (path, off) also lands in the head band of a DIFFERENT entity —
+// that is what makes the guess a build property instead of a coincidence.
+typedef struct { int path, off; uint64_t ent; } FFBoneCand;
+#define FFBS_MAX_CAND 8
+
+typedef struct {
+    int      path;          // 1/2/3, 0 = unresolved
+    int      off;
+    FFBoneCand cand[FFBS_MAX_CAND];
+    int      nCand;
+} FFBoneSrcT;
+static FFBoneSrcT sSrc;
+static int  sScanPath = 1, sScanOff = 0x10;
+static char sSrcStatus[96] = "src: scanning";
+static int  sProbed = 0;
+
+static uint64_t ffbs_srcBase(uint64_t node, int path) {
+    if (path == 1) return node;
+    uint64_t t = ffbs_r64(node + OFF_NODE_TRANSFORM);
+    if (!ffbs_ptr(t)) return 0;
+    if (path == 2) return t;
+    uint64_t t2 = ffbs_r64(t + OFF_MANAGED_CACHED_PTR);
+    return ffbs_ptr(t2) ? t2 : 0;
+}
+
+static BOOL ffbs_triplet(uint64_t base, int off, float out[3]) {
+    if (!ffbs_ptr(base) || off < 0) return NO;
+    float v[3] = { 0, 0, 0 };
+    if (![[FFMemory shared] read:base + (uint64_t)off to:v size:12]) return NO;
+    if (!isfinite(v[0]) || !isfinite(v[1]) || !isfinite(v[2])) return NO;
+    out[0] = v[0]; out[1] = v[1]; out[2] = v[2];
+    return YES;
+}
+
+// The oracle: a head bone lives in this band above the entity's feet.
+static BOOL ffbs_headBand(const float v[3], const float feet[3]) {
+    float dy = v[1] - feet[1];
+    if (dy < 1.28f || dy > 2.15f) return NO;
+    float dx = v[0] - feet[0], dz = v[2] - feet[2];
+    if (sqrtf(dx * dx + dz * dz) > 0.95f) return NO;
+    if (fabsf(v[0]) > 600.f || fabsf(v[2]) > 600.f) return NO;
+    if (v[1] < -100.f || v[1] > 600.f) return NO;
+    return YES;
+}
+
+static BOOL ffbs_srcPos(uint64_t node, const float feet[3], float out[3]) {
+    if (!sSrc.path) return NO;
+    uint64_t base = ffbs_srcBase(node, sSrc.path);
+    if (!base) return NO;
+    float v[3] = { 0, 0, 0 };
+    if (!ffbs_triplet(base, sSrc.off, v)) return NO;
+    if (!ffbs_headBand(v, feet)) return NO;
+    out[0] = v[0]; out[1] = v[1]; out[2] = v[2];
+    return YES;
+}
+
+// One-shot layout dump: tells us where the floats actually live when the
+// resolver cannot find them.
+static void ffbs_probe(uint64_t node, const float feet[3]) {
+    if (sProbed) return;
+    sProbed = 1;
+    uint64_t bases[3] = { node, ffbs_r64(node + OFF_NODE_TRANSFORM), 0 };
+    if (ffbs_ptr(bases[1])) bases[2] = ffbs_r64(bases[1] + OFF_MANAGED_CACHED_PTR);
+    char buf[700];
+    int n = 0;
+    n += snprintf(buf + n, sizeof(buf) - n,
+                  "boneProbe: N=0x%llX T=0x%llX T2=0x%llX feet=(%.1f,%.1f,%.1f)",
+                  (unsigned long long)node, (unsigned long long)bases[1],
+                  (unsigned long long)bases[2], feet[0], feet[1], feet[2]);
+    for (int b = 0; b < 3; b++) {
+        if (!ffbs_ptr(bases[b])) continue;
+        for (int off = 0x10; off <= 0x80 && n < (int)sizeof(buf) - 120; off += 4) {
+            float v[3] = { 0, 0, 0 };
+            if (!ffbs_triplet(bases[b], off, v)) continue;
+            float dy = v[1] - feet[1];
+            if (dy > -3.f && dy < 3.f && fabsf(v[0] - feet[0]) < 6.f &&
+                fabsf(v[2] - feet[2]) < 6.f)
+                n += snprintf(buf + n, sizeof(buf) - n,
+                              " | p%d+%X=(%.2f,%.2f,%.2f)", b + 1, off, v[0], v[1], v[2]);
+        }
+    }
+    NSLog(@"[FFBone] %s", buf);
+}
+
+static void ffbs_scanBatch(uint64_t node, uint64_t ent, const float feet[3], int budget) {
+    if (sSrc.path || !budget || !ent) return;
+
+    // (1) RE-VERIFY first. A candidate recorded for another entity is
+    //     tested against THIS one before any new offset is tried, so a
+    //     second sighting can always happen (the sweep pointer only moves
+    //     forward and would otherwise never revisit an offset).
+    for (int i = 0; i < sSrc.nCand; i++) {
+        FFBoneCand *c = &sSrc.cand[i];
+        if (c->ent == ent) continue;
+        uint64_t base = ffbs_srcBase(node, c->path);
+        float v[3] = { 0, 0, 0 };
+        if (ffbs_triplet(base, c->off, v) && ffbs_headBand(v, feet)) {
+            sSrc.path = c->path;
+            sSrc.off = c->off;
+            snprintf(sSrcStatus, sizeof(sSrcStatus),
+                     "src: LATCHED p%d+0x%X (2 entities)", sSrc.path, sSrc.off);
+            return;
+        }
+    }
+
+    // (2) sweep the layout space, 12 offsets per call (~35 s worst case)
+    for (int k = 0; k < budget; k++) {
+        if (sScanPath > 3) return;
+        uint64_t base = ffbs_srcBase(node, sScanPath);
+        if (!base) { sScanPath++; sScanOff = 0x10; continue; }
+        float v[3] = { 0, 0, 0 };
+        if (ffbs_triplet(base, sScanOff, v) && ffbs_headBand(v, feet)) {
+            BOOL dup = NO;
+            for (int i = 0; i < sSrc.nCand; i++)
+                if (sSrc.cand[i].path == sScanPath &&
+                    sSrc.cand[i].off == sScanOff &&
+                    sSrc.cand[i].ent == ent) dup = YES;
+            if (!dup && sSrc.nCand < FFBS_MAX_CAND) {
+                sSrc.cand[sSrc.nCand].path = sScanPath;
+                sSrc.cand[sSrc.nCand].off = sScanOff;
+                sSrc.cand[sSrc.nCand].ent = ent;
+                sSrc.nCand++;
+            }
+        }
+        sScanOff += 4;
+        if (sScanOff > 0x180) { sScanPath++; sScanOff = 0x10; }
+    }
+}
+
 // A node in the game's bone cache is either
 //   ADMNGLOGIDL (managed object, Transform @ +0x10)  — the dump layout
 // or a raw managed Transform. Both are tried; the position has to pass
@@ -101,6 +266,10 @@ BOOL FFBoneComposeWorld(uint64_t boneTr, uint64_t rootTr,
 static BOOL ffbs_nodePos(uint64_t node, const float feet[3], float out[3]) {
     if (!ffbs_ptr(node)) return NO;
     float p[3] = { 0, 0, 0 };
+
+    // 0) the layout the resolver latched (1 read, no guessing)
+    if (ffbs_srcPos(node, feet, out)) return YES;
+
     uint64_t tr = ffbs_r64(node + OFF_NODE_TRANSFORM);
     if (ffbs_ptr(tr) && FFBoneTransformPos(tr, p) && ffbs_posOK(p, feet, NULL)) {
         memcpy(out, p, sizeof(p));
@@ -123,6 +292,17 @@ static BOOL ffbs_nodePos(uint64_t node, const float feet[3], float out[3]) {
             return YES;
         }
     }
+
+    // ---- 4) resolve the layout from behaviour (see #175 block above) ---
+    {
+        static CFAbsoluteTime sScanAt = 0;
+        CFAbsoluteTime nowS = CFAbsoluteTimeGetCurrent();
+        if (nowS - sScanAt > 0.50) {
+            sScanAt = nowS;
+            ffbs_scanBatch(node, sCurEnt, feet, 12);
+        }
+    }
+    if (!sSrc.path) ffbs_probe(node, feet);
     return NO;
 }
 
@@ -176,6 +356,38 @@ static int ffbs_scanStringDict(uint64_t dict, const float feet[3],
             hit->hasChest = 1;
             hit->chestScore = cs;
             continue;
+        }
+    }
+    return seen;
+}
+
+// #175 — NODE-ONLY walk. Same dictionary, same name matchers, but it does
+// NOT require a world position: in this build a bone node carries no cached
+// position, so requiring one made the whole chain return NO and the layout
+// resolver below never got a node to work on. Node identity and node
+// position are separate problems — solve identity here, position there.
+static int ffbs_scanStringDictNodes(uint64_t dict, FFBoneHit *hit) {
+    if (!ffbs_ptr(dict)) return 0;
+    uint64_t entries = ffbs_r64(dict + OFF_DICT_ENTRIES);
+    int32_t count = ffbs_r32(dict + OFF_DICT_COUNT);
+    if (!ffbs_ptr(entries) || count <= 0 || count > 512) return 0;
+    int seen = 0;
+    for (int32_t i = 0; i < count; i++) {
+        uint64_t e = entries + OFF_ARRAY_DATA + (uint64_t)i * OFF_DICT_ENTRY_STRIDE;
+        if (ffbs_r32(e) < 0) continue;
+        uint64_t keyObj = ffbs_r64(e + OFF_DICT_ENTRY_KEY);
+        uint64_t valObj = ffbs_r64(e + OFF_DICT_ENTRY_VALUE);
+        char key[48];
+        if (!ffbs_str(keyObj, key, sizeof(key)) || !ffbs_ptr(valObj)) continue;
+        seen++;
+        if (!hit->headKey[0] && FFBoneNameIsHead(key)) {
+            hit->headNode = valObj;
+            snprintf(hit->headKey, sizeof(hit->headKey), "%s", key);
+        } else if (!hit->neckNode && FFBoneNameIsNeck(key)) {
+            hit->neckNode = valObj;
+        } else if (FFBoneChestScore(key) > hit->chestScore) {
+            hit->chestNode = valObj;
+            hit->chestScore = FFBoneChestScore(key);
         }
     }
     return seen;
@@ -301,6 +513,7 @@ BOOL FFBoneSolve(uint64_t ent, const float feet[3], FFBoneHit *out) {
     if (!ent || !feet) return NO;
     memset(out, 0, sizeof(*out));
 
+    sCurEnt = ent;
     sCurRootTr = ffbs_r64(ent + OFF_ENTITY_TRANSFORM);   // Entity.m_CachedTransform @0x58
     if (!ffbs_ptr(sCurRootTr)) sCurRootTr = 0;
 
@@ -320,6 +533,10 @@ BOOL FFBoneSolve(uint64_t ent, const float feet[3], FFBoneHit *out) {
             out->source = s->source;
             out->keys = s->keys;
             snprintf(out->headKey, sizeof(out->headKey), "%s", s->headKey);
+            if (sSrc.path)
+                snprintf(sStatus, sizeof(sStatus),
+                         "bones[%d] %s via %s p%d+0x%X",
+                         s->source, s->headKey, "resolved", sSrc.path, sSrc.off);
             if (s->chestNode && ffbs_nodePos(s->chestNode, feet, p)) {
                 memcpy(out->chest, p, sizeof(p));
                 out->chestNode = s->chestNode; out->hasChest = 1;
@@ -330,6 +547,13 @@ BOOL FFBoneSolve(uint64_t ent, const float feet[3], FFBoneHit *out) {
             }
             s->at = now;
             return YES;
+        }
+        // #175: the NODES are still there (the dictionary entry is live) but
+        // no position could be produced — that is the layout resolver's job,
+        // not a reason to throw the node away and re-walk the dictionary.
+        if (ffbs_ptr(s->headNode)) {
+            ffbs_scanBatch(s->headNode, ent, feet, 24);
+            return NO;
         }
         // node died with the avatar → full re-resolve below
         s->ok = 0; s->headNode = s->chestNode = s->neckNode = 0;
@@ -344,7 +568,30 @@ BOOL FFBoneSolve(uint64_t ent, const float feet[3], FFBoneHit *out) {
     memset(&hit, 0, sizeof(hit));
     int src = 0, keys = 0;
     char hk[40] = { 0 };
-    if (!ffbs_resolve(ent, feet, &hit, &src, &keys, hk)) return NO;
+    if (!ffbs_resolve(ent, feet, &hit, &src, &keys, hk)) {
+        // #175: positions unresolved, but the bone NODES may be perfectly
+        // fine. Cache them anyway and let ffbs_scanBatch work out where the
+        // floats live (2-entity confirmation inside the head-height band).
+        uint64_t helper = ffbs_r64(ent + OFF_PLAYER_BONE_HELPER);
+        uint64_t dict = ffbs_ptr(helper) ? ffbs_r64(helper + OFF_BONE_HELPER_DICT) : 0;
+        if (!ffbs_ptr(dict)) dict = ffbs_r64(ent + OFF_ENTITY_BONE_DICT);
+        FFBoneHit nh;
+        memset(&nh, 0, sizeof(nh));
+        if (ffbs_scanStringDictNodes(dict, &nh) > 0 && nh.headNode) {
+            s->ok = 1;
+            s->source = 1;
+            s->keys = 0;
+            s->headNode = nh.headNode;
+            s->chestNode = nh.chestNode;
+            s->neckNode = nh.neckNode;
+            s->at = now;
+            snprintf(s->headKey, sizeof(s->headKey), "%s", nh.headKey);
+            ffbs_scanBatch(nh.headNode, ent, feet, 24);
+            snprintf(sStatus, sizeof(sStatus),
+                     "bones[1] node-only %s + %s", nh.headKey, sSrcStatus);
+        }
+        return NO;
+    }
 
     s->ok = 1;
     s->source = src;
@@ -368,6 +615,10 @@ void FFBoneInvalidate(uint64_t ent) {
 void FFBoneInvalidateAll(void) {
     memset(sCache, 0, sizeof(sCache));
     snprintf(sStatus, sizeof(sStatus), "bones: cache cleared");
+}
+
+NSString *FFBoneSrcStatus(void) {
+    return [NSString stringWithUTF8String:sSrcStatus];
 }
 
 NSString *FFBoneStatusString(void) {
