@@ -162,6 +162,10 @@ static uint64_t FFESPBoxHash(FFESPFrame *f, NSArray<FFPlayer *> *players) {
 // ============================================================
 // ESP VIEW — single drawRect pass, CGPath based
 // ============================================================
+// #203 — declared here: the draw pass now projects the aim point itself,
+// and the definition lives further down the file.
+CGPoint FFESPProject(FFGameReader *reader, FFVector3 w, CGFloat VW, CGFloat VH);
+
 @interface FFESPView : UIView
 - (void)update_data;
 @end
@@ -176,6 +180,11 @@ static uint64_t FFESPBoxHash(FFESPFrame *f, NSArray<FFPlayer *> *players) {
     uint64_t                 _frontHash;
     uint64_t                 _cfgStamp;
     int                      _paintTick;
+    // #203 — where the aim point sat relative to the body box this frame
+    // (pixels; y negative = the aim point is above the body top).
+    float                    _dotDy;
+    float                    _dotDx;
+    int                      _dotN;
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -298,9 +307,16 @@ static uint64_t FFESPBoxHash(FFESPFrame *f, NSArray<FFPlayer *> *players) {
         // live Head bone + lift). If this dot is not on the head, the
         // bone resolver is not locked yet — it is the one visual that
         // makes "aim lệch đầu" immediately obvious.
-        if (!b.dead && !b.mate) {
-            CGPathAddEllipseInRect(headDot, NULL,
-                CGRectMake(b.x + b.width * 0.5f - 2.f, b.y - 2.f, 4.f, 4.f));
+        if (!b.dead && !b.mate && p) {
+            CGPoint ad = FFESPProject(reader, p.headPos, VW, VH);
+            if (isfinite(ad.x) && isfinite(ad.y)) {
+                CGPathAddEllipseInRect(headDot, NULL,
+                    CGRectMake(ad.x - 2.f, ad.y - 2.f, 4.f, 4.f));
+                // negative = the aim point is ABOVE the body top
+                _dotDy = (float)(ad.y - b.y);
+                _dotDx = (float)(ad.x - (b.x + b.width * 0.5f));
+                _dotN++;
+            }
         }
 
         // health bar (left of box): background ALWAYS (empty bar), fill
@@ -536,8 +552,18 @@ CGPoint FFESPHipProject(FFGameReader *reader, FFVector3 w,
             if (dead) espDead++;
             // #156: scope-compensated projection — the box keeps the
             // size/position it had at hip FOV.
-            CGPoint h = FFESPProject(reader, p.headPos, VW, VH);
+            // #203 — THE BOX IS NO LONGER BUILT FROM THE HEAD POINT.
+            // The yellow "aim point" dot used to be placed at the TOP OF
+            // THE BOX, and the box top WAS the head point, so the dot was
+            // always exactly on the box by construction: a wrong head
+            // height could never show up on screen. The box is now
+            // anchored to the FEET with a fixed 1.62 m standing body
+            // height, and the dot is drawn at the real aim point, so the
+            // dot visibly sits above / below / beside the body when the
+            // resolver is wrong.
             CGPoint f = FFESPProject(reader, p.worldPos, VW, VH);
+            FFVector3 top = p.worldPos; top.y += 1.62f;
+            CGPoint h = FFESPProject(reader, top, VW, VH);
             if (!isfinite(h.x) || !isfinite(h.y) || !isfinite(f.x) || !isfinite(f.y)) {
                 espNonFinite++; continue;
             }
@@ -635,14 +661,16 @@ CGPoint FFESPHipProject(FFGameReader *reader, FFVector3 w,
     if (tNow - sDrawLogAt > 2.0) {
         sDrawLogAt = tNow;
         FFOLog([NSString stringWithFormat:
-            @"espDraw(150): boxes=%lu drawn=%d dead=%d mate=%d kn=%d nFinite=%d oob=%d tiny=%d vp=%d/%d/%d zoom=%.2f tanH=%.2f eye=%.2f bone=%d vpNat=0x%llX vpOff=0x%X scr=(%.0f,%.0f)",
+            @"espDraw(150): boxes=%lu drawn=%d dead=%d mate=%d kn=%d nFinite=%d oob=%d tiny=%d vp=%d/%d/%d zoom=%.2f tanH=%.2f eye=%.2f bone=%d vpNat=0x%llX vpOff=0x%X scr=(%.0f,%.0f) dot=(%.0f,%.0f)px n=%d",
             (unsigned long)_scratch.count, espDrawn, espDead, espMate,
             espProne, espNonFinite, espOob, espTiny,
             [reader vpOK] ? 1 : 0, [reader vpIsStale] ? 1 : 0, [reader projWhy],
             (double)[reader effectiveZoom], (double)[reader tanH],
             (double)[reader camEyeY], [reader camEyeBoneSource] ? 1 : 0,
             (unsigned long long)[reader vpNat], (unsigned int)[reader vpOff],
-            (VW > 1 && VH > 1) ? (VW * 0.5f) : 0.f, (VW > 1 && VH > 1) ? (VH * 0.5f) : 0.f]);
+            (VW > 1 && VH > 1) ? (VW * 0.5f) : 0.f, (VW > 1 && VH > 1) ? (VH * 0.5f) : 0.f,
+            (double)_dotDy, (double)_dotDx, _dotN]);
+        _dotN = 0;
         {   // #157: makes the scope compensation auditable from the log
             float m0 = 0.f, m5 = 0.f;
             BOOL terms = [reader vpFocalRowsR0:&m0 r1:&m5];

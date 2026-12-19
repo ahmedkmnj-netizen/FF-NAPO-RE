@@ -1286,7 +1286,7 @@ static NSData *FFSilentWAVData(void) {
             BOOL st = sAimStuck;
             BOOL co = [reader camEyeBoneSource];
             h([NSString stringWithFormat:
-                @"aim(150) lock: %@ addr=0x%llX tgt=[%.1f,%.1f,%.1f] aimT=[%.1f,%.1f,%.1f] eye=[%.1f,%.1f,%.1f] headBest=[%.1f,%.1f,%.1f] scr=(%.0f,%.0f) dist=%.0fm err=%.1fdeg q=(%.3f,%.3f,%.3f,%.3f) ps=%d f=%d a=%d wrote=%d stuck=%d offScr=%d scoped=%d zoom=%.2f vpOK=%d stale=%d alive=%d self=%d mate=%d far=%d off=%d cone=%d tgtMate=%d tgtKn=%d tgtHeadH=%.2f hOK=%d src=%@ path=%@ foc=%.0f lead=(%.1f,%.1f,%.1f)",
+                @"aim(150) lock: %@ addr=0x%llX tgt=[%.1f,%.1f,%.1f] aimT=[%.1f,%.1f,%.1f] eye=[%.1f,%.1f,%.1f] headBest=[%.1f,%.1f,%.1f] scr=(%.0f,%.0f) dist=%.0fm err=%.1fdeg q=(%.3f,%.3f,%.3f,%.3f) ps=%d f=%d a=%d wrote=%d stuck=%d offScr=%d scoped=%d zoom=%.2f vpOK=%d stale=%d alive=%d self=%d mate=%d far=%d off=%d cone=%d tgtMate=%d tgtKn=%d tgtHeadH=%.2f hH=%.2f hOK=%d src=%@ path=%@ foc=%.0f lead=(%.1f,%.1f,%.1f)",
                 targetName, best ? best.address : 0ULL,
                 best ? best.worldPos.x : 0.f, best ? best.worldPos.y : 0.f, best ? best.worldPos.z : 0.f,
                 tgt.x, tgt.y, tgt.z,
@@ -1300,7 +1300,13 @@ static NSData *FFSilentWAVData(void) {
                 rAlive, rSelf, rMate, rFar, rOff, rCone,
                 (best && best.isTeammate) ? 1 : 0,
                 (best && best.knocked) ? 1 : 0,
-                headH2, (best && best.headBoneOK) ? 1 : 0,
+                headH2,
+                // #203 — the offset ACTUALLY in use this tick (aimPos.y -
+                // feet.y). Together with dot=(dx,dy)px in espDraw this is
+                // the only pair of numbers that says whether the aim point
+                // is on the real head or 30 cm under it.
+                (best ? (best.headPos.y - best.worldPos.y) : 0.f),
+                (best && best.headBoneOK) ? 1 : 0,
                 srcFromCamPose ? @"camPose" : @"headPos",
                 (haveScreen && haveFocal) ? (focalFromVP ? @"S" : @"Sv") : @"A",
                 (double)focalY,

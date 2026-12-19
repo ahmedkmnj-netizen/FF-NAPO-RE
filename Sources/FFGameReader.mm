@@ -5414,7 +5414,17 @@ static int sPoseFreshN = 0, sPoseCarriedN = 0, sPoseLatN = 0;
         kPtr[2] = 0xBB8; kIn[2] = 0x18C;   // dy 1.28
         kPtr[3] = 0xBB8; kIn[3] = 0x1B4;
         kPtr[4] = 0xF18; kIn[4] = 0x04C;   // dy 1.29
-        kN = 5;
+        // #203 — three more pairs were seen ANSWERING in the 20:58 GRAPH
+        // HUNT on a REMOTE body (何琼英><, 5 hits in 105 objects):
+        //   +0xF20 -> obj+0x04C   (-15.91 / -16.32, dy 1.29)
+        //   +0xF18 -> obj+0x18C    and  -> obj+0x1B4  (dy 1.28)
+        // They were only ever found by the one-shot probe; here they are
+        // permanent candidates, so a remote head can be measured on an
+        // ordinary tick instead of only inside aimProbe.
+        kPtr[5] = 0xF20; kIn[5] = 0x04C;   // dy 1.29
+        kPtr[6] = 0xF18; kIn[6] = 0x18C;   // dy 1.28
+        kPtr[7] = 0xF18; kIn[7] = 0x1B4;
+        kN = 8;
     }
     CFAbsoluteTime tNow = CFAbsoluteTimeGetCurrent();
     int slot = -1;
