@@ -219,6 +219,8 @@ static BOOL ffbs_srcPos(uint64_t node, const float feet[3], float out[3]) {
     return YES;
 }
 
+static BOOL ffbs_q_unit(const float q[4]);   // defined with the quat helpers below
+
 // One-shot layout dump — visible in the app log (FFDiagLog). Logs the raw
 // words of the node / its Transform / the first native pointer, then every
 // triplet in a LOOSE body band, which is what pins the layout by hand when
@@ -227,7 +229,10 @@ static void ffbs_probe(uint64_t node, const float feet[3]) {
     if (sProbed) return;
     sProbed = 1;
     uint64_t t1 = ffbs_r64(node + OFF_NODE_TRANSFORM);
-    uint64_t nat = ffbs_ptr(t1) ? ffbs_r64(t1) : 0;
+    // 12:22 log: [node+0x10] is the managed Transform and ITS +0x10 is the
+    // real native Transform — the first probe read +0x00 (the klass) by
+    // mistake, which is why it printed NAT0=klass and reported nothing.
+    uint64_t nat = ffbs_ptr(t1) ? ffbs_r64(t1 + OFF_MANAGED_CACHED_PTR) : 0;
     FFDiagLog(@"boneProbe: N=0x%llX T1=0x%llX NAT0=0x%llX feet=(%.1f,%.1f,%.1f) "
               @"nodeWords=%llX,%llX,%llX,%llX t1Words=%llX,%llX,%llX,%llX",
               (unsigned long long)node, (unsigned long long)t1,
@@ -262,6 +267,43 @@ static void ffbs_probe(uint64_t node, const float feet[3]) {
         }
         if (shown == 0) snprintf(buf + n, sizeof(buf) - n, " (no plausible triplet)");
         FFDiagLog(@"%s", buf);
+    }
+
+    // Parent-pointer census: which slot of the native Transform walks a
+    // short (2…12 link) chain that ends somewhere sane. This is what pins
+    // the parent offset when the automatic compose sweep cannot.
+    if (ffbs_ptr(nat)) {
+        char buf[700];
+        int n = snprintf(buf, sizeof(buf), "boneProbe.chain 0x%llX:",
+                         (unsigned long long)nat);
+        for (unsigned pi = 0; pi < 16 && n < (int)sizeof(buf) - 40; pi++) {
+            int off = pi * 8;
+            uint64_t cur = nat, par = ffbs_r64(nat + (uint64_t)off);
+            if (!ffbs_ptr(par) || par == cur) continue;
+            int len = 1;
+            for (int k = 0; k < 20 && ffbs_ptr(par) && par != cur; k++) {
+                cur = par;
+                par = ffbs_r64(cur + (uint64_t)off);
+                len++;
+            }
+            n += snprintf(buf + n, sizeof(buf) - n, " +%X:len=%d", off, len);
+        }
+        FFDiagLog(@"%s", buf);
+
+        // Rotation census: unit quaternions on the native Transform. One of
+        // these is m_LocalRotation; the compose sweep picks the one that
+        // reproduces the head height.
+        char qb[600];
+        int qn = snprintf(qb, sizeof(qb), "boneProbe.quat 0x%llX:",
+                          (unsigned long long)nat);
+        for (int off = 0x10; off <= 0x100 && qn < (int)sizeof(qb) - 40; off += 4) {
+            float q[4] = { 0, 0, 0, 0 };
+            if (![[FFMemory shared] read:nat + (uint64_t)off to:q size:16]) continue;
+            if (!ffbs_q_unit(q)) continue;
+            qn += snprintf(qb + qn, sizeof(qb) - qn, " +%X=(%.2f,%.2f,%.2f,%.2f)",
+                           off, q[0], q[1], q[2], q[3]);
+        }
+        FFDiagLog(@"%s", qb);
     }
 }
 
@@ -324,6 +366,15 @@ static void ffbs_scanBatch(uint64_t node, uint64_t ent, const float feet[3], int
     }
 }
 
+// ---- #180 (implemented next to the quaternion helpers below) ----------
+// Compose a bone's WORLD position from the native Transform hierarchy,
+// with the (position, rotation, parent) offsets resolved from behaviour.
+static BOOL ffbs_composeTRS(uint64_t boneNat, int posOff, int rotOff,
+                            int parOff, const float feet[3], float out[3]);
+static BOOL ffbs_trsPos(uint64_t node, const float feet[3], float out[3]);
+static void ffbs_composeSweep(uint64_t node, uint64_t ent,
+                              const float feet[3], int budget);
+
 // A node in the game's bone cache is either
 //   ADMNGLOGIDL (managed object, Transform @ +0x10)  — the dump layout
 // or a raw managed Transform. Both are tried; the position has to pass
@@ -334,6 +385,8 @@ static BOOL ffbs_nodePos(uint64_t node, const float feet[3], float out[3]) {
 
     // 0) the layout the resolver latched (1 read, no guessing)
     if (ffbs_srcPos(node, feet, out)) return YES;
+    // 0b) composed from the native parent chain with the latched TRS offsets
+    if (ffbs_trsPos(node, feet, out)) return YES;
 
     uint64_t tr = ffbs_r64(node + OFF_NODE_TRANSFORM);
     if (ffbs_ptr(tr) && FFBoneTransformPos(tr, p) && ffbs_posOK(p, feet, NULL)) {
@@ -360,6 +413,8 @@ static BOOL ffbs_nodePos(uint64_t node, const float feet[3], float out[3]) {
 
     // ---- 4) resolve the layout from behaviour (see the #175/#178 block) --
     ffbs_scanBatch(node, sCurEnt, feet, 24);
+    // ---- 5) or compose it from the native hierarchy (#180) --------------
+    ffbs_composeSweep(node, sCurEnt, feet, 6);
     return NO;
 }
 
@@ -595,6 +650,11 @@ BOOL FFBoneSolve(uint64_t ent, const float feet[3], FFBoneHit *out) {
                 ffbs_sweepName(sSrc.idx, nm);
                 snprintf(sStatus, sizeof(sStatus), "bones[%d] %s via %s",
                          s->source, s->headKey, nm);
+            } else if (sTrs.latched) {
+                snprintf(sStatus, sizeof(sStatus),
+                         "bones[%d] %s composed pos=0x%X rot=0x%X par=0x%X",
+                         s->source, s->headKey, sTrs.posOff, sTrs.rotOff,
+                         sTrs.parOff);
             }
             if (s->chestNode && ffbs_nodePos(s->chestNode, feet, p)) {
                 memcpy(out->chest, p, sizeof(p));
@@ -678,6 +738,7 @@ void FFBoneInvalidateAll(void) {
     // one-shot probe so the next match re-documents the node if it is still
     // unresolved.
     if (!sSrc.latched) sProbed = 0;
+    if (!sTrs.latched) { sTrs.cursor = 0; sTrs.exhausted = 0; sTrs.nCand = 0; }
 }
 
 NSString *FFBoneSrcStatus(void) {
@@ -775,6 +836,185 @@ static uint64_t ffbs_native(uint64_t managedTr) {
     if (!ffbs_ptr(managedTr)) return 0;
     uint64_t n = ffbs_r64(managedTr + OFF_MANAGED_CACHED_PTR);
     return ffbs_ptr(n) ? n : 0;
+}
+
+// ============================================================
+// #180 — COMPOSE THE BONE FROM THE NATIVE HIERARCHY
+// ============================================================
+// The 12:22 boneProbe settled the missing link:
+//
+//   boneProbe: N=0x1417D73C0 T1=0x14177A040 NAT0=0x1220D3220
+//   nodeWords=12907EA30,0,14177A040,14187B240      (klass, 0, Transform, List)
+//   t1Words  =1220D3220,0,2893201B0,0              (klass, 0, NATIVE, 0)
+//
+// So [node+0x10] IS a managed Transform and its m_CachedPtr@+0x10 IS a real
+// native Transform (0x28…) — it was never zero. What is zero is
+// Entity+0x58 (`chase#1: tr=0x0`), the root transform the old composer
+// insisted on, so the composer was gated off for every remote entity and
+// every bone fell back to `worldPos + 1.62 m`.
+//
+// A native Unity Transform stores LOCAL position + rotation and a PARENT
+// pointer, so the world position is the chain sum — and the chain sum is
+// what this does. The three offsets are RESOLVED, not assumed: every
+// (pos, rot, parent) combination is scored by the same head-height oracle
+// and latched only when it holds on TWO different entities.
+//
+// Cost while unresolved: 6 combinations per call (~15 reads each), a few
+// seconds in total. Once latched: one chain walk per bone per frame.
+// ============================================================
+
+static const int kTrsPosCand[] = { 0x40, 0x38, 0x48, 0x50, 0x58, 0x60, 0x30, 0x90 };
+static const int kTrsRotCand[] = { 0x00, 0x30, 0x38, 0x40, 0x48, 0x50, 0x20, 0x60 };
+static const int kTrsParCand[] = { 0x28, 0x20, 0x30, 0x18, 0x38, 0x48, 0x50 };
+#define FFTRS_NPOS ((int)(sizeof(kTrsPosCand) / sizeof(kTrsPosCand[0])))
+#define FFTRS_NROT ((int)(sizeof(kTrsRotCand) / sizeof(kTrsRotCand[0])))
+#define FFTRS_NPAR ((int)(sizeof(kTrsParCand) / sizeof(kTrsParCand[0])))
+#define FFTRS_LEN  (FFTRS_NPOS * FFTRS_NROT * FFTRS_NPAR)
+
+typedef struct { int idx; uint64_t ent; } FFTrsCand;
+typedef struct {
+    int   latched;
+    int   posOff, rotOff, parOff;
+    int   cursor;
+    int   exhausted;
+    FFTrsCand cand[8];
+    int   nCand;
+} FFTrsSrcT;
+static FFTrsSrcT sTrs;
+
+static void ffbs_trsDecode(int idx, int *p, int *r, int *pa) {
+    if (p)  *p  = kTrsPosCand[(idx / (FFTRS_NROT * FFTRS_NPAR)) % FFTRS_NPOS];
+    if (r)  *r  = kTrsRotCand[(idx / FFTRS_NPAR) % FFTRS_NROT];
+    if (pa) *pa = kTrsParCand[idx % FFTRS_NPAR];
+}
+
+// Walk the chain and compose. `rotOff == 0` means "ignore rotations" — a
+// deliberate candidate: an avatar's bone offsets are dominated by the
+// vertical spine, so even an unrotated sum lands inside the head band, and
+// that keeps the resolver honest when the rotation slot cannot be read.
+static BOOL ffbs_composeTRS(uint64_t boneNat, int posOff, int rotOff,
+                            int parOff, const float feet[3], float out[3]) {
+    if (!ffbs_ptr(boneNat) || !feet || !out || !posOff || !parOff) return NO;
+    uint64_t chain[28];
+    int n = 0;
+    uint64_t cur = boneNat;
+    for (int i = 0; i < 28; i++) {
+        if (!ffbs_ptr(cur)) break;
+        chain[n++] = cur;
+        uint64_t par = ffbs_r64(cur + (uint64_t)parOff);
+        if (!ffbs_ptr(par) || par == cur) break;
+        cur = par;
+    }
+    if (n < 2) return NO;                     // a single node says nothing
+    // A chain longer than ~20 links is not an avatar bone chain: the parent
+    // offset is wrong and is reading some other pointer field.
+    if (n > 20) return NO;
+
+    float pos[3] = { feet[0], feet[1], feet[2] };
+    float rot[4] = { 0.f, 0.f, 0.f, 1.f };
+    for (int i = n - 1; i >= 0; i--) {
+        float lp[3] = { 0, 0, 0 };
+        if (![[FFMemory shared] read:chain[i] + (uint64_t)posOff to:lp size:12]) return NO;
+        if (!isfinite(lp[0]) || !isfinite(lp[1]) || !isfinite(lp[2])) return NO;
+        float mag = sqrtf(lp[0] * lp[0] + lp[1] * lp[1] + lp[2] * lp[2]);
+        if (mag > 40.f) return NO;
+        // The top node of a real chain is either the armature root (local
+        // position ≈ 0, the entity is placed by its own transform) or the
+        // avatar root, whose "local" position IS the world position we
+        // already have in `feet`. Adding that would double it, so the top
+        // node is used as the anchor and its own offset is skipped.
+        if (i == n - 1 && mag > 5.f) continue;
+        if (rotOff) {
+            float lq[4] = { 0, 0, 0, 1 };
+            if (![[FFMemory shared] read:chain[i] + (uint64_t)rotOff to:lq size:16]) return NO;
+            if (!ffbs_q_unit(lq)) return NO;
+            float rl[3];
+            ffbs_qrot(rot, lp, rl);
+            pos[0] += rl[0]; pos[1] += rl[1]; pos[2] += rl[2];
+            float nr[4];
+            ffbs_qmul(rot, lq, nr);
+            memcpy(rot, nr, sizeof(rot));
+        } else {
+            pos[0] += lp[0]; pos[1] += lp[1]; pos[2] += lp[2];
+        }
+    }
+    out[0] = pos[0]; out[1] = pos[1]; out[2] = pos[2];
+    return YES;
+}
+
+// The bone's native Transform, from the node we already resolved.
+static uint64_t ffbs_nodeNative(uint64_t node) {
+    uint64_t t1 = ffbs_r64(node + OFF_NODE_TRANSFORM);
+    return ffbs_native(t1);
+}
+
+static BOOL ffbs_trsPos(uint64_t node, const float feet[3], float out[3]) {
+    if (!sTrs.latched) return NO;
+    uint64_t nat = ffbs_nodeNative(node);
+    if (!nat) return NO;
+    float p[3] = { 0, 0, 0 };
+    if (!ffbs_composeTRS(nat, sTrs.posOff, sTrs.rotOff, sTrs.parOff, feet, p)) return NO;
+    if (!ffbs_headBand(p, feet)) return NO;
+    out[0] = p[0]; out[1] = p[1]; out[2] = p[2];
+    return YES;
+}
+
+static void ffbs_composeSweep(uint64_t node, uint64_t ent,
+                              const float feet[3], int budget) {
+    if (sTrs.latched || !ent || !budget) return;
+    uint64_t nat = ffbs_nodeNative(node);
+    if (!nat) return;
+
+    // (1) a combination recorded on another entity gets tested on THIS one
+    for (int i = 0; i < sTrs.nCand; i++) {
+        FFTrsCand *c = &sTrs.cand[i];
+        if (c->ent == ent) continue;
+        int p = 0, r = 0, pa = 0;
+        ffbs_trsDecode(c->idx, &p, &r, &pa);
+        float v[3] = { 0, 0, 0 };
+        if (ffbs_composeTRS(nat, p, r, pa, feet, v) && ffbs_headBand(v, feet)) {
+            sTrs.latched = 1;
+            sTrs.posOff = p; sTrs.rotOff = r; sTrs.parOff = pa;
+            FFDiagLog(@"bones: NATIVE TRS LATCHED pos=0x%X rot=0x%X parent=0x%X "
+                      @"— head is composed from the real bone chain "
+                      @"(%.2f m above feet)", p, r, pa, v[1] - feet[1]);
+            return;
+        }
+    }
+
+    // (2) sweep the combination space
+    int tries = 0;
+    while (tries < budget && sTrs.cursor < FFTRS_LEN) {
+        int idx = sTrs.cursor++;
+        int p = 0, r = 0, pa = 0;
+        ffbs_trsDecode(idx, &p, &r, &pa);
+        float v[3] = { 0, 0, 0 };
+        if (!ffbs_composeTRS(nat, p, r, pa, feet, v)) continue;
+        tries++;
+        if (!ffbs_headBand(v, feet)) continue;
+        BOOL dup = NO;
+        for (int i = 0; i < sTrs.nCand; i++)
+            if (sTrs.cand[i].idx == idx && sTrs.cand[i].ent == ent) dup = YES;
+        if (!dup && sTrs.nCand < 8) {
+            sTrs.cand[sTrs.nCand].idx = idx;
+            sTrs.cand[sTrs.nCand].ent = ent;
+            sTrs.nCand++;
+        }
+    }
+    if (sTrs.cursor >= FFTRS_LEN && !sTrs.exhausted) {
+        sTrs.exhausted = 1;
+        int p = 0, r = 0, pa = 0;
+        FFDiagLog(@"bones: native TRS sweep finished (%d combinations, %d in the "
+                  @"head band) — waiting for a second entity to confirm",
+                  FFTRS_LEN, sTrs.nCand);
+        if (sTrs.nCand > 0) {
+            ffbs_trsDecode(sTrs.cand[0].idx, &p, &r, &pa);
+            FFDiagLog(@"bones: best TRS candidate pos=0x%X rot=0x%X parent=0x%X",
+                      p, r, pa);
+        } else {
+            ffbs_probe(node, feet);      // nothing passed — document the node
+        }
+    }
 }
 
 // Walk parent pointers from `native` until the chain ends; returns the

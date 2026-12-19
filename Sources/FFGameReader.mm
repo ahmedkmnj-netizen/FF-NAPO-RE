@@ -2586,13 +2586,34 @@ static BOOL FFVPish(const float *m) {
 - (BOOL)viewForward:(float *)out {
     if (!out) return NO;
     if (!_vpOK || _vpStale) return NO;
-    // Row 3 of a view-projection matrix is the view-space BACKWARD
-    // vector (the code's FFVPish check verifies it is unit-length), so
-    // the world look direction is its negation.
-    float fx = -_vpCur[3], fy = -_vpCur[7], fz = -_vpCur[11];
+    // #181 — 12:22 log, every single sample:
+    //   aimChk: wrote=(-73.5,5.1) readback=(-73.5,5.1) cam=(105.3,5.2) dView=178.8
+    //   aimChk: wrote=(-149.8,-8.2) readback=(...)     cam=(30.2,-7.8) dView=180.0
+    // A constant 180.0 is not a tracking error, it is a SIGN ERROR here.
+    //
+    // Unity stores Matrix4x4 column-major, so _vpCur[3]/[7]/[11] is the m3x
+    // triplet of the w-row of P·V. For the standard projection that row is
+    // (0,0,-1,0), hence row3(P·V) = -(row2(V)) = +cameraForward. The old
+    // code NEGATED it and therefore returned the camera's BACKWARD vector —
+    // which is exactly why the aim quat (verified against the target
+    // geometry) and this reader disagreed by 180° on every sample, and why
+    // camRotTick rejected every real yaw field here ("keepYaw=0 … rescan").
+    float fx = _vpCur[3], fy = _vpCur[7], fz = _vpCur[11];
     float l = sqrtf(fx * fx + fy * fy + fz * fz);
     if (!(l > 1e-3f) || !isfinite(l)) return NO;
-    out[0] = fx / l; out[1] = fy / l; out[2] = fz / l;
+    fx /= l; fy /= l; fz /= l;
+    // Sign is settled by the camera POSE quaternion when it is live: two
+    // independent sources must not disagree by more than 90°.
+    if (_camPoseOK) {
+        float q0 = _camQ[0], q1 = _camQ[1], q2 = _camQ[2], q3 = _camQ[3];
+        float pf[3] = { 2.f * (q3 * q1 + q0 * q2),
+                        2.f * (q1 * q2 - q3 * q0),
+                        1.f - 2.f * (q0 * q0 + q1 * q1) };
+        if (fx * pf[0] + fy * pf[1] + fz * pf[2] < 0.f) {
+            fx = -fx; fy = -fy; fz = -fz;
+        }
+    }
+    out[0] = fx; out[1] = fy; out[2] = fz;
     return YES;
 }
 
