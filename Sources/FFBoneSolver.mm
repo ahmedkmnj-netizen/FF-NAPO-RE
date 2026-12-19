@@ -376,7 +376,7 @@ static void ffbs_scanBatch(uint64_t node, uint64_t ent, const float feet[3], int
         FFDiagLog(@"bones: layout sweep finished (%d reads deep, %d candidates) "
                   @"— head stays on the %.2f m fallback until a candidate is "
                   @"confirmed on a second entity",
-                  FFBS_SWEEP_LEN, sSrc.nCand, 1.62);
+                  FFBS_SWEEP_LEN, sSrc.nCand, (double)HH_STANDING);
         ffbs_probe(node, feet, NO);
     }
 }
