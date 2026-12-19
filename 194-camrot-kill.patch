@@ -1,0 +1,116 @@
+From ffc3b857efdefb54e1fcf77281964bb7e60ffbe6 Mon Sep 17 00:00:00 2001
+From: dev <dev@local>
+Date: Sat, 19 Dec 2026 09:51:33 +0000
+Subject: [PATCH] #194: kill the camRot sweep/write (0x7F8 write = the
+ SIGSEGV), HH_STANDING 1.62->1.34
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The crash is ours and it is now provable. The .ips fault address
+0xbe0f5c293f24718c is not an address: split into 32-bit halves it is
+two floats, 0.642358 and -0.140000 (a yaw/pitch pair in radians) — the
+game read the bytes the camRot probe had written at Player+0x7F8 as a
+pointer and dereferenced them. The probe's 21.8 deg 'view move' was a
+false positive: corrupting a live pointer also breaks the frame.
+
+- camRotTick: hard return, one-time log
+- camRotReady: always NO
+- camRotDriveYaw:pitch:: never writes
+- HH_STANDING 1.62 -> 1.34 (every measured standing head since #190)
+---
+ Sources/FFGameReader.mm | 43 ++++++++++++++++++++++++++++++++++++++++-
+ Sources/FFOffsets.h     |  9 ++++++++-
+ 2 files changed, 50 insertions(+), 2 deletions(-)
+
+diff --git a/Sources/FFGameReader.mm b/Sources/FFGameReader.mm
+index 15d718a..fad8fdc 100644
+--- a/Sources/FFGameReader.mm
++++ b/Sources/FFGameReader.mm
+@@ -3614,7 +3614,7 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
+     return YES;
+ }
+ 
+-- (BOOL)camRotReady { return sCamRotVer == 2; }   // 2 = probe write confirmed
++- (BOOL)camRotReady { return NO; }   // #194: disabled — see camRotTick
+ - (uint64_t)camYawOffResolved { return sCamYawOff; }
+ - (uint64_t)camPitchOffResolved { return sCamPitchOff; }
+ 
+@@ -3657,6 +3657,42 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
+ }
+ 
+ - (void)camRotTick {
++    // ================================================================
++    // #194 — DEAD STOP. This hunt wrote float yaw/pitch pairs into
++    // Player+0x7F8 and CRASHED THE GAME. Proof from the .ips the user
++    // captured at 16:47:52 (incident 5F803E93…):
++    //
++    //   EXC_BAD_ACCESS  SIGSEGV  KERN_INVALID_ADDRESS at 0xbe0f5c293f24718c
++    //   faulting thread: com.apple.main-thread
++    //   UnityFramework → QuartzCore CA::DisplayLink::dispatch_items
++    //   vmRegionInfo: "0xbe0f5c293f24718c is not in any region"
++    //
++    // Split that "address" into its two 32-bit halves and it is not an
++    // address at all — it is two floats:
++    //   0x3f24718c =  0.642358   (+36.8°)
++    //   0xbe0f5c29 = -0.140000   ( -8.0°)
++    // i.e. exactly a yaw/pitch pair in radians. The game read those 8
++    // bytes at Player+0x7F8, treated them as a POINTER and dereferenced
++    // it. One second earlier this hunt had "confirmed" that field:
++    //
++    //   camRot OK(probe): obj=0x140C81000 yawOff=0x7F8 rad sign=-1
++    //            — probe moved the view 21.8 deg
++    //   aim: camLoop active=1 (off=0x7F8/0x0)
++    //
++    // The probe was lying: writing garbage into a live pointer also
++    // "moves the view" (it breaks the frame). A write-probe cannot tell
++    // "I found the yaw field" from "I just corrupted the player object".
++    // The aim quat channel (Player+0x1C94) has been proven correct for
++    // dozens of builds — this legacy sweep adds nothing but risk, so it
++    // is now permanently off, not "retired for this session".
++    static int sCamOffLogged = 0;
++    if (!sCamOffLogged) {
++        sCamOffLogged = 1;
++        [self log:@"camRot: DISABLED for good — the 0x7F8 write crashed the "
++                  @"game (SIGSEGV on a float pair read as a pointer); the aim "
++                  @"quat at Player+0x1C94 is the only rotation channel"];
++    }
++    return;
+     if (sCamHuntRetired) return;
+     // #163: yaw-only is NOT the finish line. The old top-level
+     // `if (sCamRotVer == 2) return;` froze the resolver the moment a
+@@ -4170,6 +4206,11 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
+ // drive the camera (radians in; mode/sign handled here). This is the channel
+ // the game itself reads when it builds the shot, so the shot follows.
+ - (BOOL)camRotDriveYaw:(float)yawRad pitch:(float)pitchRad {
++    // #194 — NEVER WRITE. This is the call that put floats over the
++    // pointer at Player+0x7F8 and killed the process (see camRotTick).
++    // The aim quat write (Player+0x1C94) is the only rotation channel
++    // the cheat is allowed to touch from now on.
++    return NO;
+     if (!sCamRotVer || !sCamRotObj) return NO;
+     FFMemory *mem = [FFMemory shared];
+     BOOL any = NO;
+diff --git a/Sources/FFOffsets.h b/Sources/FFOffsets.h
+index bc13420..30e2865 100644
+--- a/Sources/FFOffsets.h
++++ b/Sources/FFOffsets.h
+@@ -288,7 +288,14 @@
+ 
+ // --- Stance-dependent stand-in head heights (metres above the feet) ---
+ // ONLY used when no bone can be read. The bone wins whenever it exists.
+-#define HH_STANDING                     1.62f
++//
++// #194 — 1.62 was a guess and it was 28 cm too high. Since #190 the real
++// head is readable and every standing measurement lands on 1.34:
++//   Tougn1M1 1.34 / Nam673x55 1.39 1.41 1.43 1.44 / Dipp… 1.10 (crouch)
++//   ☛☛☛☛☚ 0.80 (prone)   refĩnacasino 1.38   ꧁༺TrưởℕᎶ 1.28
++// Those numbers ARE eye height on this build's rigs, so the fallback now
++// matches what the game actually does instead of aiming over helmets.
++#define HH_STANDING                     1.34f
+ #define HH_CROUCHING                    1.10f
+ #define HH_CREEPING                     0.75f
+ #define HH_SITTING                      0.95f
+-- 
+2.47.3
+
