@@ -363,9 +363,18 @@ static BOOL FFNameFake(NSString *s) {
         // 0x13C8 is IsKnockedDownBleed (bleeding out), NOT "prone". The
         // stance comes from the physx pose enum.
         {
-            int32_t pose = -1;
+            // #196 — THE STANCE BUG. The raw field (OFF_PLAYER_POSE) reads
+            // 0 for EVERY remote avatar in this build, and 0 is a VALID
+            // pose (STANDING) — so this 2 Hz rescan was silently resetting
+            // the shadow-derived crouch/prone/knockdown stance back to
+            // "standing" twice every second. Result: `tgtHeadH` pinned to
+            // the standing constant and the crosshair sat 20–90 cm above a
+            // crawling or crouching enemy. `poseFor:` already knows the
+            // truth (PlayerNetwork.m_ShadowState@0x2908 → pose@+0x80), so
+            // ask it instead of reading the dead field by hand.
+            int pose = -1;
             if (player > 0x100000000ULL && player < 0x800000000ULL)
-                pose = (int32_t)FFRead32(player + OFF_PLAYER_POSE);
+                pose = [[FFGameReader shared] poseFor:player];
             p.pose = FFBonePoseValid(pose) ? pose : -1;
             // 2026-12-18: the pose enum reads 0 (STANDING) for every
             // remote avatar in this build, so the MEASURED stance from the

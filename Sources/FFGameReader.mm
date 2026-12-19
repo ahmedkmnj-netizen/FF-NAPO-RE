@@ -5428,15 +5428,30 @@ void FFDeathLatchClearAll(void) {
         got = (FFVector3){ v[0], v[1], v[2] };
         ok = YES;
     }
-    // #193 — one LEARN for a body whose known pointers are all NULL.
+    // #193/#196 — one LEARN for a body whose known pointers are all NULL,
+    // and now EVERY attempt reports itself. The 19:14 device log ran a full
+    // session with `why=1` on every remote body and produced ZERO "LEARNED"
+    // lines — and a silent learn is indistinguishable from a learn that
+    // never ran, so we could not tell whether the walk was wrong or absent.
+    // Range widened to +0x100..+0x2FFF (the local player's live head object
+    // hangs off +0x710 / +0xBB8 / +0xF18, all inside that window; a remote's
+    // may sit higher) with a cap on how many objects we probe, so one
+    // attempt can never stall the render tick.
     if (!ok && missWhy == 1) {
         static CFAbsoluteTime sLearnAt = 0;
+        static int sLearnTries = 0, sLearnHits = 0, sMapDumps = 0;
+        void (^hl0)(NSString *) = self.logHandler;
         if (tNow - sLearnAt > 2.0) {
             sLearnAt = tNow;
-            for (int off = 0x100; off + 8 <= 0x1000; off += 8) {
+            sLearnTries++;
+            int ptrN = 0, probed = 0, hitOff = 0, hitIn = 0;
+            for (int off = 0x100; off + 8 <= 0x3000 && !ok; off += 8) {
                 uint64_t obj = 0;
                 if (![mem read:entity + (uint64_t)off to:&obj size:8]) continue;
                 if (obj < 0x100000000ULL || obj > 0x800000000ULL) continue;
+                ptrN++;
+                if (probed >= 240) continue;
+                probed++;
                 uint8_t buf[0x200];
                 memset(buf, 0, sizeof(buf));
                 if (![mem read:obj to:buf size:sizeof(buf)]) continue;
@@ -5452,17 +5467,51 @@ void FFDeathLatchClearAll(void) {
                     if (dx * dx + dz * dz > 0.60f * 0.60f) continue;
                     got = (FFVector3){ a, b, c2 };
                     ok = YES;
+                    hitOff = off; hitIn = o;
                     if (kN < 12) { kPtr[kN] = off; kIn[kN] = o; kN++; }
-                    void (^hl)(NSString *) = self.logHandler;
-                    if (hl) hl([NSString stringWithFormat:
-                        @"posePos: LEARNED entity+0x%X +0x%X for e=0x%llX "
-                        @"dy=%.2f lat=%.2f (known pairs now %d)",
-                        off, o, (unsigned long long)entity,
-                        (double)dy, (double)sqrtf(dx * dx + dz * dz), kN]);
                     break;
                 }
-                if (ok) break;
             }
+            if (ok) {
+                sLearnHits++;
+                if (hl0) hl0([NSString stringWithFormat:
+                    @"posePos: LEARNED entity+0x%X +0x%X for e=0x%llX dy=%.2f "
+                    @"lat=%.2f (%d ptr / %d probed, known pairs now %d, hits=%d)",
+                    hitOff, hitIn, (unsigned long long)entity,
+                    (double)(got.y - feet.y),
+                    (double)sqrtf((got.x - feet.x) * (got.x - feet.x) +
+                                  (got.z - feet.z) * (got.z - feet.z)),
+                    ptrN, probed, kN, sLearnHits]);
+            } else if (sLearnTries <= 3 || (sLearnTries % 8) == 0) {
+                if (hl0) hl0([NSString stringWithFormat:
+                    @"posePos: LEARN try #%d e=0x%llX feet=(%.1f,%.1f,%.1f) — "
+                    @"%d pointer(s) in +0x100..+0x2FFF, %d probed, NO head "
+                    @"triplet in band (1.00..2.10 m / 0.60 m lat); hits=%d",
+                    sLearnTries, (unsigned long long)entity,
+                    (double)feet.x, (double)feet.y, (double)feet.z,
+                    ptrN, probed, sLearnHits]);
+            }
+        }
+        // #196 PMAP — a one-off map of which 8-byte slots in the entity hold
+        // a plausible pointer. The LOCAL player answers at +0x710/+0xBB8/
+        // +0xF18; printing the SAME map for up to 4 bodies makes the diff
+        // that finds a remote body's head object visible in a single log,
+        // instead of another round of guessing.
+        if (sMapDumps < 4) {
+            sMapDumps++;
+            NSMutableString *ms = [NSMutableString string];
+            int n = 0;
+            for (int off = 0x100; off + 8 <= 0x2000 && n < 20; off += 8) {
+                uint64_t obj = 0;
+                if (![mem read:entity + (uint64_t)off to:&obj size:8]) continue;
+                if (obj < 0x100000000ULL || obj > 0x800000000ULL) continue;
+                [ms appendFormat:@"+0x%X->0x%llX ", off, (unsigned long long)obj];
+                n++;
+            }
+            if (hl0) hl0([NSString stringWithFormat:
+                @"posePos: PMAP e=0x%llX local=%d n=%d [%@]",
+                (unsigned long long)entity,
+                (entity == _localPlayer) ? 1 : 0, n, ms]);
         }
     }
     if (ok) {
