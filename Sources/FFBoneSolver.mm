@@ -366,6 +366,18 @@ static void ffbs_scanBatch(uint64_t node, uint64_t ent, const float feet[3], int
     }
 }
 
+// ---- #180 state (functions live next to the quaternion helpers below) --
+typedef struct { int idx; uint64_t ent; } FFTrsCand;
+typedef struct {
+    int   latched;
+    int   posOff, rotOff, parOff;
+    int   cursor;
+    int   exhausted;
+    FFTrsCand cand[8];
+    int   nCand;
+} FFTrsSrcT;
+static FFTrsSrcT sTrs;
+
 // ---- #180 (implemented next to the quaternion helpers below) ----------
 // Compose a bone's WORLD position from the native Transform hierarchy,
 // with the (position, rotation, parent) offsets resolved from behaviour.
@@ -870,17 +882,6 @@ static const int kTrsParCand[] = { 0x28, 0x20, 0x30, 0x18, 0x38, 0x48, 0x50 };
 #define FFTRS_NROT ((int)(sizeof(kTrsRotCand) / sizeof(kTrsRotCand[0])))
 #define FFTRS_NPAR ((int)(sizeof(kTrsParCand) / sizeof(kTrsParCand[0])))
 #define FFTRS_LEN  (FFTRS_NPOS * FFTRS_NROT * FFTRS_NPAR)
-
-typedef struct { int idx; uint64_t ent; } FFTrsCand;
-typedef struct {
-    int   latched;
-    int   posOff, rotOff, parOff;
-    int   cursor;
-    int   exhausted;
-    FFTrsCand cand[8];
-    int   nCand;
-} FFTrsSrcT;
-static FFTrsSrcT sTrs;
 
 static void ffbs_trsDecode(int idx, int *p, int *r, int *pa) {
     if (p)  *p  = kTrsPosCand[(idx / (FFTRS_NROT * FFTRS_NPAR)) % FFTRS_NPOS];
