@@ -120,6 +120,15 @@ float FFPlayerChestHeight(FFPlayer *p);
 // nodes (falls back to the stance-aware constant when the skeleton is
 // not readable). Returns YES when the head came from a real bone.
 - (BOOL)refreshHeadFor:(FFPlayer *)p;
+
+// #204 — DEDICATED 60 Hz HEAD TRACKER for the locked target.
+// Runs once per aim tick (not once per pose-refresh window), keeps a
+// 1.6 s ring of that body's FEET and a measured head-minus-feet offset,
+// and returns a head that is attached to the body's own column.
+- (BOOL)ffHeadTrackTick:(FFPlayer *)p outHead:(FFVector3 *)head
+                outVel:(FFVector3 *)vel outLagS:(float *)lagS;
+- (void)ffHeadTrackReset;
+- (int)ffHeadTrackStat:(float *)freshPct outLagMs:(float *)lagMs;
 // JKLBHBEFFAI physx pose (-1 = unknown this frame).
 - (int)poseFor:(uint64_t)player;
 // One-shot: dump every bone key of the local/selected entity (lets the

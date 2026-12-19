@@ -249,6 +249,13 @@ static NSData *FFSilentWAVData(void) {
     @autoreleasepool {
         FFGameReader *reader = [FFGameReader shared];
         NSArray<FFPlayer *> *players = [FFGame shared].players;
+        // #204 — the 60 Hz head tracker's output for THIS tick (declared at
+        // method scope so the lead block below can use the measured feet
+        // velocity instead of an EMA over the jumping aim point).
+        float sTrkVel[3] = {0.f, 0.f, 0.f};
+        BOOL  sTrkHave = NO;
+        float sTrkLag = 0.f;
+        static uint64_t sPrimeAddr = 0;   // #204: body whose head ring stays warm
         if (players.count == 0) return;
 
         FFPlayer *lp = [reader localPlayer];
@@ -258,6 +265,24 @@ static NSData *FFSilentWAVData(void) {
         // #161: keep resolving / driving the camera yaw+pitch — the channel
         // the game itself reads when it builds a shot.
         [reader camRotTick];
+
+        // #204 — keep the 60 Hz head ring WARM for the body we aimed at
+        // last, even between bursts. The tracker needs ~1.6 s of that
+        // body's feet before it can resolve a lagging head chain (a
+        // read that answers where the enemy stood a second ago is only
+        // usable if we still have that second of feet). Without this the
+        // first burst after every pause would run on an empty ring and
+        // fall back to the pose table — exactly the hOK=0 lines in the
+        // 21:06 log.
+        if (sPrimeAddr) {
+            for (FFPlayer *pp in players) {
+                if (pp.address != sPrimeAddr) continue;
+                FFVector3 ph = {0.f, 0.f, 0.f}, pv = {0.f, 0.f, 0.f};
+                float pl = 0.f;
+                [reader ffHeadTrackTick:pp outHead:&ph outVel:&pv outLagS:&pl];
+                break;
+            }
+        }
 
         // ---- engagement ------------------------------------------------
         // #143: aimbot engages ONLY while SHOOTING — the fire signal
@@ -548,11 +573,45 @@ static NSData *FFSilentWAVData(void) {
                     sTgtGP = wp; sTgtGAt = nowT; sTgtGEnt = t.address;
                 }
                 t.worldPos = wp;
-                // live skeleton first (jump/crouch/prone), pose table after
-                if (![reader refreshHeadFor:t]) {
-                    float hh = FFPlayerHeadHeight(t);
-                    t.headPos = (FFVector3){wp.x, wp.y + hh, wp.z};
-                    t.chestPos = (FFVector3){wp.x, wp.y + FFPlayerChestHeight(t), wp.z};
+                // ============================================================
+                // #204 — HEAD POSITION CHECKED AT 60 Hz, ON ITS OWN PATH.
+                // ============================================================
+                // The tracker (FFGameReader ffHeadTrackTick:) keeps this
+                // body's last 1.6 s of FEET plus the measured
+                // head-minus-feet offset. It reads the same proven chains,
+                // but instead of rejecting a point that is metres from the
+                // current feet it asks WHICH FEET SAMPLE the point belongs
+                // to — the 21:07 log showed the rejected +0x710 answer was
+                // exactly where `k14chandimn` had been one second earlier
+                // (dy=1.34, lat=8.27 → feet at 21:07:25 were (13.2,9.2,26.2)).
+                // A late read of the RIGHT head now yields a usable offset
+                // instead of another tick of `feet + 1.34`.
+                //
+                // `aim(150) lock … hOK=0` on 61 % of aim ticks is what the
+                // user experiences as "aim không gắn vào đầu". This makes
+                // hOK=1 the normal case, at aim rate.
+                {
+                    FFVector3 th = {0.f, 0.f, 0.f}, tv = {0.f, 0.f, 0.f};
+                    float tlag = 0.f;
+                    if ([reader ffHeadTrackTick:t outHead:&th outVel:&tv outLagS:&tlag]) {
+                        t.headPos    = th;
+                        t.headHeight = th.y - wp.y;
+                        t.headBoneOK = YES;         // measured, not a table row
+                        t.stanceDown = (t.headHeight < 1.15f) ? YES : NO;
+                        t.chestPos   = (FFVector3){
+                            wp.x + (th.x - wp.x) * 0.72f,
+                            wp.y + (th.y - wp.y) * 0.72f,
+                            wp.z + (th.z - wp.z) * 0.72f };
+                        sTrkVel[0] = tv.x; sTrkVel[1] = tv.y; sTrkVel[2] = tv.z;
+                        sTrkHave = YES; sTrkLag = tlag;
+                        sPrimeAddr = t.address;
+                    } else if (![reader refreshHeadFor:t]) {
+                        // last resort only: every chain failed AND the body
+                        // had no measured offset in the last 0.6 s
+                        float hh = FFPlayerHeadHeight(t);
+                        t.headPos = (FFVector3){wp.x, wp.y + hh, wp.z};
+                        t.chestPos = (FFVector3){wp.x, wp.y + FFPlayerChestHeight(t), wp.z};
+                    }
                 }
             }
             // #200 — ask the READER what it can actually see about the
@@ -561,6 +620,18 @@ static NSData *FFSilentWAVData(void) {
             // 1 line / 2 s answers "is the aim locking the real head".
             if (nowT - sHeadLogAt > 2.0) {
                 sHeadLogAt = nowT;
+                {   // #204 — is the 60 Hz head check actually producing a
+                    // measured point? fresh% = reads that matched the body's
+                    // own feet ring; lag = how far behind the head chain is.
+                    float fp = 0.f, lm = 0.f;
+                    int carried = [reader ffHeadTrackStat:&fp outLagMs:&lm];
+                    void (^ht)(NSString *) = reader.logHandler;
+                    if (ht) ht([NSString stringWithFormat:
+                        @"headTrk(204): fresh=%.0f%% carried=%d lag=%.0fms "
+                        @"ring=96@60Hz target=%@",
+                        (double)fp, carried, (double)lm,
+                        t.name.length ? t.name : @"?"]);
+                }
                 void (^hh)(NSString *) = reader.logHandler;
                 if (hh) hh([NSString stringWithFormat:
                     @"aimHead: %@ wp=(%.1f,%.1f,%.1f) head=(%.1f,%.1f,%.1f) tgt=%d kn=%d",
@@ -650,6 +721,19 @@ static NSData *FFSilentWAVData(void) {
                 }
             } else {
                 sLeadVel[0] = sLeadVel[1] = sLeadVel[2] = 0.f;
+            }
+            // #204: the tracker measures the FEET velocity over the last
+            // 5 aim ticks on a dense 60 Hz ring — that is a real motion
+            // sample, not a difference between two aim points that a bad
+            // read can corrupt. Prefer it whenever it is available.
+            if (sTrkHave) {
+                float tm = sqrtf(sTrkVel[0]*sTrkVel[0] + sTrkVel[1]*sTrkVel[1] +
+                                 sTrkVel[2]*sTrkVel[2]);
+                if (tm < 12.f) {
+                    sLeadVel[0] = sTrkVel[0];
+                    sLeadVel[1] = sTrkVel[1];
+                    sLeadVel[2] = sTrkVel[2];
+                }
             }
             sLeadEnt = ea; sLeadPrev = tgt; sLeadAt = nowT;
             float sp = sqrtf(sLeadVel[0]*sLeadVel[0] +
@@ -1286,7 +1370,7 @@ static NSData *FFSilentWAVData(void) {
             BOOL st = sAimStuck;
             BOOL co = [reader camEyeBoneSource];
             h([NSString stringWithFormat:
-                @"aim(150) lock: %@ addr=0x%llX tgt=[%.1f,%.1f,%.1f] aimT=[%.1f,%.1f,%.1f] eye=[%.1f,%.1f,%.1f] headBest=[%.1f,%.1f,%.1f] scr=(%.0f,%.0f) dist=%.0fm err=%.1fdeg q=(%.3f,%.3f,%.3f,%.3f) ps=%d f=%d a=%d wrote=%d stuck=%d offScr=%d scoped=%d zoom=%.2f vpOK=%d stale=%d alive=%d self=%d mate=%d far=%d off=%d cone=%d tgtMate=%d tgtKn=%d tgtHeadH=%.2f hH=%.2f hOK=%d src=%@ path=%@ foc=%.0f lead=(%.1f,%.1f,%.1f)",
+                @"aim(150) lock: %@ addr=0x%llX tgt=[%.1f,%.1f,%.1f] aimT=[%.1f,%.1f,%.1f] eye=[%.1f,%.1f,%.1f] headBest=[%.1f,%.1f,%.1f] scr=(%.0f,%.0f) dist=%.0fm err=%.1fdeg q=(%.3f,%.3f,%.3f,%.3f) ps=%d f=%d a=%d wrote=%d stuck=%d offScr=%d scoped=%d zoom=%.2f vpOK=%d stale=%d alive=%d self=%d mate=%d far=%d off=%d cone=%d tgtMate=%d tgtKn=%d tgtHeadH=%.2f hH=%.2f hOK=%d src=%@ path=%@ foc=%.0f lead=(%.1f,%.1f,%.1f) trk=%d tLag=%.2f",
                 targetName, best ? best.address : 0ULL,
                 best ? best.worldPos.x : 0.f, best ? best.worldPos.y : 0.f, best ? best.worldPos.z : 0.f,
                 tgt.x, tgt.y, tgt.z,
@@ -1310,7 +1394,8 @@ static NSData *FFSilentWAVData(void) {
                 srcFromCamPose ? @"camPose" : @"headPos",
                 (haveScreen && haveFocal) ? (focalFromVP ? @"S" : @"Sv") : @"A",
                 (double)focalY,
-                sLeadLast[0], sLeadLast[1], sLeadLast[2]]);
+                sLeadLast[0], sLeadLast[1], sLeadLast[2],
+                sTrkHave ? 1 : 0, (double)sTrkLag]);
             // #150: candidate-gate summary, once per 6 log ticks — the
             // single number that answers "why is the aim not locking".
             if (nowT - sCandLogAt > 6.0) {

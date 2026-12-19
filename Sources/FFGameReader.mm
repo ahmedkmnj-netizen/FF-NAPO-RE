@@ -4744,6 +4744,203 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
     return YES;
 }
 
+// ============================================================
+// #204 — DEDICATED 60 Hz HEAD TRACKER
+// ============================================================
+// Requested directly: "tách phần check vị trí head point ra để tần suất
+// check head point lên 60hz và để aimbot cứng chắc hơn".
+//
+// The 21:06 log proves the two things this has to fix:
+//
+//  (1) THE READ LAGS THE FEET. `k14chandimn` at 21:07:22 sat at
+//      feet=(6.93,9.21,25.81) and the proven pair +0x710>+0x104 answered
+//      with dy=1.34 (a real head height) but lat=8.27 — so the old
+//      lateral gate threw it away as "wrong object". One second later the
+//      same body's own feet were (13.2,9.2,26.2): the rejected point was
+//      exactly where the body HAD BEEN. The chain is not wrong, it is
+//      LATE — and a late-but-correct head is worth far more than the
+//      1.34 m table constant we fell back to (`hOK=0` on every line).
+//
+//  (2) THE HEAD CHECK RAN AT POSE-REFRESH RATE, NOT AIM RATE. Only
+//      3433 of 8866 entity ticks got a head (39 %); the other 61 % of
+//      aim ticks used `feet + table`, which is the "aim not attached to
+//      the head" the user keeps reporting.
+//
+// So: a per-body ring of 96 feet samples (≈1.6 s at 60 Hz), and every
+// tick we take each candidate head, find WHICH FEET SAMPLE IT BELONGS TO
+// (nearest XZ within 0.45 m), and convert it into a body-frame offset
+// (head − feet). The offset is a property of the stance, not of the
+// moment, so it survives the lag; the head is then planted on the
+// CURRENT feet — glued to the body column, following it at 60 Hz.
+// A read that is fresh (matched to the newest sample) is used verbatim,
+// so this is still a measured point, never a table height.
+// ============================================================
+#define FF_TRK_SLOTS 24
+#define FF_TRK_RING  96
+
+typedef struct {
+    uint64_t       ent;
+    FFVector3      feet[FF_TRK_RING];
+    CFAbsoluteTime at[FF_TRK_RING];
+    int            head, n;
+    FFVector3      off;            // measured head − feet (body frame)
+    CFAbsoluteTime offAt;
+    int            offOK;
+    float          lastLagS;
+    int            okN, missN, carryN;
+} FFHeadTrk;
+
+static FFHeadTrk sTrk[FF_TRK_SLOTS];
+
+static FFHeadTrk *ffTrkFor(uint64_t e) {
+    FFHeadTrk *freeS = NULL, *oldest = NULL;
+    for (int i = 0; i < FF_TRK_SLOTS; i++) {
+        if (sTrk[i].ent == e) return &sTrk[i];
+        if (sTrk[i].ent == 0) { if (!freeS) freeS = &sTrk[i]; }
+        else if (!oldest || sTrk[i].offAt < oldest->offAt) oldest = &sTrk[i];
+    }
+    FFHeadTrk *s = freeS ? freeS : oldest;
+    memset(s, 0, sizeof(*s));
+    s->ent = e;
+    return s;
+}
+
+- (void)ffHeadTrackReset {
+    memset(sTrk, 0, sizeof(sTrk));
+}
+
+- (int)ffHeadTrackStat:(float *)freshPct outLagMs:(float *)lagMs {
+    int ok = 0, miss = 0, carry = 0;
+    float lag = 0.f; int lagN = 0;
+    for (int i = 0; i < FF_TRK_SLOTS; i++) {
+        if (!sTrk[i].ent) continue;
+        ok += sTrk[i].okN; miss += sTrk[i].missN; carry += sTrk[i].carryN;
+        if (sTrk[i].offOK) { lag += sTrk[i].lastLagS; lagN++; }
+    }
+    int tot = ok + miss;
+    if (freshPct) *freshPct = tot ? (100.f * (float)ok / (float)tot) : 0.f;
+    if (lagMs) *lagMs = lagN ? 1000.f * lag / (float)lagN : 0.f;
+    return carry;
+}
+
+- (BOOL)ffHeadTrackTick:(FFPlayer *)p outHead:(FFVector3 *)head
+                 outVel:(FFVector3 *)vel outLagS:(float *)lagS {
+    if (!p || !p.address) return NO;
+    uint64_t ent = p.address;
+    if (ent < 0x100000000ULL || ent > 0x800000000ULL) return NO;
+    FFVector3 feet = p.worldPos;
+    if (!isfinite(feet.x) || !isfinite(feet.y) || !isfinite(feet.z)) return NO;
+    if (fabsf(feet.x) > 2000.f || fabsf(feet.z) > 2000.f) return NO;
+
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    FFHeadTrk *s = ffTrkFor(ent);
+
+    // ---- (1) feet sample, EVERY tick -------------------------------
+    // The ring is the whole point: without 60 Hz feet there is no way to
+    // tell a lagged head from a wrong one.
+    int last = (s->head + FF_TRK_RING - 1) % FF_TRK_RING;
+    if (s->n == 0 || now - s->at[last] > 0.002) {
+        s->feet[s->head] = feet;
+        s->at[s->head]   = now;
+        s->head = (s->head + 1) % FF_TRK_RING;
+        if (s->n < FF_TRK_RING) s->n++;
+    }
+
+    // ---- (2) feet velocity, measured over the last 5 ticks ----------
+    FFVector3 fv = (FFVector3){0.f, 0.f, 0.f};
+    if (s->n >= 6) {
+        int a = (s->head + FF_TRK_RING - 1) % FF_TRK_RING;
+        int b = (s->head + FF_TRK_RING - 6) % FF_TRK_RING;
+        float dt = (float)(s->at[a] - s->at[b]);
+        if (dt > 0.02f && dt < 0.30f) {
+            fv.x = (s->feet[a].x - s->feet[b].x) / dt;
+            fv.y = (s->feet[a].y - s->feet[b].y) / dt;
+            fv.z = (s->feet[a].z - s->feet[b].z) / dt;
+            float m = sqrtf(fv.x * fv.x + fv.y * fv.y + fv.z * fv.z);
+            if (!isfinite(m) || m > 12.f) fv = (FFVector3){0.f, 0.f, 0.f};
+        }
+    }
+
+    // ---- (3) read the known head chains ----------------------------
+    static const uint64_t kP[8] = {0x710, 0x710, 0xBB8, 0xBB8, 0xF18, 0xF20, 0xF18, 0xF18};
+    static const uint64_t kI[8] = {0x104, 0x114, 0x18C, 0x1B4, 0x04C, 0x04C, 0x18C, 0x1B4};
+    FFMemory *mem = [FFMemory shared];
+    FFVector3 acc = (FFVector3){0.f, 0.f, 0.f};
+    BOOL haveAcc = NO;
+    float accLag = 1e9f;
+    for (int c = 0; c < 8; c++) {
+        uint64_t obj = 0;
+        if (![mem read:ent + kP[c] to:&obj size:8]) continue;
+        if (obj < 0x100000000ULL || obj > 0x800000000ULL) continue;
+        float v[3] = {0.f, 0.f, 0.f};
+        if (![mem read:obj + kI[c] to:v size:12]) continue;
+        if (!isfinite(v[0]) || !isfinite(v[1]) || !isfinite(v[2])) continue;
+        if (fabsf(v[0]) < 0.01f && fabsf(v[1]) < 0.01f && fabsf(v[2]) < 0.01f) continue;
+        if (fabsf(v[0]) > 2000.f || fabsf(v[2]) > 2000.f) continue;
+        // WHICH feet sample does this head belong to?
+        int bestIdx = -1; float bestD2 = 1e9f;
+        for (int i = 0; i < s->n; i++) {
+            int idx = (s->head + FF_TRK_RING - 1 - i) % FF_TRK_RING;
+            float dx = v[0] - s->feet[idx].x, dz = v[2] - s->feet[idx].z;
+            float d2 = dx * dx + dz * dz;
+            if (d2 < bestD2) { bestD2 = d2; bestIdx = idx; }
+        }
+        if (bestIdx < 0) continue;
+        if (bestD2 > 0.45f * 0.45f) continue;      // no body column there
+        float dy = v[1] - s->feet[bestIdx].y;
+        if (!isfinite(dy) || dy < 0.30f || dy > 2.25f) continue;
+        float lag = (float)(now - s->at[bestIdx]);
+        if (lag < 0.f || lag > 1.60f) continue;
+        // prefer the READ THAT BELONGS TO THE MOST RECENT MOMENT
+        if (lag < accLag) {
+            accLag = lag;
+            acc = (FFVector3){ v[0] - s->feet[bestIdx].x,
+                               v[1] - s->feet[bestIdx].y,
+                               v[2] - s->feet[bestIdx].z };
+            haveAcc = YES;
+        }
+    }
+
+    if (haveAcc) {
+        if (s->offOK) {
+            float dx = acc.x - s->off.x, dy2 = acc.y - s->off.y, dz = acc.z - s->off.z;
+            float d = sqrtf(dx * dx + dy2 * dy2 + dz * dz);
+            // a stance change (stand→crouch/prone) is a real step: snap,
+            // do not average a 1.6 m and a 0.9 m head into one point.
+            float k = (d < 0.60f) ? 0.40f : 1.0f;
+            s->off.x += (acc.x - s->off.x) * k;
+            s->off.y += (acc.y - s->off.y) * k;
+            s->off.z += (acc.z - s->off.z) * k;
+        } else {
+            s->off = acc;
+        }
+        s->offOK = YES;
+        s->offAt = now;
+        s->lastLagS = accLag;
+        s->okN++;
+    } else if (s->offOK && now - s->offAt < 0.60) {
+        s->carryN++;                 // a read dropped out; keep the body's
+                                     // own measured offset for 0.6 s
+    } else {
+        s->offOK = NO;
+        s->missN++;
+        return NO;
+    }
+
+    FFVector3 h;
+    if (s->lastLagS < 0.034f && haveAcc) {
+        // fresh read: use the measured point verbatim
+        h = (FFVector3){ feet.x + acc.x, feet.y + acc.y, feet.z + acc.z };
+    } else {
+        // lagged read: the OFFSET is measured, the FEET are now
+        h = (FFVector3){ feet.x + s->off.x, feet.y + s->off.y, feet.z + s->off.z };
+    }
+    if (head) *head = h;
+    if (vel)  *vel  = fv;
+    if (lagS) *lagS = s->lastLagS;
+    return YES;
+}
+
 - (BOOL)refreshHeadFor:(FFPlayer *)p {
     if (!p || !p.address) return NO;
     FFVector3 wp = p.worldPos;
