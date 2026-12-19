@@ -4511,14 +4511,16 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
                     (unsigned long long)hit->n, joined]];
             }
         } else {
+            // #191: this build's UMA rig is a static bind pose and the
+            // head no longer comes from it, so the line is only useful as
+            // a once-a-minute note instead of a 6×/min scare.
             static CFAbsoluteTime sUMAMissAt = 0;
-            if (tNow - sUMAMissAt > 10.0) {
+            if (tNow - sUMAMissAt > 60.0) {
                 sUMAMissAt = tNow;
                 [self log:[NSString stringWithFormat:
-                    @"bones: UMA chain missing @0x%llX (uma=0x%llX skel=0x%llX dict=0x%llX) — using pose fallback %.2fm",
-                    (unsigned long long)p.address, (unsigned long long)uma,
-                    (unsigned long long)skel, (unsigned long long)dict,
-                    FFBoneHeadHeightForPose(p.pose)]];
+                    @"bones: UMA rig static (uma=0x%llX skel=0x%llX dict=0x%llX) @0x%llX — head comes from Player+0x710 (+0x104)",
+                    (unsigned long long)uma, (unsigned long long)skel,
+                    (unsigned long long)dict, (unsigned long long)p.address]];
             }
         }
     }
@@ -5293,27 +5295,60 @@ void FFDeathLatchClearAll(void) {
 // sweeps — because it now runs for EVERY entity on the 60 Hz aim path.
 - (BOOL)ffPosePos:(uint64_t)entity feet:(FFVector3)feet out:(FFVector3 *)out {
     if (!entity || entity < 0x100000000ULL || entity > 0x800000000ULL) return NO;
+    // #191 — one-entry-per-entity memo. The +0x710 read drops out for a
+    // tick now and then (recycled entity, teleport, LOD cull on a distant
+    // avatar). Without this the head collapsed back to the 1.62 m pose
+    // constant for that tick, the box jumped 28 cm and `src` flipped
+    // bone→pose→bone — visible as the eye jitter in the 14:39 log. A good
+    // read is now kept for 0.35 s while the feet stay put.
+    static struct { uint64_t e; FFVector3 h; FFVector3 f; CFAbsoluteTime t; } sMemo[16];
+    static int sMemoNext = 0;
+    CFAbsoluteTime tNow = CFAbsoluteTimeGetCurrent();
+    int slot = -1;
+    for (int i = 0; i < 16; i++)
+        if (sMemo[i].e == entity) { slot = i; break; }
+    BOOL ok = NO;
+    FFVector3 got = (FFVector3){0, 0, 0};
     FFMemory *mem = [FFMemory shared];
     uint64_t obj = 0;
-    if (![mem read:entity + 0x710 to:&obj size:8]) return NO;
-    if (obj < 0x100000000ULL || obj > 0x800000000ULL) return NO;
-    static const int kOff[2] = { 0x104, 0x114 };
-    for (int i = 0; i < 2; i++) {
-        float v[3] = {0, 0, 0};
-        if (![mem read:obj + (uint64_t)kOff[i] to:v size:12]) continue;
-        if (!isfinite(v[0]) || !isfinite(v[1]) || !isfinite(v[2])) continue;
-        if (fabsf(v[0]) > 2000.f || fabsf(v[2]) > 2000.f) continue;
-        if (v[1] < -100.f || v[1] > 2000.f) continue;
-        float dy = v[1] - feet.y;
-        float dx = v[0] - feet.x, dz = v[2] - feet.z;
-        // A head lives 1.0…2.25 m above the feet (the same window the
-        // graph hunt used, which is what produced the hit) and stays
-        // within a metre of the feet column even when prone or leaning.
-        if (dy < 1.00f || dy > 2.25f) continue;
-        if (dx * dx + dz * dz > 1.00f * 1.00f) continue;
-        if (out) *out = (FFVector3){ v[0], v[1], v[2] };
+    if ([mem read:entity + 0x710 to:&obj size:8] &&
+        obj >= 0x100000000ULL && obj <= 0x800000000ULL) {
+        static const int kOff[2] = { 0x104, 0x114 };
+        for (int i = 0; i < 2 && !ok; i++) {
+            float v[3] = {0, 0, 0};
+            if (![mem read:obj + (uint64_t)kOff[i] to:v size:12]) continue;
+            if (!isfinite(v[0]) || !isfinite(v[1]) || !isfinite(v[2])) continue;
+            if (fabsf(v[0]) > 2000.f || fabsf(v[2]) > 2000.f) continue;
+            if (v[1] < -100.f || v[1] > 2000.f) continue;
+            float dy = v[1] - feet.y;
+            float dx = v[0] - feet.x, dz = v[2] - feet.z;
+            // The offset is PROVEN (+0x104 is the head), so the band is
+            // only a sanity net against a stale pointer on a recycled
+            // entity. It has to admit a PRONE head (~0.3 m) — the old
+            // 1.0 m floor sent every crawling enemy back to 1.62.
+            if (dy < 0.30f || dy > 2.25f) continue;
+            if (dx * dx + dz * dz > 1.20f * 1.20f) continue;
+            got = (FFVector3){ v[0], v[1], v[2] };
+            ok = YES;
+        }
+    }
+    if (ok) {
+        if (slot < 0) { slot = sMemoNext; sMemoNext = (sMemoNext + 1) & 15; }
+        sMemo[slot].e = entity;
+        sMemo[slot].h = got;
+        sMemo[slot].f = feet;
+        sMemo[slot].t = tNow;
+        if (out) *out = got;
         return YES;
     }
+    if (slot >= 0 && (tNow - sMemo[slot].t) < 0.35) {
+        float fdx = feet.x - sMemo[slot].f.x, fdz = feet.z - sMemo[slot].f.z;
+        if (fdx * fdx + fdz * fdz < 1.00f) {   // feet still where they were
+            if (out) *out = sMemo[slot].h;
+            return YES;
+        }
+    }
+    if (slot >= 0) sMemo[slot].e = 0;
     return NO;
 }
 

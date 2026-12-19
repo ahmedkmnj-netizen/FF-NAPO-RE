@@ -375,7 +375,13 @@ static BOOL FFNameFake(NSString *s) {
                 p.stanceDown = (p.pose >= 0) ? (FFBonePoseIsDown(p.pose) ? YES : NO) : NO;
             p.knocked = (p.pose == POSE_KNOCKDOWN);
             p.charDead = (!p.alive || p.knocked);
-            p.headHeight = FFBoneHeadHeightForPose(p.pose);
+            // #191: do NOT clobber a MEASURED head height. This rescan
+            // runs at 2 Hz and used to overwrite the real 1.2–1.5 m head
+            // (Player+0x710) with the 1.62 m pose constant every time,
+            // which is why the aim log kept reporting `tgtHeadH=1.62`
+            // while `src=headPos` was already the live head.
+            if (!p.headBoneOK)
+                p.headHeight = FFBoneHeadHeightForPose(p.pose);
             if (!p.alive) p.hp = 0;
         }
 
