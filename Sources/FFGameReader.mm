@@ -34,7 +34,6 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
 // implementation below).
 @interface FFGameReader (FFDiag183)
 - (void)ffNodeDump:(uint64_t)node tag:(NSString *)tag feet:(FFVector3)feet;
-- (void)retireCamRotHunt;
 @end
 
 @implementation FFGameReader {

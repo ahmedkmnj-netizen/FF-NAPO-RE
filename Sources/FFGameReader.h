@@ -28,6 +28,11 @@ float FFPlayerChestHeight(FFPlayer *p);
 
 + (instancetype)shared;
 
+// #184 — stop the camRot offset hunt once the aim quat is proven to drive
+// the view (the sweep is 1297 reads of the LOCAL player at 20 Hz and it
+// writes ±14° probes into a live aim).
+- (void)retireCamRotHunt;
+
 // Resolve all game objects (call once after IL2CPP init)
 - (BOOL)resolve;
 
