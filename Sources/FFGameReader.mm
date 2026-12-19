@@ -4816,9 +4816,13 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
                 sPoseSumAt = tP;
                 void (^hs)(NSString *) = self.logHandler;
                 if (hs) hs([NSString stringWithFormat:
-                    @"posePos: %d/%d entity ticks got a MEASURED head "
-                    @"(all chains) — the rest fall back", sPoseOK, sPoseAll]);
+                    @"posePos: %d/%d entity ticks got a head — fresh=%d "
+                    @"carried=%d (measured ≤1 s ago, re-anchored on the live "
+                    @"feet) fallback=%d", sPoseOK, sPoseAll,
+                    sPoseFreshN, sPoseCarriedN,
+                    sPoseAll - sPoseFreshN - sPoseCarriedN]);
                 sPoseOK = 0; sPoseAll = 0;
+                sPoseFreshN = 0; sPoseCarriedN = 0;
             }
             return YES;
         }
@@ -5373,6 +5377,11 @@ void FFDeathLatchClearAll(void) {
 //
 // Cheap on purpose — two pointer/float reads per entity per tick, no
 // sweeps — because it now runs for EVERY entity on the 60 Hz aim path.
+// #198 — how the head was obtained this window: a fresh chain read, a
+// carried measurement, or the pose table. Reported together so "measured"
+// can never quietly mean "guessed".
+static int sPoseFreshN = 0, sPoseCarriedN = 0;
+
 - (BOOL)ffPosePos:(uint64_t)entity feet:(FFVector3)feet out:(FFVector3 *)out {
     if (!entity || entity < 0x100000000ULL || entity > 0x800000000ULL) return NO;
     // #191 — one-entry-per-entity memo. The chain read drops out for a
@@ -5601,6 +5610,7 @@ void FFDeathLatchClearAll(void) {
         }
     }
     if (ok) {
+        sPoseFreshN++;
         if (slot < 0) { slot = sMemoNext; sMemoNext = (sMemoNext + 1) & 15; }
         sMemo[slot].e = entity;
         sMemo[slot].h = got;
@@ -5609,10 +5619,34 @@ void FFDeathLatchClearAll(void) {
         if (out) *out = got;
         return YES;
     }
-    if (slot >= 0 && (tNow - sMemo[slot].t) < 1.20) {
+    // ================================================================
+    // #198 — CARRY THE MEASURED HEAD, DO NOT SNAP BACK TO A CONSTANT.
+    // This is the whole "đầu địch không cố định, nó dao động theo chạy và
+    // nhảy" complaint, and the old memo test was the cause:
+    //
+    //     if (fdx*fdx + fdz*fdz < 1.00f)   // feet still where they were
+    //
+    // A running enemy covers 6–7 m/s, so that test failed after 0.15 s and
+    // the head SNAPPED back to `feet + 1.34` — the box and the crosshair
+    // jumped 30–90 cm the instant the chain dropped a tick, which is
+    // exactly what a player sees as "aim không theo đầu khi nó chạy/nhảy".
+    //
+    // The measured quantity that IS stable for a body over a second is the
+    // head's OFFSET from the feet (dy = 0.94 crouched … 1.51 standing, and
+    // the small forward lean dx/dz). So store the offset, and re-apply it
+    // to the feet as they are read NOW — the head then follows the run and
+    // the jump exactly, and keeps the stance that was really measured.
+    // Valid for 1 s, and only while the body has not teleported.
+    if (slot >= 0 && (tNow - sMemo[slot].t) < 1.00) {
+        float mdx = sMemo[slot].h.x - sMemo[slot].f.x;
+        float mdy = sMemo[slot].h.y - sMemo[slot].f.y;
+        float mdz = sMemo[slot].h.z - sMemo[slot].f.z;
         float fdx = feet.x - sMemo[slot].f.x, fdz = feet.z - sMemo[slot].f.z;
-        if (fdx * fdx + fdz * fdz < 1.00f) {   // feet still where they were
-            if (out) *out = sMemo[slot].h;
+        if (fdx * fdx + fdz * fdz < 625.0f &&      // < 25 m: not a respawn
+            mdy > 0.30f && mdy < 2.25f) {
+            sPoseCarriedN++;
+            got = (FFVector3){ feet.x + mdx, feet.y + mdy, feet.z + mdz };
+            if (out) *out = got;
             return YES;
         }
     }
