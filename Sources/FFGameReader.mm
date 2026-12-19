@@ -3787,6 +3787,85 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
         return;
     }
 
+    // ---- #182 PITCH = NEIGHBOUR OF THE VERIFIED YAW FIELD -------------
+    // 12:34 log: the yaw channel finally verified —
+    //   camRot: candidate 0x3C0 (rad sign=-1) matched twice — probing
+    //   camRot: yaw 0x3C0 moved 4.9 deg — probing pitch 0x5C8
+    //   camRot: pitch 0x5C8 did NOT move the view — blacklisted
+    //   aim: camLoop active=1 (off=0x3C0/0x0)        ← yaw drives, pitch does not
+    // and every camLoop line after that is horizontal-only (dPitch written to
+    // offset 0x0). Without a pitch channel the crosshair can NEVER climb to a
+    // head — that is the one thing the aim still cannot do.
+    //
+    // The value-matching pitch hunt needs the player to be looking up or down
+    // by >3° to have anything to match, so on a level view it collects junk
+    // (cands=16) and never verifies. A camera yaw/pitch pair is almost always
+    // two adjacent floats, so probe the yaw field's own neighbourhood with the
+    // same ±14° write-and-watch test that verified the yaw.
+    if (yawDone && !sCamPitchOff) {
+        static const int kNb[] = { 4, -4, 8, -8, 0x10, -0x10 };
+        static int sNbIdx = 0;
+        static int sNbStage = 0;
+        static uint64_t sNbOff = 0;
+        static float sNbBase = 0.f;
+        static CFAbsoluteTime sNbAt = 0;
+        static CFAbsoluteTime sNbLastTry = 0;
+        static int sNbRounds = 0;
+        static CFAbsoluteTime sNbCoolAt = 0;
+        FFMemory *nbMem = [FFMemory shared];
+        if (sNbStage == 0) {
+            if (now < sNbCoolAt) return;
+            if (now - sNbLastTry < 2.0) return;          // one attempt per 2 s
+            if (sNbIdx >= (int)(sizeof(kNb) / sizeof(kNb[0]))) {
+                sNbIdx = 0;
+                // Three full rounds of ±8° probes is enough to disturb the
+                // view for a while: if nothing answered, wait 30 s. The yaw
+                // channel keeps driving meanwhile.
+                if (++sNbRounds >= 3) {
+                    sNbRounds = 0;
+                    sNbCoolAt = now + 30.0;
+                    [self log:@"camRot: no pitch neighbour of the yaw field "
+                              @"answered — cooling down 30 s (yaw only)"];
+                    return;
+                }
+            }
+            int off = (int)sCamYawOff + kNb[sNbIdx++];
+            sNbLastTry = now;
+            if (off <= 0 || ffIsBlacklisted(off)) return;
+            float cur = 0.f;
+            if (![nbMem readFloat:sCamRotObj + off to:&cur]) return;
+            if (!isfinite(cur) || fabsf(cur) > 1.70f) return;   // radians only
+            float pitchNow = 0.f;
+            if (![self camYawPitchYaw:NULL pitch:&pitchNow]) return;
+            sNbOff = off;
+            sNbBase = cur;
+            sCamTestPitch = pitchNow;
+            float probeV = cur + ((sCamYawSign > 0) ? 0.14f : -0.14f);
+            if (![nbMem writeFloat:sCamRotObj + off val:probeV]) return;
+            sNbAt = now;
+            sNbStage = 1;
+            return;
+        }
+        if (now - sNbAt < 0.09) return;                  // give the game a frame
+        [nbMem writeFloat:sCamRotObj + sNbOff val:sNbBase];          // restore
+        float pitchNow2 = 0.f;
+        BOOL okNb = [self camYawPitchYaw:NULL pitch:&pitchNow2];
+        float movedNb = okNb ? fabsf(ffWrapRadF(pitchNow2 - sCamTestPitch)) : 0.f;
+        sNbStage = 0;
+        if (movedNb > 0.045f) {                          // > 2.6°: real pitch
+            sCamPitchOff = sNbOff;
+            sCamPitchMode = 1;                            // radians
+            sCamPitchSign = sCamYawSign;
+            sCamRotVer = 2;
+            [self log:[NSString stringWithFormat:
+                @"camRot OK(neighbour): pitch=0x%X (yaw 0x%llX +0x%X) moved "
+                @"%.1f deg — VERTICAL aim channel LIVE",
+                sNbOff, (unsigned long long)sCamYawOff,
+                sNbOff - (int)sCamYawOff, movedNb * 57.29578f]];
+        }
+        return;
+    }
+
     // ---- #163 PITCH-ONLY continuation (yaw latched, pitch missing) ----
     if (yawDone) {
         // stay on the object the yaw was found on — the pitch field of

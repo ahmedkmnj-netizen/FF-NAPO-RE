@@ -155,6 +155,7 @@ typedef struct {
 static FFBoneSrcT sSrc;                // zero-initialised: latched = 0
 static char sSrcStatus[128] = "src: scanning";
 static int  sProbed = 0;
+static int  sProbedTrs = 0;
 
 // flat index → (object, offset). `t1` is the managed Transform, passed in so
 // the batch pays for it once.
@@ -195,6 +196,20 @@ static BOOL ffbs_triplet(uint64_t base, int off, float out[3]) {
     return YES;
 }
 
+// #182 — a COMPOSED position carries the anchor error of the chain sum
+// (the armature root is not exactly the entity pivot), so it gets a slightly
+// wider band than a directly-read field. Still narrow enough that hips
+// (≈0.9 m) and shoulders (≈1.4 m at the root) cannot both pass, and the
+// 2-entity confirmation still applies.
+static BOOL ffbs_headBandWide(const float v[3], const float feet[3]) {
+    float dy = v[1] - feet[1];
+    if (dy < 1.10f || dy > 2.25f) return NO;
+    float dx = v[0] - feet[0], dz = v[2] - feet[2];
+    if (sqrtf(dx * dx + dz * dz) > 1.20f) return NO;
+    if (fabsf(v[0]) > 600.f || fabsf(v[2]) > 600.f) return NO;
+    return YES;
+}
+
 // The oracle: a head bone lives in this band above the entity's feet.
 static BOOL ffbs_headBand(const float v[3], const float feet[3]) {
     float dy = v[1] - feet[1];
@@ -225,8 +240,8 @@ static BOOL ffbs_q_unit(const float q[4]);   // defined with the quat helpers be
 // words of the node / its Transform / the first native pointer, then every
 // triplet in a LOOSE body band, which is what pins the layout by hand when
 // the automatic sweep cannot.
-static void ffbs_probe(uint64_t node, const float feet[3]) {
-    if (sProbed) return;
+static void ffbs_probe(uint64_t node, const float feet[3], BOOL force) {
+    if (sProbed && !force) return;
     sProbed = 1;
     uint64_t t1 = ffbs_r64(node + OFF_NODE_TRANSFORM);
     // 12:22 log: [node+0x10] is the managed Transform and ITS +0x10 is the
@@ -362,7 +377,7 @@ static void ffbs_scanBatch(uint64_t node, uint64_t ent, const float feet[3], int
                   @"— head stays on the %.2f m fallback until a candidate is "
                   @"confirmed on a second entity",
                   FFBS_SWEEP_LEN, sSrc.nCand, 1.62);
-        ffbs_probe(node, feet);
+        ffbs_probe(node, feet, NO);
     }
 }
 
@@ -750,6 +765,7 @@ void FFBoneInvalidateAll(void) {
     // one-shot probe so the next match re-documents the node if it is still
     // unresolved.
     if (!sSrc.latched) sProbed = 0;
+    if (!sTrs.latched) sProbedTrs = 0;
     if (!sTrs.latched) { sTrs.cursor = 0; sTrs.exhausted = 0; sTrs.nCand = 0; }
 }
 
@@ -955,7 +971,7 @@ static BOOL ffbs_trsPos(uint64_t node, const float feet[3], float out[3]) {
     if (!nat) return NO;
     float p[3] = { 0, 0, 0 };
     if (!ffbs_composeTRS(nat, sTrs.posOff, sTrs.rotOff, sTrs.parOff, feet, p)) return NO;
-    if (!ffbs_headBand(p, feet)) return NO;
+    if (!ffbs_headBandWide(p, feet)) return NO;
     out[0] = p[0]; out[1] = p[1]; out[2] = p[2];
     return YES;
 }
@@ -973,7 +989,7 @@ static void ffbs_composeSweep(uint64_t node, uint64_t ent,
         int p = 0, r = 0, pa = 0;
         ffbs_trsDecode(c->idx, &p, &r, &pa);
         float v[3] = { 0, 0, 0 };
-        if (ffbs_composeTRS(nat, p, r, pa, feet, v) && ffbs_headBand(v, feet)) {
+        if (ffbs_composeTRS(nat, p, r, pa, feet, v) && ffbs_headBandWide(v, feet)) {
             sTrs.latched = 1;
             sTrs.posOff = p; sTrs.rotOff = r; sTrs.parOff = pa;
             FFDiagLog(@"bones: NATIVE TRS LATCHED pos=0x%X rot=0x%X parent=0x%X "
@@ -992,7 +1008,7 @@ static void ffbs_composeSweep(uint64_t node, uint64_t ent,
         float v[3] = { 0, 0, 0 };
         if (!ffbs_composeTRS(nat, p, r, pa, feet, v)) continue;
         tries++;
-        if (!ffbs_headBand(v, feet)) continue;
+        if (!ffbs_headBandWide(v, feet)) continue;
         BOOL dup = NO;
         for (int i = 0; i < sTrs.nCand; i++)
             if (sTrs.cand[i].idx == idx && sTrs.cand[i].ent == ent) dup = YES;
@@ -1012,8 +1028,12 @@ static void ffbs_composeSweep(uint64_t node, uint64_t ent,
             ffbs_trsDecode(sTrs.cand[0].idx, &p, &r, &pa);
             FFDiagLog(@"bones: best TRS candidate pos=0x%X rot=0x%X parent=0x%X",
                       p, r, pa);
-        } else {
-            ffbs_probe(node, feet);      // nothing passed — document the node
+        } else if (!sProbedTrs) {
+            // nothing passed AND we have not documented the node the composer
+            // actually walks yet — this census (parent slots + unit quats) is
+            // what pins the layout by hand when the automatic sweep cannot.
+            sProbedTrs = 1;
+            ffbs_probe(node, feet, YES);
         }
     }
 }
