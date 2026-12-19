@@ -256,6 +256,9 @@ static NSData *FFSilentWAVData(void) {
         BOOL  sTrkHave = NO;
         float sTrkLag = 0.f;
         static uint64_t sPrimeAddr = 0;   // #204: body whose head ring stays warm
+        int sTrkSrc = 0;                  // #206: 1 tracker, 2 pose chain, 0 none
+        static int sVpMoved = 0, sVpStill = 0, sVpTurnN = 0;
+        static float sVpTurnSum = 0.f;
         if (players.count == 0) return;
 
         FFPlayer *lp = [reader localPlayer];
@@ -608,7 +611,19 @@ static NSData *FFSilentWAVData(void) {
                             wp.z + (th.z - wp.z) * 0.72f };
                         sTrkVel[0] = tv.x; sTrkVel[1] = tv.y; sTrkVel[2] = tv.z;
                         sTrkHave = YES; sTrkLag = tlag;
+                        sTrkSrc = 1;
                         sPrimeAddr = t.address;
+                    } else if ([reader refreshHeadFor:t] && t.headBoneOK) {
+                        // ============================================================
+                        // #206 — LEVEL 2: THE BODY'S OWN POSE CHAIN.
+                        // `posePos` succeeds on ~35 % of ticks with
+                        // `dy=1.34 dx=0.00 dz=0.00 stand` — a real measured
+                        // head — and #205 threw that away by only keeping
+                        // the tracker. Whenever the 60 Hz tracker misses
+                        // (its ring has no column match this tick) this is
+                        // still a MEASURED point, not a table row.
+                        // ============================================================
+                        sTrkSrc = 2;
                     } else {
                         // ============================================================
                         // #205 — NO MEASURED HEAD ⇒ NO AIM. The user's standing
@@ -625,7 +640,7 @@ static NSData *FFSilentWAVData(void) {
                             sNoHeadAt = nowT;
                             void (^hn)(NSString *) = reader.logHandler;
                             if (hn) hn([NSString stringWithFormat:
-                                @"aim: NO measured head for %@ after 1.5 s of "
+                                @"aim: NO measured head for %@ after 3.0 s of "
                                 @"carry — aim released this tick (never the "
                                 @"table height %.2f)",
                                 t.name.length ? t.name : @"?",
@@ -649,7 +664,7 @@ static NSData *FFSilentWAVData(void) {
                     void (^ht)(NSString *) = reader.logHandler;
                     if (ht) ht([NSString stringWithFormat:
                         @"headTrk(204): fresh=%.0f%% carried=%d lag=%.0fms "
-                        @"ring=96@60Hz target=%@",
+                        @"ring=240@60Hz target=%@",
                         (double)fp, carried, (double)lm,
                         t.name.length ? t.name : @"?"]);
                 }
@@ -1090,6 +1105,37 @@ static NSData *FFSilentWAVData(void) {
                 float tg3[3] = { tgt.x, tgt.y, tgt.z };
                 BOOL ok = FFAimCoreAimAt(lp.address, eye, tg3,
                                          cfg.aimSilent, trigFire);
+                // ============================================================
+                // #206 — IS THE WRITE ACTUALLY MOVING THE VIEW?
+                // 21:27 log: `scr=(321,263)` 60 px off the crosshair with
+                // `err=11.7deg` on EVERY sample, while hSrc=meas and the
+                // measured head matched posePos + GRAPH HUNT to 1 cm. So
+                // the point is right and the CROSSHAIR never arrives.
+                // `readback==wrote` only proves our own value survived a
+                // microsecond; it says nothing about the camera. This
+                // samples the real view (VP forward) once per aim tick and
+                // counts how many ticks the view actually turned. If
+                // `still` dominates while `err` stays at ~12°, the write
+                // is not the channel the game integrates — no amount of
+                // head tracking can fix that, and it becomes the target of
+                // the next change instead of another guess.
+                // ============================================================
+                {
+                    static float sPVF[3] = {0.f, 0.f, 0.f};
+                    static BOOL  sPVFOK = NO;
+                    float vfn[3];
+                    if ([reader viewForward:vfn]) {
+                        if (sPVFOK) {
+                            float d = vfn[0]*sPVF[0] + vfn[1]*sPVF[1] + vfn[2]*sPVF[2];
+                            if (d > 1.f) d = 1.f; else if (d < -1.f) d = -1.f;
+                            float ang = acosf(d) * 57.29578f;
+                            sVpTurnSum += ang; sVpTurnN++;
+                            if (ang > 0.15f) sVpMoved++;
+                            else if (ang < 0.02f) sVpStill++;
+                        }
+                        sPVF[0]=vfn[0]; sPVF[1]=vfn[1]; sPVF[2]=vfn[2]; sPVFOK=YES;
+                    }
+                }
                 static CFAbsoluteTime sACLog = 0;
                 if (nowT - sACLog > 4.0) {
                     sACLog = nowT;
@@ -1118,6 +1164,29 @@ static NSData *FFSilentWAVData(void) {
                         @"cam=(%.1f,%.1f) camOK=%d dView=%.1f dStick=%.1f",
                         wYaw, wPit, rYaw, rPit, camY, camP, camOK ? 1 : 0,
                         camY - wYaw, rYaw - wYaw]);
+                    {   // #206 — the two numbers that settle it
+                        float vfa[3] = {0.f, 0.f, 0.f};
+                        float dReal = -1.f;
+                        if ([reader viewForward:vfa]) {
+                            float ax = tgt.x - lp.headPos.x;
+                            float ay = tgt.y - lp.headPos.y;
+                            float az = tgt.z - lp.headPos.z;
+                            float al = sqrtf(ax*ax + ay*ay + az*az);
+                            if (al > 1e-3f) {
+                                float c = (vfa[0]*ax + vfa[1]*ay + vfa[2]*az) / al;
+                                if (c > 1.f) c = 1.f; else if (c < -1.f) c = -1.f;
+                                dReal = acosf(c) * 57.29578f;
+                            }
+                        }
+                        float turnAvg = sVpTurnN ? (sVpTurnSum / (float)sVpTurnN) : 0.f;
+                        void (^hVR)(NSString *) = reader.logHandler;
+                        if (hVR) hVR([NSString stringWithFormat:
+                            @"aimView(206): viewErr=%.1fdeg (view vs the POINT) "
+                            @"turn=%.2fdeg/tick moved=%d still=%d of %d",
+                            (double)dReal, (double)turnAvg,
+                            sVpMoved, sVpStill, sVpTurnN]);
+                        sVpMoved = 0; sVpStill = 0; sVpTurnN = 0; sVpTurnSum = 0.f;
+                    }
                     // #184 — is the aim quat the real view channel?
                     // cam pitch is reported with the OPPOSITE sign
                     // convention to the aim pitch (cam -16.9 vs wrote
@@ -1417,7 +1486,8 @@ static NSData *FFSilentWAVData(void) {
                 (double)focalY,
                 sLeadLast[0], sLeadLast[1], sLeadLast[2],
                 sTrkHave ? 1 : 0, (double)sTrkLag,
-                [reader ffHeadSrcName]]);
+                (sTrkSrc == 1) ? "track" :
+                ((sTrkSrc == 2) ? "pose" : [reader ffHeadSrcName])]);
             // #150: candidate-gate summary, once per 6 log ticks — the
             // single number that answers "why is the aim not locking".
             if (nowT - sCandLogAt > 6.0) {

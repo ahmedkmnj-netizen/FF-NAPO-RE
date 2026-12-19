@@ -320,33 +320,43 @@ CGPoint FFESPProject(FFGameReader *reader, FFVector3 w, CGFloat VW, CGFloat VH);
             // — an absent dot is honest, a dot on the table height is not.
             // ============================================================
             BOOL locked = (p.address != 0 && p.address == [reader ffAimLockAddr]);
-            FFVector3 hp = p.headPos;
-            BOOL have = YES;
+            // ============================================================
+            // #206 — THE DOT MUST LIVE IN THE SAME PROJECTION AS THE BOX.
+            // #205 drew it with raw w2sX while the box uses FFESPProject
+            // (which carries the scope scale kx), so at kx=0.63–0.73 the
+            // dot was displaced from the box by up to (1−kx)·radius — on
+            // screen it left the enemy even though the WORLD point was
+            // right. The dot is now the box's own feet point + the
+            // measured head height, projected by the box's own function:
+            // it can only be off the enemy if the box is.
+            // ============================================================
+            float hOff = 0.f;
+            BOOL have = NO;
             if (locked) {
-                float age = 0.f;
                 FFVector3 lh = {0.f, 0.f, 0.f};
-                if ([reader ffAimLockHead:&lh ageS:&age] && age < 0.25f) hp = lh;
-                else have = NO;
+                float age = 0.f;
+                if ([reader ffAimLockHead:&lh ageS:&age] && age < 0.25f) {
+                    hOff = lh.y - p.worldPos.y;      // measured, this body
+                    have = (hOff > 0.25f && hOff < 2.10f);
+                }
+            } else if (p.headBoneOK) {
+                hOff = p.headPos.y - p.worldPos.y;
+                have = (hOff > 0.25f && hOff < 2.10f);
             }
             if (have) {
-                CGPoint ad = locked ? [reader w2sX:hp.x y:hp.y z:hp.z]
-                                    : FFESPProject(reader, hp, VW, VH);
-                CGPoint bg = locked ? [reader w2sX:hp.x y:p.worldPos.y z:hp.z]
-                                    : FFESPProject(reader, p.worldPos, VW, VH);
+                FFVector3 ap = p.worldPos; ap.y += hOff;
+                CGPoint ad = FFESPProject(reader, ap, VW, VH);
+                CGPoint bg = FFESPProject(reader, p.worldPos, VW, VH);
                 if (isfinite(ad.x) && isfinite(ad.y)) {
-                    // locked target: a wider ring so the aim point can be
-                    // told apart from the box corner at a glance
                     CGFloat r = locked ? 5.f : 2.f;
                     CGPathAddEllipseInRect(headDot, NULL,
                         CGRectMake(ad.x - r, ad.y - r, r * 2.f, r * 2.f));
                     if (locked && isfinite(bg.x) && isfinite(bg.y)) {
-                        // aim column: dot → the body's own feet. Points at
-                        // the BONE, not at the box, so if the column does
-                        // not end on the enemy the point is wrong.
+                        // aim column: the measured head down to this body's
+                        // own feet (same projection ⇒ it must end under the
+                        // enemy; if it does not, the point is wrong)
                         CGPathMoveToPoint(headDot, NULL, ad.x, ad.y);
                         CGPathAddLineToPoint(headDot, NULL, ad.x, bg.y);
-                    }
-                    if (locked) {
                         _dotDy = (float)(ad.y - b.y);   // <0 = above box top
                         _dotDx = (float)(ad.x - (b.x + b.width * 0.5f));
                         _dotN++;

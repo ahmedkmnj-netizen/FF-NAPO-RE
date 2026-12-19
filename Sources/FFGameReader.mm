@@ -4930,7 +4930,7 @@ static FFHeadTrk *ffTrkFor(uint64_t e) {
         s->offAt = now;
         s->lastLagS = accLag;
         s->okN++;
-    } else if (s->offOK && now - s->offAt < 1.50) {
+    } else if (s->offOK && now - s->offAt < 3.00) {
         s->carryN++;                 // a read dropped out; keep the body's
                                      // OWN measured offset for 1.5 s
     } else {
@@ -4987,7 +4987,7 @@ static uint64_t sAimLockAddr = 0;
     for (int i = 0; i < FF_TRK_SLOTS; i++) {
         if (sTrk[i].ent != sAimLockAddr) continue;
         if (sTrk[i].lastSrc == 0)
-            return (CFAbsoluteTimeGetCurrent() - sTrk[i].lastAt < 1.5) ? "held" : "none";
+            return (CFAbsoluteTimeGetCurrent() - sTrk[i].lastAt < 3.0) ? "held" : "none";
         return (sTrk[i].lastSrc == 1) ? "meas" : "held";
     }
     return "none";
