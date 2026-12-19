@@ -505,6 +505,48 @@ static NSData *FFSilentWAVData(void) {
             t.posCache = pc;
             if (isfinite(wp.x) && isfinite(wp.y) && isfinite(wp.z) &&
                 !(wp.x == 0 && wp.y == 0 && wp.z == 0) && fabsf(wp.x) <= 2000.f && fabsf(wp.z) <= 2000.f) {
+                // ============================================================
+                // #202 — THE AIM POINT JUMPED BECAUSE THE FEET JUMPED.
+                // This is the "vị trí bị di chuyển theo esp, không gắn vào
+                // đầu" complaint. The locked target's own position, one
+                // second apart, in the 20:46 log:
+                //     tgt = [-16.1,8.4,78.0]  →  [-13.2,8.5,82.3]   = 5.2 m
+                //     tgt = [ -7.1,12.3,85.9] →  [ -7.3,11.7,87.7]   = 2.1 m
+                // while the enemy was walking at ~1 m/s, and the same log
+                // records `posePos: MISS … lat=6.10 / 7.23 / 21.5 / 40.2`
+                // — the graph pairs returning a point metres away from the
+                // feet, i.e. the FEET read itself is the unstable one.
+                // A body moving at 6 m/s covers 0.10 m per 60 Hz tick, so
+                // anything over 2 m between two ticks is a bad read, not
+                // motion. Hold the last good position for that tick (the
+                // jump guard expires after 0.25 s so a real respawn still
+                // re-latches), and the aim point stops teleporting.
+                static uint64_t sTgtGEnt = 0;
+                static FFVector3 sTgtGP = {0.f, 0.f, 0.f};
+                static CFAbsoluteTime sTgtGAt = 0;
+                static int sTgtGRej = 0, sTgtGRejMax = 0;
+                static CFAbsoluteTime sTgtGLog = 0;
+                float gdt = (float)(nowT - sTgtGAt);
+                BOOL sameE = (t.address == sTgtGEnt);
+                float gjx = wp.x - sTgtGP.x, gjy = wp.y - sTgtGP.y,
+                      gjz = wp.z - sTgtGP.z;
+                float gj = sqrtf(gjx * gjx + gjy * gjy + gjz * gjz);
+                if (sameE && gdt < 0.25f && gj > 2.0f) {
+                    sTgtGRej++;
+                    if (sTgtGRej > sTgtGRejMax) sTgtGRejMax = sTgtGRej;
+                    wp = sTgtGP;                 // keep the last good feet
+                    if (nowT - sTgtGLog > 5.0) {
+                        sTgtGLog = nowT;
+                        void (^hg)(NSString *) = reader.logHandler;
+                        if (hg) hg([NSString stringWithFormat:
+                            @"aim: target position jump %.1fm rejected "
+                            @"(kept %.1f,%.1f,%.1f, %d in a row, max %d)",
+                            gj, wp.x, wp.y, wp.z, sTgtGRej, sTgtGRejMax]);
+                    }
+                } else {
+                    sTgtGRej = 0;
+                    sTgtGP = wp; sTgtGAt = nowT; sTgtGEnt = t.address;
+                }
                 t.worldPos = wp;
                 // live skeleton first (jump/crouch/prone), pose table after
                 if (![reader refreshHeadFor:t]) {
@@ -618,9 +660,18 @@ static NSData *FFSilentWAVData(void) {
             sLeadLast[2] = sLeadVel[2];
             if (sp > 0.35f) {
                 const float LEAD_S = 0.055f;   // loop latency, seconds
-                tgt.x += sLeadVel[0] * LEAD_S;
-                tgt.y += sLeadVel[1] * LEAD_S;
-                tgt.z += sLeadVel[2] * LEAD_S;
+                float lx = sLeadVel[0] * LEAD_S;
+                float ly = sLeadVel[1] * LEAD_S;
+                float lz = sLeadVel[2] * LEAD_S;
+                // #202 — a stale FEET read (the posePos lat=6…90 m cases)
+                // makes one tick look like a 6 m teleport and the average
+                // then reports 4–5 m/s for a body that is standing. Cap
+                // the applied lead so noise can never drag the point off
+                // the head; 0.35 m is the largest real per-55 ms motion
+                // of a sprinting enemy (6.4 m/s).
+                float lm = sqrtf(lx * lx + ly * ly + lz * lz);
+                if (lm > 0.35f) { float k = 0.35f / lm; lx *= k; ly *= k; lz *= k; }
+                tgt.x += lx; tgt.y += ly; tgt.z += lz;
             }
         }
 
@@ -803,23 +854,71 @@ static NSData *FFSilentWAVData(void) {
         // rotate-direction fallback channel. The camera eye is preferred
         // when the pose walk is valid; the local head bone is the
         // second choice (it also tracks jump / crouch / prone).
+        // ============================================================
+        // #202 — THE EYE WAS SWITCHING SOURCE FROM TICK TO TICK.
+        // `lp.headBoneOK` is only YES on the ticks where the local pose
+        // walk succeeds, and it flickers — the 20:46 log shows the eye
+        // moving between the two candidate sources on a 1 s cadence:
+        //     eye=[-8.5,13.6,79.3]   (= local head, dy 1.34 over the feet)
+        //     eye=[-9.8, 9.7,71.0]   (= camPose, 2–3 m behind, and 9 m off
+        //                             when the camera read is bad:
+        //                             20:46:33 "eye jump 9.6m rejected")
+        // One pivot sits ON the head, the other 2–3 m behind it, so the
+        // direction (tgt − eye) changes by several degrees every time the
+        // source flips — at 48 m the 9 m camera error alone is 10.6°,
+        // which is exactly the err=10.9–12.6° in this log.
+        //
+        // The head is the right pivot (the row above already says so), so
+        // it is now the ONLY one: when the walk fails for a tick, the
+        // last MEASURED head-minus-feet offset is re-applied to the live
+        // feet (the same trick #198 uses per enemy) instead of jumping to
+        // the camera. camPose is used only after 5 s with no head at all.
         FFVector3 aimSrc = lp.headPos;
         BOOL srcFromCamPose = NO;
-        // 2026-12-18: with a real bone (UMA rig) the local head IS the eye
-        // — the camPose walk was 15–20° off (`viewDiag div=15`) and that
-        // offset was fed straight into the absolute solve.
-        if (lp.headBoneOK) {
-            aimSrc = lp.headPos;
-            srcFromCamPose = NO;
-        } else if ([reader camPoseValid]) {
-            float camXYZ[3] = {0.f, 0.f, 0.f};
-            [reader camEye:camXYZ];
-            if (isfinite(camXYZ[0]) && isfinite(camXYZ[1]) && isfinite(camXYZ[2]) &&
-                (fabsf(camXYZ[0]) > 0.01f || fabsf(camXYZ[1]) > 0.01f ||
-                 fabsf(camXYZ[2]) > 0.01f)) {
-                aimSrc.x = camXYZ[0]; aimSrc.y = camXYZ[1]; aimSrc.z = camXYZ[2];
-                srcFromCamPose = YES;
+        {
+            static FFVector3 sLocalHeadOff = {0.f, 1.34f, 0.f};
+            static CFAbsoluteTime sLocalHeadOffAt = 0;
+            static int sSrcPrev = -1;
+            static CFAbsoluteTime sSrcLogAt = 0;
+            if (lp.headBoneOK) {
+                sLocalHeadOff.x = lp.headPos.x - lp.worldPos.x;
+                sLocalHeadOff.y = lp.headPos.y - lp.worldPos.y;
+                sLocalHeadOff.z = lp.headPos.z - lp.worldPos.z;
+                if (sLocalHeadOff.y > 0.20f && sLocalHeadOff.y < 2.30f)
+                    sLocalHeadOffAt = nowT;
             }
+            BOOL offFresh = (nowT - sLocalHeadOffAt) < 5.0;
+            int srcNow = 0;
+            if (lp.headBoneOK) {
+                aimSrc = lp.headPos;                    // measured, live
+            } else if (offFresh) {
+                aimSrc = (FFVector3){
+                    lp.worldPos.x + sLocalHeadOff.x,
+                    lp.worldPos.y + sLocalHeadOff.y,
+                    lp.worldPos.z + sLocalHeadOff.z };  // held stance, live feet
+                srcNow = 1;
+            } else if ([reader camPoseValid]) {
+                float camXYZ[3] = {0.f, 0.f, 0.f};
+                [reader camEye:camXYZ];
+                if (isfinite(camXYZ[0]) && isfinite(camXYZ[1]) && isfinite(camXYZ[2]) &&
+                    (fabsf(camXYZ[0]) > 0.01f || fabsf(camXYZ[1]) > 0.01f ||
+                     fabsf(camXYZ[2]) > 0.01f)) {
+                    aimSrc.x = camXYZ[0]; aimSrc.y = camXYZ[1]; aimSrc.z = camXYZ[2];
+                    srcFromCamPose = YES;
+                    srcNow = 2;
+                }
+            }
+            if (srcNow != sSrcPrev && nowT - sSrcLogAt > 2.0) {
+                sSrcLogAt = nowT;
+                void (^hs2)(NSString *) = reader.logHandler;
+                if (hs2) hs2([NSString stringWithFormat:
+                    @"aim: eye source %s → %s (%.1f,%.1f,%.1f)",
+                    sSrcPrev == 0 ? "head" : (sSrcPrev == 1 ? "head-held" :
+                                              (sSrcPrev == 2 ? "camPose" : "?")),
+                    srcNow == 0 ? "head" : (srcNow == 1 ? "head-held" : "camPose"),
+                    aimSrc.x, aimSrc.y, aimSrc.z]);
+            }
+            sSrcPrev = srcNow;
         }
         // #188 — EYE JUMP GUARD. At 3–8 m the eye position is the dominant
         // error term (0.6 m at 6 m = 5.7° of aim). The 13:23 log shows the
