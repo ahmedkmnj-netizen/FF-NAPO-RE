@@ -4780,7 +4780,9 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
             p.chestPos = (FFVector3){ wp.x + (pp.x - wp.x) * 0.72f,
                                       wp.y + dy * 0.72f,
                                       wp.z + (pp.z - wp.z) * 0.72f };
-            p.stanceDown = (dy < 1.35f);
+            // #197 — 1.35 split real standing bodies (1.28–1.44) down the
+            // middle and labelled them DOWN. Measured crouch is 1.00–1.10.
+            p.stanceDown = (dy < 1.15f);
             {
                 FFBoneCache bc = p.bones;
                 bc.pos[0] = p.headPos;
@@ -5403,8 +5405,10 @@ void FFDeathLatchClearAll(void) {
     for (int i = 0; i < 16; i++)
         if (sMemo[i].e == entity) { slot = i; break; }
     BOOL ok = NO;
-    int  missWhy = 0;            // 1 no pointer, 2 height band, 3 lateral
+    // #197: 4 = the chain answered with a ZEROED position (world origin)
+    int  missWhy = 0;            // 1 no pointer, 2 height band, 3 lateral, 4 zeroed
     float missDy = 0.f, missLat = 0.f;
+    int  usefulN = 0, degenN = 0;   // chains that gave a real / a zeroed triple
     FFVector3 got = (FFVector3){0, 0, 0};
     FFMemory *mem = [FFMemory shared];
     for (int c = 0; c < kN && !ok; c++) {
@@ -5418,6 +5422,20 @@ void FFDeathLatchClearAll(void) {
         if (v[1] < -100.f || v[1] > 2000.f) continue;
         float dy = v[1] - feet.y;
         float dx = v[0] - feet.x, dz = v[2] - feet.z;
+        // #197 — A ZEROED POSE BUFFER IS NOT A STANCE. The 19:21 log shows
+        // four different bodies all reporting byte-identical
+        // `dy=-11.84 lat≈70`: subtract the feet and you land on (0,0,0),
+        // the world origin. That pooled pose slot was never filled (culled
+        // body, recent respawn, spectator slot). Counting that as
+        // "why=2/3 stance reject" was actively harmful: LEARN only runs
+        // when why==1, so the bodies that most needed learning were the
+        // ones that could never trigger it.
+        if (fabsf(v[0]) < 0.01f && fabsf(v[1]) < 0.01f && fabsf(v[2]) < 0.01f) {
+            degenN++;
+            if (!missWhy) missWhy = 4;
+            continue;
+        }
+        usefulN++;                       // a real position came back
         // The offsets are PROVEN, so this band is only a sanity net
         // against a stale pointer on a recycled entity. It has to admit a
         // PRONE head (~0.3 m) but not a corpse field on the floor.
@@ -5437,7 +5455,7 @@ void FFDeathLatchClearAll(void) {
     // hangs off +0x710 / +0xBB8 / +0xF18, all inside that window; a remote's
     // may sit higher) with a cap on how many objects we probe, so one
     // attempt can never stall the render tick.
-    if (!ok && missWhy == 1) {
+    if (!ok && usefulN == 0) {
         static CFAbsoluteTime sLearnAt = 0;
         static int sLearnTries = 0, sLearnHits = 0, sMapDumps = 0;
         void (^hl0)(NSString *) = self.logHandler;
@@ -5445,6 +5463,15 @@ void FFDeathLatchClearAll(void) {
             sLearnAt = tNow;
             sLearnTries++;
             int ptrN = 0, probed = 0, hitOff = 0, hitIn = 0;
+            // #197 NEAR — the 19:21 log proved the walk runs (161 pointers,
+            // 80 tries) but said nothing about HOW CLOSE it got, so "no hit"
+            // was still ambiguous: wrong region, or band only 30 cm off?
+            // Keep the three triplets closest to a head and print them even
+            // when none qualifies.
+            int   nearN = 0;
+            int   nearOff[3] = {0, 0, 0}, nearIn[3] = {0, 0, 0};
+            float nearDy[3] = {0, 0, 0}, nearLat[3] = {0, 0, 0};
+            float nearScore[3] = {1e9f, 1e9f, 1e9f};
             for (int off = 0x100; off + 8 <= 0x3000 && !ok; off += 8) {
                 uint64_t obj = 0;
                 if (![mem read:entity + (uint64_t)off to:&obj size:8]) continue;
@@ -5463,6 +5490,26 @@ void FFDeathLatchClearAll(void) {
                     if (!isfinite(a) || !isfinite(b) || !isfinite(c2)) continue;
                     float dy = b - feet.y;
                     float dx = a - feet.x, dz = c2 - feet.z;
+                    {
+                        float lat2 = sqrtf(dx * dx + dz * dz);
+                        if (dy > 0.10f && dy < 3.00f && lat2 < 3.00f) {
+                            float sc = fabsf(dy - 1.30f) + lat2;
+                            for (int q = 0; q < 3; q++) {
+                                if (sc >= nearScore[q]) continue;
+                                for (int w = 2; w > q; w--) {
+                                    nearScore[w] = nearScore[w - 1];
+                                    nearOff[w]   = nearOff[w - 1];
+                                    nearIn[w]    = nearIn[w - 1];
+                                    nearDy[w]    = nearDy[w - 1];
+                                    nearLat[w]   = nearLat[w - 1];
+                                }
+                                nearScore[q] = sc; nearOff[q] = off;
+                                nearIn[q] = o; nearDy[q] = dy; nearLat[q] = lat2;
+                                if (nearN < 3) nearN++;
+                                break;
+                            }
+                        }
+                    }
                     if (dy < 1.00f || dy > 2.10f) continue;
                     if (dx * dx + dz * dz > 0.60f * 0.60f) continue;
                     got = (FFVector3){ a, b, c2 };
@@ -5482,14 +5529,19 @@ void FFDeathLatchClearAll(void) {
                     (double)sqrtf((got.x - feet.x) * (got.x - feet.x) +
                                   (got.z - feet.z) * (got.z - feet.z)),
                     ptrN, probed, kN, sLearnHits]);
-            } else if (sLearnTries <= 3 || (sLearnTries % 8) == 0) {
+            } else if (sLearnTries <= 4 || (sLearnTries % 8) == 0) {
+                NSMutableString *ns = [NSMutableString string];
+                for (int q = 0; q < nearN; q++)
+                    [ns appendFormat:@"+0x%X/+0x%X dy=%.2f lat=%.2f  ",
+                        nearOff[q], nearIn[q],
+                        (double)nearDy[q], (double)nearLat[q]];
                 if (hl0) hl0([NSString stringWithFormat:
                     @"posePos: LEARN try #%d e=0x%llX feet=(%.1f,%.1f,%.1f) — "
-                    @"%d pointer(s) in +0x100..+0x2FFF, %d probed, NO head "
-                    @"triplet in band (1.00..2.10 m / 0.60 m lat); hits=%d",
+                    @"%d pointer(s) in +0x100..+0x2FFF, %d probed, no head in "
+                    @"band (1.00..2.10 m / 0.60 m lat); NEAREST %d: [%@] hits=%d",
                     sLearnTries, (unsigned long long)entity,
                     (double)feet.x, (double)feet.y, (double)feet.z,
-                    ptrN, probed, sLearnHits]);
+                    ptrN, probed, nearN, ns, sLearnHits]);
             }
         }
         // #196 PMAP — a one-off map of which 8-byte slots in the entity hold
@@ -5497,21 +5549,55 @@ void FFDeathLatchClearAll(void) {
         // +0xF18; printing the SAME map for up to 4 bodies makes the diff
         // that finds a remote body's head object visible in a single log,
         // instead of another round of guessing.
-        if (sMapDumps < 4) {
+        if (sMapDumps < 5) {
             sMapDumps++;
+            // #197 — a pointer list alone was not enough. For every pointer
+            // we now ask the only question that matters: does the object it
+            // points at CONTAIN a head-like position triple (0.30..2.30 m
+            // above the feet, within 1.20 m of the feet column)? The local
+            // player answers `+0x710 → +0x104`; whatever answers for a body
+            // whose +0x710 is NULL is the offset we are looking for, named
+            // outright instead of inferred.
             NSMutableString *ms = [NSMutableString string];
-            int n = 0;
-            for (int off = 0x100; off + 8 <= 0x2000 && n < 20; off += 8) {
+            int n = 0, probed = 0, headLike = 0;
+            for (int off = 0x100; off + 8 <= 0x2000; off += 8) {
                 uint64_t obj = 0;
                 if (![mem read:entity + (uint64_t)off to:&obj size:8]) continue;
                 if (obj < 0x100000000ULL || obj > 0x800000000ULL) continue;
-                [ms appendFormat:@"+0x%X->0x%llX ", off, (unsigned long long)obj];
                 n++;
+                if (probed >= 90) continue;
+                probed++;
+                uint8_t hb[0x120];
+                memset(hb, 0, sizeof(hb));
+                if (![mem read:obj to:hb size:sizeof(hb)]) continue;
+                int bestO = -1;
+                float bestDy = 0.f, bestLat = 1e9f;
+                for (int o = 0x00; o + 12 <= 0x120; o += 4) {
+                    float a = 0, b = 0, c2 = 0;
+                    memcpy(&a, hb + o, 4);
+                    memcpy(&b, hb + o + 4, 4);
+                    memcpy(&c2, hb + o + 8, 4);
+                    if (!isfinite(a) || !isfinite(b) || !isfinite(c2)) continue;
+                    if (fabsf(a) < 0.01f && fabsf(b) < 0.01f && fabsf(c2) < 0.01f)
+                        continue;
+                    float dy = b - feet.y;
+                    float dx = a - feet.x, dz = c2 - feet.z;
+                    float lat = sqrtf(dx * dx + dz * dz);
+                    if (dy < 0.30f || dy > 2.30f) continue;
+                    if (lat > 1.20f) continue;
+                    if (lat < bestLat) { bestLat = lat; bestDy = dy; bestO = o; }
+                }
+                if (bestO >= 0) {
+                    headLike++;
+                    if (headLike <= 6)
+                        [ms appendFormat:@"+0x%X>+0x%X dy=%.2f lat=%.2f | ",
+                            off, bestO, (double)bestDy, (double)bestLat];
+                }
             }
             if (hl0) hl0([NSString stringWithFormat:
-                @"posePos: PMAP e=0x%llX local=%d n=%d [%@]",
-                (unsigned long long)entity,
-                (entity == _localPlayer) ? 1 : 0, n, ms]);
+                @"posePos: PMAP e=0x%llX local=%d ptrs=%d probed=%d headLike=%d [%@]",
+                (unsigned long long)entity, (entity == _localPlayer) ? 1 : 0,
+                n, probed, headLike, ms]);
         }
     }
     if (ok) {
@@ -5537,7 +5623,7 @@ void FFDeathLatchClearAll(void) {
             void (^hm)(NSString *) = self.logHandler;
             if (hm) hm([NSString stringWithFormat:
                 @"posePos: MISS e=0x%llX why=%d dy=%.2f lat=%.2f known=%d "
-                @"(why: 1=no pointer 2=height band 3=lateral)",
+                @"(why: 1=no pointer 2=height band 3=lateral 4=zeroed pose)",
                 (unsigned long long)entity, missWhy,
                 (double)missDy, (double)missLat, kN]);
         }
