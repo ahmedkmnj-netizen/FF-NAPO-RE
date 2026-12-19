@@ -308,14 +308,50 @@ CGPoint FFESPProject(FFGameReader *reader, FFVector3 w, CGFloat VW, CGFloat VH);
         // bone resolver is not locked yet — it is the one visual that
         // makes "aim lệch đầu" immediately obvious.
         if (!b.dead && !b.mate && p) {
-            CGPoint ad = FFESPProject(reader, p.headPos, VW, VH);
-            if (isfinite(ad.x) && isfinite(ad.y)) {
-                CGPathAddEllipseInRect(headDot, NULL,
-                    CGRectMake(ad.x - 2.f, ad.y - 2.f, 4.f, 4.f));
-                // negative = the aim point is ABOVE the body top
-                _dotDy = (float)(ad.y - b.y);
-                _dotDx = (float)(ad.x - (b.x + b.width * 0.5f));
-                _dotN++;
+            // ============================================================
+            // #205 — THE DOT IS THE AIM POINT, NOT THE BOX.
+            // p.headPos is rewritten every ESP frame by refreshFrame: from
+            // the pose TABLE when the bone chain does not answer, so a dot
+            // drawn from it is a function of the box — which is exactly
+            // what the user kept seeing ("head point dính với esp").
+            // For the LOCKED body the dot now comes from the 60 Hz
+            // tracker, the same value the aim steers at. If the tracker
+            // has no measured head this frame the dot is NOT drawn at all
+            // — an absent dot is honest, a dot on the table height is not.
+            // ============================================================
+            BOOL locked = (p.address != 0 && p.address == [reader ffAimLockAddr]);
+            FFVector3 hp = p.headPos;
+            BOOL have = YES;
+            if (locked) {
+                float age = 0.f;
+                FFVector3 lh = {0.f, 0.f, 0.f};
+                if ([reader ffAimLockHead:&lh ageS:&age] && age < 0.25f) hp = lh;
+                else have = NO;
+            }
+            if (have) {
+                CGPoint ad = locked ? [reader w2sX:hp.x y:hp.y z:hp.z]
+                                    : FFESPProject(reader, hp, VW, VH);
+                CGPoint bg = locked ? [reader w2sX:hp.x y:p.worldPos.y z:hp.z]
+                                    : FFESPProject(reader, p.worldPos, VW, VH);
+                if (isfinite(ad.x) && isfinite(ad.y)) {
+                    // locked target: a wider ring so the aim point can be
+                    // told apart from the box corner at a glance
+                    CGFloat r = locked ? 5.f : 2.f;
+                    CGPathAddEllipseInRect(headDot, NULL,
+                        CGRectMake(ad.x - r, ad.y - r, r * 2.f, r * 2.f));
+                    if (locked && isfinite(bg.x) && isfinite(bg.y)) {
+                        // aim column: dot → the body's own feet. Points at
+                        // the BONE, not at the box, so if the column does
+                        // not end on the enemy the point is wrong.
+                        CGPathMoveToPoint(headDot, NULL, ad.x, ad.y);
+                        CGPathAddLineToPoint(headDot, NULL, ad.x, bg.y);
+                    }
+                    if (locked) {
+                        _dotDy = (float)(ad.y - b.y);   // <0 = above box top
+                        _dotDx = (float)(ad.x - (b.x + b.width * 0.5f));
+                        _dotN++;
+                    }
+                }
             }
         }
 

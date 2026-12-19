@@ -128,6 +128,14 @@ float FFPlayerChestHeight(FFPlayer *p);
 - (BOOL)ffHeadTrackTick:(FFPlayer *)p outHead:(FFVector3 *)head
                 outVel:(FFVector3 *)vel outLagS:(float *)lagS;
 - (void)ffHeadTrackReset;
+// #205 — the aim lock and the ESP must point at the SAME measured head.
+// The overlay used to draw its dot from p.headPos, which the 60 Hz ESP
+// refresh rewrote from the pose TABLE every frame — so the dot followed
+// the box, never the measured bone ("head point vẫn dính với esp").
+- (void)ffSetAimLock:(uint64_t)addr;
+- (uint64_t)ffAimLockAddr;
+- (BOOL)ffAimLockHead:(FFVector3 *)out ageS:(float *)ageS;
+- (const char *)ffHeadSrcName;   // "meas" | "held" | "none"
 - (int)ffHeadTrackStat:(float *)freshPct outLagMs:(float *)lagMs;
 // JKLBHBEFFAI physx pose (-1 = unknown this frame).
 - (int)poseFor:(uint64_t)player;

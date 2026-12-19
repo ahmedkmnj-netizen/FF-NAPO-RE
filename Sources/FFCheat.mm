@@ -522,6 +522,10 @@ static NSData *FFSilentWAVData(void) {
         // half of the 60 Hz ticks steered toward a position that was up to
         // 33 ms old — a running enemy outran the loop ("aim bắt không
         // kịp"). The chosen target is now re-read on EVERY aim tick.
+        // #205 — publish the lock so the ESP overlay draws ITS dot from the
+        // same measured head the aim uses (one number, one source).
+        [reader ffSetAimLock:(best ? best.address : 0)];
+
         if (best && nowT - sHeadRefreshAt >= 1.0f / 60.f) {
             sHeadRefreshAt = nowT;
             FFPlayer *t = best;
@@ -605,12 +609,29 @@ static NSData *FFSilentWAVData(void) {
                         sTrkVel[0] = tv.x; sTrkVel[1] = tv.y; sTrkVel[2] = tv.z;
                         sTrkHave = YES; sTrkLag = tlag;
                         sPrimeAddr = t.address;
-                    } else if (![reader refreshHeadFor:t]) {
-                        // last resort only: every chain failed AND the body
-                        // had no measured offset in the last 0.6 s
-                        float hh = FFPlayerHeadHeight(t);
-                        t.headPos = (FFVector3){wp.x, wp.y + hh, wp.z};
-                        t.chestPos = (FFVector3){wp.x, wp.y + FFPlayerChestHeight(t), wp.z};
+                    } else {
+                        // ============================================================
+                        // #205 — NO MEASURED HEAD ⇒ NO AIM. The user's standing
+                        // rule: the aim point may never be a hard-coded
+                        // height. `refreshHeadFor:` sets feet+table and would
+                        // hand the aim exactly that, so it is NOT called here.
+                        // The tracker already carried the body's own measured
+                        // offset for up to 1.5 s; past that this body has no
+                        // head we can vouch for, and steering at a guess is
+                        // what produced five rounds of "vẫn không vào đầu".
+                        // ============================================================
+                        static CFAbsoluteTime sNoHeadAt = 0;
+                        if (nowT - sNoHeadAt > 3.0) {
+                            sNoHeadAt = nowT;
+                            void (^hn)(NSString *) = reader.logHandler;
+                            if (hn) hn([NSString stringWithFormat:
+                                @"aim: NO measured head for %@ after 1.5 s of "
+                                @"carry — aim released this tick (never the "
+                                @"table height %.2f)",
+                                t.name.length ? t.name : @"?",
+                                (double)FFPlayerHeadHeight(t)]);
+                        }
+                        return;
                     }
                 }
             }
@@ -1370,7 +1391,7 @@ static NSData *FFSilentWAVData(void) {
             BOOL st = sAimStuck;
             BOOL co = [reader camEyeBoneSource];
             h([NSString stringWithFormat:
-                @"aim(150) lock: %@ addr=0x%llX tgt=[%.1f,%.1f,%.1f] aimT=[%.1f,%.1f,%.1f] eye=[%.1f,%.1f,%.1f] headBest=[%.1f,%.1f,%.1f] scr=(%.0f,%.0f) dist=%.0fm err=%.1fdeg q=(%.3f,%.3f,%.3f,%.3f) ps=%d f=%d a=%d wrote=%d stuck=%d offScr=%d scoped=%d zoom=%.2f vpOK=%d stale=%d alive=%d self=%d mate=%d far=%d off=%d cone=%d tgtMate=%d tgtKn=%d tgtHeadH=%.2f hH=%.2f hOK=%d src=%@ path=%@ foc=%.0f lead=(%.1f,%.1f,%.1f) trk=%d tLag=%.2f",
+                @"aim(150) lock: %@ addr=0x%llX tgt=[%.1f,%.1f,%.1f] aimT=[%.1f,%.1f,%.1f] eye=[%.1f,%.1f,%.1f] headBest=[%.1f,%.1f,%.1f] scr=(%.0f,%.0f) dist=%.0fm err=%.1fdeg q=(%.3f,%.3f,%.3f,%.3f) ps=%d f=%d a=%d wrote=%d stuck=%d offScr=%d scoped=%d zoom=%.2f vpOK=%d stale=%d alive=%d self=%d mate=%d far=%d off=%d cone=%d tgtMate=%d tgtKn=%d tgtHeadH=%.2f hH=%.2f hOK=%d src=%@ path=%@ foc=%.0f lead=(%.1f,%.1f,%.1f) trk=%d tLag=%.2f hSrc=%s",
                 targetName, best ? best.address : 0ULL,
                 best ? best.worldPos.x : 0.f, best ? best.worldPos.y : 0.f, best ? best.worldPos.z : 0.f,
                 tgt.x, tgt.y, tgt.z,
@@ -1395,7 +1416,8 @@ static NSData *FFSilentWAVData(void) {
                 (haveScreen && haveFocal) ? (focalFromVP ? @"S" : @"Sv") : @"A",
                 (double)focalY,
                 sLeadLast[0], sLeadLast[1], sLeadLast[2],
-                sTrkHave ? 1 : 0, (double)sTrkLag]);
+                sTrkHave ? 1 : 0, (double)sTrkLag,
+                [reader ffHeadSrcName]]);
             // #150: candidate-gate summary, once per 6 log ticks — the
             // single number that answers "why is the aim not locking".
             if (nowT - sCandLogAt > 6.0) {

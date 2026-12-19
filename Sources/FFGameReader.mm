@@ -4775,8 +4775,9 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
 // A read that is fresh (matched to the newest sample) is used verbatim,
 // so this is still a measured point, never a table height.
 // ============================================================
-#define FF_TRK_SLOTS 24
-#define FF_TRK_RING  96
+#define FF_TRK_SLOTS 32
+#define FF_TRK_RING  240      // #205: 4.0 s at 60 Hz — the pose slot
+                              // of a remote body can be seconds stale
 
 typedef struct {
     uint64_t       ent;
@@ -4788,6 +4789,10 @@ typedef struct {
     int            offOK;
     float          lastLagS;
     int            okN, missN, carryN;
+    // #205 — the ONE head the aim and the ESP dot both use.
+    FFVector3      lastHead;
+    CFAbsoluteTime lastAt;
+    int            lastSrc;        // 1 measured, 2 held, 0 none
 } FFHeadTrk;
 
 static FFHeadTrk sTrk[FF_TRK_SLOTS];
@@ -4886,11 +4891,18 @@ static FFHeadTrk *ffTrkFor(uint64_t e) {
             if (d2 < bestD2) { bestD2 = d2; bestIdx = idx; }
         }
         if (bestIdx < 0) continue;
-        if (bestD2 > 0.45f * 0.45f) continue;      // no body column there
+        // #205 — 0.45 m was loose enough to accept a NEIGHBOUR standing
+        // beside the body, which is the other half of "the point is not
+        // on the real head". A head node is on its own column: every
+        // verified hit in the device logs is dx 0.00–0.09, dz 0.00–0.02.
+        if (bestD2 > 0.28f * 0.28f) continue;
         float dy = v[1] - s->feet[bestIdx].y;
         if (!isfinite(dy) || dy < 0.30f || dy > 2.25f) continue;
         float lag = (float)(now - s->at[bestIdx]);
-        if (lag < 0.f || lag > 1.60f) continue;
+        // #205 — the 21:17 log ran `lat=4.07 / 4.93 / 16.6 / 21.2` with
+        // `dy=1.28–1.34`, i.e. a head node that is SECONDS stale, not a
+        // wrong node. The ring is 4 s now, so allow the match.
+        if (lag < 0.f || lag > 3.90f) continue;
         // prefer the READ THAT BELONGS TO THE MOST RECENT MOMENT
         if (lag < accLag) {
             accLag = lag;
@@ -4918,12 +4930,13 @@ static FFHeadTrk *ffTrkFor(uint64_t e) {
         s->offAt = now;
         s->lastLagS = accLag;
         s->okN++;
-    } else if (s->offOK && now - s->offAt < 0.60) {
+    } else if (s->offOK && now - s->offAt < 1.50) {
         s->carryN++;                 // a read dropped out; keep the body's
-                                     // own measured offset for 0.6 s
+                                     // OWN measured offset for 1.5 s
     } else {
         s->offOK = NO;
         s->missN++;
+        s->lastSrc = 0;
         return NO;
     }
 
@@ -4935,10 +4948,49 @@ static FFHeadTrk *ffTrkFor(uint64_t e) {
         // lagged read: the OFFSET is measured, the FEET are now
         h = (FFVector3){ feet.x + s->off.x, feet.y + s->off.y, feet.z + s->off.z };
     }
+    s->lastHead = h;
+    s->lastAt   = now;
+    s->lastSrc  = haveAcc ? 1 : 2;
     if (head) *head = h;
     if (vel)  *vel  = fv;
     if (lagS) *lagS = s->lastLagS;
     return YES;
+}
+
+// ============================================================
+// #205 — AIM LOCK PUBLISHING
+// ============================================================
+// "head point vẫn dính với esp ko hề dính vào đầu thật": the dot was
+// drawn from p.headPos, and p.headPos is rewritten by the 60 Hz ESP
+// refresh from the pose TABLE. So the dot was a function of the box.
+// The tracker's measured head is now published here, and BOTH the aim
+// and the overlay dot read it — one number, one source.
+static uint64_t sAimLockAddr = 0;
+
+- (void)ffSetAimLock:(uint64_t)addr { sAimLockAddr = addr; }
+- (uint64_t)ffAimLockAddr { return sAimLockAddr; }
+
+- (BOOL)ffAimLockHead:(FFVector3 *)out ageS:(float *)ageS {
+    if (!sAimLockAddr) return NO;
+    for (int i = 0; i < FF_TRK_SLOTS; i++) {
+        if (sTrk[i].ent != sAimLockAddr) continue;
+        if (sTrk[i].lastSrc == 0) return NO;      // never a table height
+        if (out)   *out   = sTrk[i].lastHead;
+        if (ageS)  *ageS  = (float)(CFAbsoluteTimeGetCurrent() - sTrk[i].lastAt);
+        return YES;
+    }
+    return NO;
+}
+
+- (const char *)ffHeadSrcName {
+    if (!sAimLockAddr) return "none";
+    for (int i = 0; i < FF_TRK_SLOTS; i++) {
+        if (sTrk[i].ent != sAimLockAddr) continue;
+        if (sTrk[i].lastSrc == 0)
+            return (CFAbsoluteTimeGetCurrent() - sTrk[i].lastAt < 1.5) ? "held" : "none";
+        return (sTrk[i].lastSrc == 1) ? "meas" : "held";
+    }
+    return "none";
 }
 
 - (BOOL)refreshHeadFor:(FFPlayer *)p {
