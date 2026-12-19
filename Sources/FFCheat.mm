@@ -547,6 +547,35 @@ static NSData *FFSilentWAVData(void) {
         // same measured head the aim uses (one number, one source).
         [reader ffSetAimLock:(best ? best.address : 0)];
 
+        // ============================================================
+        // #211 — SEED EVERY CANDIDATE'S HEAD, NOT JUST THE LOCKED ONE.
+        // 22:42 log on build 210: `headTrk(204): fresh=0% carried=0` on
+        // EVERY line and `hSrc=table` on every lock, while the same log
+        // shows the rig path returning a real remote head
+        // (`posePos: TrìnhqanwHai +0x710 head=(6.58,13.60,82.96) dy=1.34
+        //   dx=0.00 dz=0.00` — dx/dz 0.00 = the point is on that body's own
+        // column). The tracker only ever polled the LOCKED body, and the
+        // lock changes target every 1–2 s, so a fresh lock always started
+        // with no history and fell back to the stance table.
+        // One candidate per tick, round-robin: a full sweep of 14 bodies
+        // takes ~0.23 s at 60 Hz for ~16 reads each — free.
+        // ============================================================
+        {
+            static NSUInteger sSeedI = 0;
+            NSUInteger pc2 = players.count;
+            for (NSUInteger k = 0; k < pc2; k++) {
+                NSUInteger idx = (sSeedI + k) % pc2;
+                FFPlayer *q = players[idx];
+                if (!q || !q.alive) continue;
+                if (q.address == lp.address || q.isTeammate) continue;
+                if (best && q.address == best.address) continue;  // already polled
+                FFVector3 h2 = {0.f, 0.f, 0.f}, v2 = {0.f, 0.f, 0.f};
+                float lg2 = 0.f;
+                [reader ffHeadTrackTick:q outHead:&h2 outVel:&v2 outLagS:&lg2];
+                sSeedI = idx + 1;
+                break;
+            }
+        }
         if (best && nowT - sHeadRefreshAt >= 1.0f / 60.f) {
             sHeadRefreshAt = nowT;
             FFPlayer *t = best;
@@ -618,6 +647,8 @@ static NSData *FFSilentWAVData(void) {
                 {
                     FFVector3 th = {0.f, 0.f, 0.f}, tv = {0.f, 0.f, 0.f};
                     float tlag = 0.f;
+                    FFVector3 seedOff = {0.f, 0.f, 0.f};   // #211
+                    float seedAge = 0.f;
                     if ([reader ffHeadTrackTick:t outHead:&th outVel:&tv outLagS:&tlag]) {
                         t.headPos    = th;
                         t.headHeight = th.y - wp.y;
@@ -642,6 +673,25 @@ static NSData *FFSilentWAVData(void) {
                         // still a MEASURED point, not a table row.
                         // ============================================================
                         sTrkSrc = 2;
+                    } else if ([reader ffHeadOffFor:t.address off:&seedOff ageS:&seedAge]) {
+                        // ============================================================
+                        // #211 — LEVEL 3: THIS BODY'S OWN MEASURED OFFSET,
+                        // taken from an earlier successful rig read (the
+                        // seeding sweep above), re-attached to the FRESH feet
+                        // that are read at 60 Hz every tick. This is the head
+                        // the body actually had, not a table row, and it moves
+                        // with the body because only the OFFSET is old.
+                        // ============================================================
+                        t.headPos    = (FFVector3){wp.x + seedOff.x,
+                                                   wp.y + seedOff.y,
+                                                   wp.z + seedOff.z};
+                        t.headHeight = seedOff.y;
+                        t.headBoneOK = YES;
+                        t.stanceDown = (seedOff.y < 1.15f) ? YES : NO;
+                        t.chestPos   = (FFVector3){wp.x + seedOff.x * 0.72f,
+                                                   wp.y + seedOff.y * 0.72f,
+                                                   wp.z + seedOff.z * 0.72f};
+                        sTrkSrc = 4;
                     } else {
                         // ============================================================
                         // #207 — LEVEL 4: THE STANCE TABLE, LABELLED.
@@ -1298,7 +1348,7 @@ static NSData *FFSilentWAVData(void) {
                         float turnAvg = sVpTurnN ? (sVpTurnSum / (float)sVpTurnN) : 0.f;
                         void (^hVR)(NSString *) = reader.logHandler;
                         if (hVR) hVR([NSString stringWithFormat:
-                            @"aimView(210): viewErr=%.1fdeg (view vs the POINT) "
+                            @"aimView(211): viewErr=%.1fdeg (view vs the POINT) "
                             @"turn=%.2fdeg/tick kView=%.2f moved=%d still=%d of %d",
                             (double)dReal, (double)turnAvg, (double)sViewK,
                             sVpMoved, sVpStill, sVpTurnN]);
@@ -1376,10 +1426,20 @@ static NSData *FFSilentWAVData(void) {
             float angPxDeg = atanf(pxErr / MAX(focalY, 1.f)) * 57.29578f;
             if (vErrDeg > 0.8f && angPxDeg > 0.8f) {
                 float r = angPxDeg / vErrDeg;    // how much the focal is off
-                if (r > 0.40f && r < 2.50f) {
-                    sFocK += (r - sFocK) * 0.10f;
-                    if (sFocK < 0.40f) sFocK = 0.40f;
-                    if (sFocK > 2.50f) sFocK = 2.50f;
+                // #211 — NARROW BAND. The 22:42 log's samples were
+                //   pxErr 70px→11.1° vs viewErr 15.0°  (r = 0.74)
+                //   pxErr 28px→ 4.5° vs viewErr  5.4°  (r = 0.83)
+                //   pxErr 68px→10.8° vs viewErr 11.5°  (r = 0.94)
+                // i.e. the focal we use is 6–35 % too small — a systematic,
+                // correctable error. But one bad frame produced r≈2 and
+                // walked focK to 1.83, which would double every step. The
+                // clamp is therefore 0.75–1.35: enough for the real error,
+                // not enough to destabilise the loop again (that mistake
+                // was #209).
+                if (r > 0.75f && r < 1.35f) {
+                    sFocK += (r - sFocK) * 0.05f;
+                    if (sFocK < 0.75f) sFocK = 0.75f;
+                    if (sFocK > 1.35f) sFocK = 1.35f;
                 }
             }
             focalUseX = focalX * sFocK;
@@ -1389,7 +1449,7 @@ static NSData *FFSilentWAVData(void) {
                 sFocLog = nowT;
                 void (^hf)(NSString *) = reader.logHandler;
                 if (hf) hf([NSString stringWithFormat:
-                    @"aimFoc(210): focK=%.2f pxErr=%.0fpx→%.1fdeg viewErr=%.1fdeg "
+                    @"aimFoc(211): focK=%.2f pxErr=%.0fpx→%.1fdeg viewErr=%.1fdeg "
                     @"(focal %.0f → %.0f)",
                     (double)sFocK, (double)pxErr, (double)angPxDeg,
                     (double)vErrDeg, (double)focalY, (double)focalUseY]);
@@ -1663,7 +1723,8 @@ static NSData *FFSilentWAVData(void) {
                 sLeadLast[0], sLeadLast[1], sLeadLast[2],
                 sTrkHave ? 1 : 0, (double)sTrkLag,
                 (sTrkSrc == 1) ? "track" :
-                ((sTrkSrc == 2) ? "pose" : ((sTrkSrc == 3) ? "table" : [reader ffHeadSrcName]))]);
+                ((sTrkSrc == 2) ? "pose" : ((sTrkSrc == 3) ? "table" :
+                 ((sTrkSrc == 4) ? "seed" : [reader ffHeadSrcName])))]);
             // #150: candidate-gate summary, once per 6 log ticks — the
             // single number that answers "why is the aim not locking".
             if (nowT - sCandLogAt > 6.0) {

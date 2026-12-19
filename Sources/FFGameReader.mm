@@ -4982,6 +4982,30 @@ static uint64_t sAimLockAddr = 0;
     return NO;
 }
 
+// ============================================================
+// #211 — SEEDED HEAD OFFSET FOR ANY BODY.
+// The 22:42 log shows the rig path DOES return a remote head
+// (`posePos: TrìnhqanwHai +0x710 head=(6.58,13.60,82.96) dy=1.34 dx=0.00
+// dz=0.00` — dx/dz 0.00 = the point sits on the body's own column), but the
+// tracker only ever polls the LOCKED body (`headTrk: fresh=0%` on every
+// line, `hSrc=table` on every lock: the lock changes target every 1-2 s and
+// the new body has no history). This accessor exposes the offset already
+// measured for ANY body, so the aim can start from a real head instantly.
+// ============================================================
+- (BOOL)ffHeadOffFor:(uint64_t)addr off:(FFVector3 *)out ageS:(float *)age {
+    if (!addr) return NO;
+    for (int i = 0; i < FF_TRK_SLOTS; i++) {
+        if (sTrk[i].ent != addr) continue;
+        if (!sTrk[i].offOK) return NO;
+        float a = (float)(CFAbsoluteTimeGetCurrent() - sTrk[i].offAt);
+        if (a < 0.f || a > 2.5f) return NO;
+        if (out) *out = sTrk[i].off;
+        if (age) *age = a;
+        return YES;
+    }
+    return NO;
+}
+
 - (const char *)ffHeadSrcName {
     if (!sAimLockAddr) return "none";
     for (int i = 0; i < FF_TRK_SLOTS; i++) {

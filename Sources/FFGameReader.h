@@ -125,6 +125,11 @@ float FFPlayerChestHeight(FFPlayer *p);
 // Runs once per aim tick (not once per pose-refresh window), keeps a
 // 1.6 s ring of that body's FEET and a measured head-minus-feet offset,
 // and returns a head that is attached to the body's own column.
+// #211 — the MEASURED head-minus-feet offset this body has already
+// published, whether or not it is the body we are aiming at. Lets the aim
+// start from a real head the moment the lock switches, instead of the
+// stance table.
+- (BOOL)ffHeadOffFor:(uint64_t)addr off:(FFVector3 *)out ageS:(float *)age;
 - (BOOL)ffHeadTrackTick:(FFPlayer *)p outHead:(FFVector3 *)head
                 outVel:(FFVector3 *)vel outLagS:(float *)lagS;
 - (void)ffHeadTrackReset;
