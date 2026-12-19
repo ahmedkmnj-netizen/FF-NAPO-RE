@@ -106,7 +106,15 @@ void FFAimStepScreen(const float cur[4],
     if (!(fx > 1.f)) fx = 1.f;
     if (!(fy > 1.f)) fy = 1.f;
     if (!(gain > 0.f)) gain = 1.f;
-    if (gain > 1.f) gain = 1.f;
+    // #209 — gain is allowed to EXCEED 1 now. The game's camera does not
+    // apply our whole quaternion step: the 21:59/22:00 logs measure the
+    // view turning 0.12–0.6 of the commanded step (`err=11.0deg` vs
+    // `turn=1.20deg/tick`, `err=3.1` vs `turn=0.49`), so a "full step"
+    // still needs 5–10 ticks to land — the user's "aim bắt chậm, cà giật".
+    // FFCheat now estimates that ratio live and commands the reciprocal.
+    // 4.0 is the ceiling: beyond it a single tick could overshoot by 4×
+    // the residual and the crosshair would ring around the head.
+    if (gain > 4.f) gain = 4.f;
 
     // Pixel offset → angle. tan(angle) = offset / focal.
     float angYaw   = atanf((tx - cx) / fx) * (float)signYaw;

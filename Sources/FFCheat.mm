@@ -259,6 +259,11 @@ static NSData *FFSilentWAVData(void) {
         int sTrkSrc = 0;                  // #207: 1 tracker, 2 pose chain, 3 table, 0 none
         static int sVpMoved = 0, sVpStill = 0, sVpTurnN = 0;
         static float sVpTurnSum = 0.f;
+        // #209 — closed-loop VIEW gain: how much of the commanded quaternion
+        // step the game's camera actually applies. Measured per tick by the
+        // view sampler, used to scale the next step by its reciprocal.
+        static float sPrevStepDeg = 0.f;
+        static float sViewK = 1.f;
         if (players.count == 0) return;
 
         FFPlayer *lp = [reader localPlayer];
@@ -956,6 +961,25 @@ static NSData *FFSilentWAVData(void) {
         }
         float maxStepRad = cfg.aimMaxTurnRate * 3.14159265f / 180.f * dt;
         if (maxStepRad < 0.05f) maxStepRad = 0.05f;   // ≥2.9° per tick (~170°/s)
+        // ============================================================
+        // #209 — CLOSED LOOP ON THE VIEW, NOT ON OUR OWN ARITHMETIC.
+        // The camera integrates only a FRACTION of the quaternion we write:
+        //   21:59:24  err=3.3°  → turn=2.01°/tick   (k≈0.6)
+        //   21:59:34  err=3.1°  → turn=0.49°/tick   (k≈0.16)
+        //   22:00:05  err=11.0° → turn=1.20°/tick   (k≈0.11)
+        // So a step equal to the residual needs 6–10 ticks — exactly the
+        // "aim bắt tâm vào đầu chậm, cà giật" report. Commanding the
+        // reciprocal of the measured k makes the point land in 1–2 ticks.
+        // Clamped: never weaker than the configured gain, never more than
+        // 3.5× (a 10° residual may then command 35°, the rate cap still
+        // bounds it, and k is re-measured every tick so a bad estimate
+        // self-corrects instead of ringing).
+        float gainEff = gain;
+        if (sViewK > 0.02f && sViewK < 0.99f) {
+            gainEff = gain / sViewK;
+            if (gainEff > 3.5f) gainEff = 3.5f;
+            if (gainEff < gain)  gainEff = gain;
+        }
 
         // ---- learned sign conventions ----------------------------------
         // A build whose quaternion pitch axis is inverted would make the
@@ -1198,6 +1222,25 @@ static NSData *FFSilentWAVData(void) {
                             sVpTurnSum += ang; sVpTurnN++;
                             if (ang > 0.15f) sVpMoved++;
                             else if (ang < 0.02f) sVpStill++;
+                            // #209 — HOW MUCH OF OUR STEP DOES THE GAME ACTUALLY
+                            // APPLY? `ang` is the view movement THIS tick, which
+                            // is the effect of LAST tick's commanded step
+                            // (sPrevStepDeg). The 21:59 log pairs them:
+                            //   err=11.0deg → turn=1.20deg/tick   (k = 0.11)
+                            //   err=3.1deg  → turn=0.49deg/tick   (k = 0.16)
+                            //   err=3.3deg  → turn=2.01deg/tick   (k = 0.61)
+                            // i.e. the camera integrates only a fraction of the
+                            // write, so "apply the whole residual each tick"
+                            // still needs 6–10 ticks. Estimate k live (EMA) and
+                            // command the reciprocal so the point lands in 1–2.
+                            if (sPrevStepDeg > 0.40f && ang > 0.02f) {
+                                float k = ang / sPrevStepDeg;
+                                if (k > 0.05f && k < 1.60f) {
+                                    sViewK += (k - sViewK) * 0.15f;
+                                    if (sViewK < 0.15f) sViewK = 0.15f;
+                                    if (sViewK > 1.00f) sViewK = 1.00f;
+                                }
+                            }
                         }
                         sPVF[0]=vfn[0]; sPVF[1]=vfn[1]; sPVF[2]=vfn[2]; sPVFOK=YES;
                     }
@@ -1247,9 +1290,9 @@ static NSData *FFSilentWAVData(void) {
                         float turnAvg = sVpTurnN ? (sVpTurnSum / (float)sVpTurnN) : 0.f;
                         void (^hVR)(NSString *) = reader.logHandler;
                         if (hVR) hVR([NSString stringWithFormat:
-                            @"aimView(208): viewErr=%.1fdeg (view vs the POINT) "
-                            @"turn=%.2fdeg/tick moved=%d still=%d of %d",
-                            (double)dReal, (double)turnAvg,
+                            @"aimView(209): viewErr=%.1fdeg (view vs the POINT) "
+                            @"turn=%.2fdeg/tick kView=%.2f moved=%d still=%d of %d",
+                            (double)dReal, (double)turnAvg, (double)sViewK,
                             sVpMoved, sVpStill, sVpTurnN]);
                         sVpMoved = 0; sVpStill = 0; sVpTurnN = 0; sVpTurnSum = 0.f;
                     }
@@ -1289,9 +1332,10 @@ static NSData *FFSilentWAVData(void) {
         if (haveScreen && haveFocal) {
             FFAimStepScreen(cur, (float)tScr.x, (float)tScr.y,
                             (float)screenCenter.x, (float)screenCenter.y,
-                            focalX, focalY, gain, maxStepRad,
+                            focalX, focalY, gainEff, maxStepRad,
                             sSignYaw, sSignPitch, q);
             err = FFQuatAngle(cur, q);
+            sPrevStepDeg = err * 57.29578f;   // #209: input of the k estimator
         } else {
             // #162 (user: "xoá hẳn absolute resolve"): the absolute
             // quaternion solve is GONE. It built a direction from the world
