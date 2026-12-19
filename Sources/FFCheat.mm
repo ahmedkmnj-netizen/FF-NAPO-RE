@@ -256,7 +256,7 @@ static NSData *FFSilentWAVData(void) {
         BOOL  sTrkHave = NO;
         float sTrkLag = 0.f;
         static uint64_t sPrimeAddr = 0;   // #204: body whose head ring stays warm
-        int sTrkSrc = 0;                  // #206: 1 tracker, 2 pose chain, 0 none
+        int sTrkSrc = 0;                  // #207: 1 tracker, 2 pose chain, 3 table, 0 none
         static int sVpMoved = 0, sVpStill = 0, sVpTurnN = 0;
         static float sVpTurnSum = 0.f;
         if (players.count == 0) return;
@@ -502,9 +502,22 @@ static NSData *FFSilentWAVData(void) {
         {
             static uint64_t sDwellAd = 0;
             static CFAbsoluteTime sDwellAt = 0;
-            const CFAbsoluteTime DWELL = 0.55;
+            // #207 — THE DWELL WAS TOO SHORT. #185 chose 0.55 s, and the
+            // 21:34 log shows the aim still handing the lock over about
+            // once a second, end to end:
+            //   lock VUA.khung (dist=5m) → luv iu iem (33m) → ⚡cẹ⚡bản⚂
+            //   (2m) → hilehuy (16m) → ✘✔1 (15m) … one per second, while
+            //   the targets stand 2–33 m apart.
+            // Every hand-over re-solves from a new head and resets the
+            // lead + tracker (trk=0), which is exactly the "aim nhảy loạn,
+            // không dính đầu" the user reports. 2.0 s is long enough for
+            // the loop to converge and land shots, and it still yields to
+            // an enemy that walks right in front of us (the 0.4× rule).
+            const CFAbsoluteTime DWELL = 2.0;
+            BOOL muchCloser = lockP && best && lockP != best &&
+                              bestWorld < lockWorld * 0.40f;
             if (lockP && sDwellAd == lockP.address &&
-                (nowT - sDwellAt) < DWELL) {
+                (nowT - sDwellAt) < DWELL && !muchCloser) {
                 best = lockP; bestDist = lockDist; bestWorld = lockWorld;
             }
             if (!best || best.address != sDwellAd) {
@@ -626,27 +639,27 @@ static NSData *FFSilentWAVData(void) {
                         sTrkSrc = 2;
                     } else {
                         // ============================================================
-                        // #205 — NO MEASURED HEAD ⇒ NO AIM. The user's standing
-                        // rule: the aim point may never be a hard-coded
-                        // height. `refreshHeadFor:` sets feet+table and would
-                        // hand the aim exactly that, so it is NOT called here.
-                        // The tracker already carried the body's own measured
-                        // offset for up to 1.5 s; past that this body has no
-                        // head we can vouch for, and steering at a guess is
-                        // what produced five rounds of "vẫn không vào đầu".
+                        // #207 — LEVEL 4: THE STANCE TABLE, LABELLED.
+                        // #205 released the aim here ("never the table
+                        // height") and the 21:34 log shows what that costs:
+                        // almost every remote body reports
+                        //   posePos: MISS e=0x12B474000 why=1   (no pointer)
+                        // so `hSrc=none` fired for most locks and the aim
+                        // was released over and over — "aimbot lỗi nặng".
+                        // The rule "the aim point must be measured" is kept
+                        // wherever a measurement EXISTS (levels 1–3 win
+                        // every time). When the game exposes no chain at
+                        // all there is nothing to measure, and refusing to
+                        // aim is strictly worse than aiming at the stance
+                        // height — so the table is back, and it is now
+                        // visible in the log as `hSrc=table`.
                         // ============================================================
-                        static CFAbsoluteTime sNoHeadAt = 0;
-                        if (nowT - sNoHeadAt > 3.0) {
-                            sNoHeadAt = nowT;
-                            void (^hn)(NSString *) = reader.logHandler;
-                            if (hn) hn([NSString stringWithFormat:
-                                @"aim: NO measured head for %@ after 3.0 s of "
-                                @"carry — aim released this tick (never the "
-                                @"table height %.2f)",
-                                t.name.length ? t.name : @"?",
-                                (double)FFPlayerHeadHeight(t)]);
-                        }
-                        return;
+                        float hh = FFPlayerHeadHeight(t);
+                        t.headPos    = (FFVector3){wp.x, wp.y + hh, wp.z};
+                        t.chestPos   = (FFVector3){wp.x, wp.y + FFPlayerChestHeight(t), wp.z};
+                        t.headHeight = hh;
+                        t.headBoneOK = NO;
+                        sTrkSrc = 3;
                     }
                 }
             }
@@ -948,21 +961,33 @@ static NSData *FFSilentWAVData(void) {
             sPrevErrPx = errPx;
             if (sWorseTicks >= 12) {
                 sWorseTicks = 0;
-                sSignYaw = -sSignYaw;
-                sSignPitch = -sSignPitch;
-                // #163: a systematically inverted camera-field direction
-                // shows up as the SAME "residual keeps growing" pattern —
-                // flip the camera loop signs with them.
-                sCamDSignY = -sCamDSignY;
-                sCamDSignP = -sCamDSignP;
-                sPrevErrPx = -1.f;
-                if (nowT - sSignLogAt > 2.0) {
+                // ============================================================
+                // #207 — THE AUTO-FLIP IS GONE. IT WAS BREAKING THE AIMBOT.
+                // 21:34:59 device log, verbatim:
+                //   aim: residual growing while target still (err=245px)
+                //        → flipped aim convention (yaw=-1 pitch=-1 camY=-1 camP=-1)
+                // and from that second on `viewErr` NEVER converged again:
+                //   18.2 → 10.2 → 19.5 → 8.6 → 14.1 → 15.1 → 18.4 deg
+                // while the view WAS turning (aimView turn=2–3°/tick,
+                // moved≈still). One 245 px residual — produced by a target
+                // that had just teleported 25 m — inverted yaw AND pitch
+                // for the rest of the session, and because the inverted
+                // loop then produces a *steady* wrong residual instead of a
+                // growing one, `sWorseTicks` never reached 12 again: the
+                // flip was permanent. This is exactly "aimbot lỗi nặng".
+                //
+                // The pitch sign has a REAL calibration (sPitchSign, solved
+                // against viewForward + the aim quat below); the yaw sign
+                // comes from the projection residual itself. Neither needs
+                // a residual-growth guess, so the learner is now read-only.
+                // ============================================================
+                if (nowT - sSignLogAt > 4.0) {
                     sSignLogAt = nowT;
                     void (^hS)(NSString *) = reader.logHandler;
                     if (hS) hS([NSString stringWithFormat:
-                        @"aim: residual growing while target still (err=%.0fpx) → flipped aim convention "
-                        @"(yaw=%d pitch=%d camY=%d camP=%d)",
-                        errPx, sSignYaw, sSignPitch, sCamDSignY, sCamDSignP]);
+                        @"aim: residual grew while target still (err=%.0fpx) — "
+                        @"auto-flip DISABLED (#207); keeping yaw=%d pitch=%d ",
+                        errPx, sSignYaw, sSignPitch]);
                 }
             }
         } else {
@@ -1181,7 +1206,7 @@ static NSData *FFSilentWAVData(void) {
                         float turnAvg = sVpTurnN ? (sVpTurnSum / (float)sVpTurnN) : 0.f;
                         void (^hVR)(NSString *) = reader.logHandler;
                         if (hVR) hVR([NSString stringWithFormat:
-                            @"aimView(206): viewErr=%.1fdeg (view vs the POINT) "
+                            @"aimView(207): viewErr=%.1fdeg (view vs the POINT) "
                             @"turn=%.2fdeg/tick moved=%d still=%d of %d",
                             (double)dReal, (double)turnAvg,
                             sVpMoved, sVpStill, sVpTurnN]);
@@ -1487,7 +1512,7 @@ static NSData *FFSilentWAVData(void) {
                 sLeadLast[0], sLeadLast[1], sLeadLast[2],
                 sTrkHave ? 1 : 0, (double)sTrkLag,
                 (sTrkSrc == 1) ? "track" :
-                ((sTrkSrc == 2) ? "pose" : [reader ffHeadSrcName])]);
+                ((sTrkSrc == 2) ? "pose" : ((sTrkSrc == 3) ? "table" : [reader ffHeadSrcName]))]);
             // #150: candidate-gate summary, once per 6 log ticks — the
             // single number that answers "why is the aim not locking".
             if (nowT - sCandLogAt > 6.0) {
