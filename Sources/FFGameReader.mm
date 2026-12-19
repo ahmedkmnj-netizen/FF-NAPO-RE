@@ -4716,6 +4716,9 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
         bc.ref = wp;
         p.bones = bc;
     }
+    // #193 — head-source success counters (file scope, shared by the block
+    // below and by the next block).
+    static int sPoseOK = 0, sPoseAll = 0;
 
     // ================================================================
     // #190 — HEAD SOURCE #P: THE ANIMATED POSE OBJECT (Player+0x710)
@@ -4726,6 +4729,7 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
     // chain below is untouched — no behaviour is removed, only fronted.
     {
         FFVector3 pp;
+        sPoseAll++;                        // #193: honest denominator
         if ([self ffPosePos:p.address feet:wp out:&pp]) {
             float dy = pp.y - wp.y;
             p.headPos    = pp;
@@ -4747,10 +4751,8 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
             }
             static uint64_t sPoseEnt = 0;
             static CFAbsoluteTime sPoseAt = 0;
-            static int sPoseOK = 0, sPoseAll = 0;
             static CFAbsoluteTime sPoseSumAt = 0;
             CFAbsoluteTime tP = CFAbsoluteTimeGetCurrent();
-            sPoseAll++;
             sPoseOK++;
             // #192: rate-limited to one line per 2 s. The old
             // `entity changed` test fired on every call in the multi-entity
@@ -4771,8 +4773,8 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
                 sPoseSumAt = tP;
                 void (^hs)(NSString *) = self.logHandler;
                 if (hs) hs([NSString stringWithFormat:
-                    @"posePos: %d/%d head reads real (Player+0x710) — the rest "
-                    @"fall through to the bone chain", sPoseOK, sPoseAll]);
+                    @"posePos: %d/%d entity ticks got a MEASURED head "
+                    @"(all chains) — the rest fall back", sPoseOK, sPoseAll]);
                 sPoseOK = 0; sPoseAll = 0;
             }
             return YES;
@@ -5330,64 +5332,97 @@ void FFDeathLatchClearAll(void) {
 // sweeps — because it now runs for EVERY entity on the 60 Hz aim path.
 - (BOOL)ffPosePos:(uint64_t)entity feet:(FFVector3)feet out:(FFVector3 *)out {
     if (!entity || entity < 0x100000000ULL || entity > 0x800000000ULL) return NO;
-    // #191 — one-entry-per-entity memo. The +0x710 read drops out for a
+    // #191 — one-entry-per-entity memo. The chain read drops out for a
     // tick now and then (recycled entity, teleport, LOD cull on a distant
     // avatar). Without this the head collapsed back to the 1.62 m pose
     // constant for that tick, the box jumped 28 cm and `src` flipped
-    // bone→pose→bone — visible as the eye jitter in the 14:39 log. A good
-    // read is now kept for 0.35 s while the feet stay put.
+    // bone→pose→bone.
     static struct { uint64_t e; FFVector3 h; FFVector3 f; CFAbsoluteTime t; } sMemo[16];
     static int sMemoNext = 0;
+    // #193 — the set of (Player+ptr, innerOffset) pairs that produce a
+    // head, grown at runtime. 16:38 log, `posePos: MISS … why=1` on
+    // 0x142576000 / 0x142551000 / 0x142359000: for those entities ALL
+    // three known pointers are NULL, so no amount of retrying helps — the
+    // pointer lives at a different offset for that body. Instead of
+    // guessing again, run one bounded graph walk for the body and REMEMBER
+    // the pair that answered. A learned pair is tried for every entity,
+    // because they are all the same class.
+    static int kPtr[12], kIn[12];
+    static int kN = 0;
+    if (kN == 0) {
+        kPtr[0] = 0x710; kIn[0] = 0x104;   // dy 1.34, lateral 0.00
+        kPtr[1] = 0x710; kIn[1] = 0x114;
+        kPtr[2] = 0xBB8; kIn[2] = 0x18C;   // dy 1.28
+        kPtr[3] = 0xBB8; kIn[3] = 0x1B4;
+        kPtr[4] = 0xF18; kIn[4] = 0x04C;   // dy 1.29
+        kN = 5;
+    }
     CFAbsoluteTime tNow = CFAbsoluteTimeGetCurrent();
     int slot = -1;
     for (int i = 0; i < 16; i++)
         if (sMemo[i].e == entity) { slot = i; break; }
     BOOL ok = NO;
-    int  hitChain = -1;
     int  missWhy = 0;            // 1 no pointer, 2 height band, 3 lateral
     float missDy = 0.f, missLat = 0.f;
     FFVector3 got = (FFVector3){0, 0, 0};
     FFMemory *mem = [FFMemory shared];
-    // Three chains, all proven by the 14:39/14:47 graph hunts on the local
-    // avatar. 0x710 is the animated pose object and is tried first; the
-    // others are the same head/neck read off neighbouring objects, used
-    // when an entity's 0x710 chain is not up yet:
-    //   entity+0x710 → +0x104 / +0x114   dy=1.34, lateral 0.00
-    //   entity+0xBB8 → +0x18C / +0x1B4   dy=1.29, lateral 0.42
-    //   entity+0xF18 → +0x04C            dy=1.29, lateral 0.42
-    static const struct { int ptr, a, b; } kChain[3] = {
-        { 0x710, 0x104, 0x114 },
-        { 0xBB8, 0x18C, 0x1B4 },
-        { 0xF18, 0x04C, 0x04C },
-    };
-    for (int c = 0; c < 3 && !ok; c++) {
-    uint64_t obj = 0;
-    if (![mem read:entity + (uint64_t)kChain[c].ptr to:&obj size:8] ||
-        obj < 0x100000000ULL || obj > 0x800000000ULL) { if (!missWhy) missWhy = 1; continue; }
-    {
-        const int kOff[2] = { kChain[c].a, kChain[c].b };
-        for (int i = 0; i < 2 && !ok; i++) {
-            if (i == 1 && kOff[1] == kOff[0]) break;
-            float v[3] = {0, 0, 0};
-            if (![mem read:obj + (uint64_t)kOff[i] to:v size:12]) continue;
-            if (!isfinite(v[0]) || !isfinite(v[1]) || !isfinite(v[2])) continue;
-            if (fabsf(v[0]) > 2000.f || fabsf(v[2]) > 2000.f) continue;
-            if (v[1] < -100.f || v[1] > 2000.f) continue;
-            float dy = v[1] - feet.y;
-            float dx = v[0] - feet.x, dz = v[2] - feet.z;
-            // The offset is PROVEN (+0x104 is the head), so the band is
-            // only a sanity net against a stale pointer on a recycled
-            // entity. It has to admit a PRONE head (~0.3 m) — the old
-            // 1.0 m floor sent every crawling enemy back to 1.62.
-            missDy = dy;
-            missLat = sqrtf(dx * dx + dz * dz);
-            if (dy < 0.30f || dy > 2.25f) { if (!missWhy) missWhy = 2; continue; }
-            if (dx * dx + dz * dz > 1.20f * 1.20f) { if (!missWhy) missWhy = 3; continue; }
-            got = (FFVector3){ v[0], v[1], v[2] };
-            hitChain = c;
-            ok = YES;
-        }
+    for (int c = 0; c < kN && !ok; c++) {
+        uint64_t obj = 0;
+        if (![mem read:entity + (uint64_t)kPtr[c] to:&obj size:8] ||
+            obj < 0x100000000ULL || obj > 0x800000000ULL) { if (!missWhy) missWhy = 1; continue; }
+        float v[3] = {0, 0, 0};
+        if (![mem read:obj + (uint64_t)kIn[c] to:v size:12]) continue;
+        if (!isfinite(v[0]) || !isfinite(v[1]) || !isfinite(v[2])) continue;
+        if (fabsf(v[0]) > 2000.f || fabsf(v[2]) > 2000.f) continue;
+        if (v[1] < -100.f || v[1] > 2000.f) continue;
+        float dy = v[1] - feet.y;
+        float dx = v[0] - feet.x, dz = v[2] - feet.z;
+        // The offsets are PROVEN, so this band is only a sanity net
+        // against a stale pointer on a recycled entity. It has to admit a
+        // PRONE head (~0.3 m) but not a corpse field on the floor.
+        missDy = dy;
+        missLat = sqrtf(dx * dx + dz * dz);
+        if (dy < 0.30f || dy > 2.25f) { if (!missWhy) missWhy = 2; continue; }
+        if (dx * dx + dz * dz > 1.20f * 1.20f) { if (!missWhy) missWhy = 3; continue; }
+        got = (FFVector3){ v[0], v[1], v[2] };
+        ok = YES;
     }
+    // #193 — one LEARN for a body whose known pointers are all NULL.
+    if (!ok && missWhy == 1) {
+        static CFAbsoluteTime sLearnAt = 0;
+        if (tNow - sLearnAt > 2.0) {
+            sLearnAt = tNow;
+            for (int off = 0x100; off + 8 <= 0x1000; off += 8) {
+                uint64_t obj = 0;
+                if (![mem read:entity + (uint64_t)off to:&obj size:8]) continue;
+                if (obj < 0x100000000ULL || obj > 0x800000000ULL) continue;
+                uint8_t buf[0x200];
+                memset(buf, 0, sizeof(buf));
+                if (![mem read:obj to:buf size:sizeof(buf)]) continue;
+                for (int o = 0x00; o + 12 <= 0x200; o += 4) {
+                    float a = 0, b = 0, c2 = 0;
+                    memcpy(&a, buf + o, 4);
+                    memcpy(&b, buf + o + 4, 4);
+                    memcpy(&c2, buf + o + 8, 4);
+                    if (!isfinite(a) || !isfinite(b) || !isfinite(c2)) continue;
+                    float dy = b - feet.y;
+                    float dx = a - feet.x, dz = c2 - feet.z;
+                    if (dy < 1.00f || dy > 2.10f) continue;
+                    if (dx * dx + dz * dz > 0.60f * 0.60f) continue;
+                    got = (FFVector3){ a, b, c2 };
+                    ok = YES;
+                    if (kN < 12) { kPtr[kN] = off; kIn[kN] = o; kN++; }
+                    void (^hl)(NSString *) = self.logHandler;
+                    if (hl) hl([NSString stringWithFormat:
+                        @"posePos: LEARNED entity+0x%X +0x%X for e=0x%llX "
+                        @"dy=%.2f lat=%.2f (known pairs now %d)",
+                        off, o, (unsigned long long)entity,
+                        (double)dy, (double)sqrtf(dx * dx + dz * dz), kN]);
+                    break;
+                }
+                if (ok) break;
+            }
+        }
     }
     if (ok) {
         if (slot < 0) { slot = sMemoNext; sMemoNext = (sMemoNext + 1) & 15; }
@@ -5395,43 +5430,26 @@ void FFDeathLatchClearAll(void) {
         sMemo[slot].h = got;
         sMemo[slot].f = feet;
         sMemo[slot].t = tNow;
-        {
-            static CFAbsoluteTime sChainAt = 0;
-            CFAbsoluteTime tC = CFAbsoluteTimeGetCurrent();
-            if (hitChain > 0 && tC - sChainAt > 8.0) {
-                sChainAt = tC;
-                void (^hc)(NSString *) = self.logHandler;
-                if (hc) hc([NSString stringWithFormat:
-                    @"posePos: chain %d (entity+0x%X) carried e=0x%llX — "
-                    @"0x710 was not usable for this one",
-                    hitChain, kChain[hitChain].ptr,
-                    (unsigned long long)entity]);
-            }
-        }
         if (out) *out = got;
         return YES;
     }
-    if (slot >= 0 && (tNow - sMemo[slot].t) < 0.35) {
+    if (slot >= 0 && (tNow - sMemo[slot].t) < 1.20) {
         float fdx = feet.x - sMemo[slot].f.x, fdz = feet.z - sMemo[slot].f.z;
         if (fdx * fdx + fdz * fdz < 1.00f) {   // feet still where they were
             if (out) *out = sMemo[slot].h;
             return YES;
         }
     }
-    // One miss line per 8 s tells us WHICH chain breaks per entity — that
-    // is the difference between "this enemy has no 0x710 pointer" and
-    // "the pointer is there but the triple is not a head".
     {
         static CFAbsoluteTime sMissAt = 0;
-        CFAbsoluteTime tM = CFAbsoluteTimeGetCurrent();
-        if (tM - sMissAt > 8.0) {
-            sMissAt = tM;
+        if (tNow - sMissAt > 8.0) {
+            sMissAt = tNow;
             void (^hm)(NSString *) = self.logHandler;
             if (hm) hm([NSString stringWithFormat:
-                @"posePos: MISS e=0x%llX why=%d dy=%.2f lat=%.2f "
+                @"posePos: MISS e=0x%llX why=%d dy=%.2f lat=%.2f known=%d "
                 @"(why: 1=no pointer 2=height band 3=lateral)",
                 (unsigned long long)entity, missWhy,
-                (double)missDy, (double)missLat]);
+                (double)missDy, (double)missLat, kN]);
         }
     }
     if (slot >= 0) sMemo[slot].e = 0;
