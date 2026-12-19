@@ -974,12 +974,20 @@ static NSData *FFSilentWAVData(void) {
         // 3.5× (a 10° residual may then command 35°, the rate cap still
         // bounds it, and k is re-measured every tick so a bad estimate
         // self-corrects instead of ringing).
+        // ============================================================
+        // #210 — THE #209 OVERDRIVE IS REVERTED. IT MADE THE AIM WORSE.
+        // 22:32 device log, on build 209, with the reciprocal-gain hack live:
+        //     aimChk: dView=54.4        (was 1–16° on 208)
+        //     aimChk: dView=-230.2
+        //     aimView: viewErr=129.4deg / 54.5deg / 31.3deg
+        //     aim(150): err=18.4 / 21.1 / 25.9 deg   ← the commanded step
+        // `turn / prevStep` is NOT a clean gain estimate: `turn` also
+        // contains the TARGET's own motion and the projection's own drift,
+        // so dividing by it over-drove the write by 3.5× and flung the
+        // camera past the head. Measured, rejected, reverted.
+        // `kView` stays in the log as a DIAGNOSTIC only (`gainEff == gain`).
+        // ============================================================
         float gainEff = gain;
-        if (sViewK > 0.02f && sViewK < 0.99f) {
-            gainEff = gain / sViewK;
-            if (gainEff > 3.5f) gainEff = 3.5f;
-            if (gainEff < gain)  gainEff = gain;
-        }
 
         // ---- learned sign conventions ----------------------------------
         // A build whose quaternion pitch axis is inverted would make the
@@ -1290,7 +1298,7 @@ static NSData *FFSilentWAVData(void) {
                         float turnAvg = sVpTurnN ? (sVpTurnSum / (float)sVpTurnN) : 0.f;
                         void (^hVR)(NSString *) = reader.logHandler;
                         if (hVR) hVR([NSString stringWithFormat:
-                            @"aimView(209): viewErr=%.1fdeg (view vs the POINT) "
+                            @"aimView(210): viewErr=%.1fdeg (view vs the POINT) "
                             @"turn=%.2fdeg/tick kView=%.2f moved=%d still=%d of %d",
                             (double)dReal, (double)turnAvg, (double)sViewK,
                             sVpMoved, sVpStill, sVpTurnN]);
@@ -1329,10 +1337,68 @@ static NSData *FFSilentWAVData(void) {
         // ---- the step ---------------------------------------------------
         float q[4];
         float err = 0.f;                 // telemetry: applied step (rad)
+        // ============================================================
+        // #210 — FOCAL SELF-CALIBRATION: the commanded step was 5–10× the
+        // real error, which is why the crosshair never DWELLED on the head.
+        // 22:32 device log, one tick, two measurements of the same thing:
+        //     aim(150): scr=(357,180)  err=9.6deg   ← pixel error → angle
+        //     aimView:  viewErr=1.9deg              ← real angle to the point
+        // The view was 1.9° away and the loop commanded 9.6°: it overshoots
+        // by 5×, comes back, overshoots again — the "cà giật" the user sees,
+        // and the reason a head-sized target is never held.
+        // Cause: `FFAimStepScreen` converts pixels to an angle with the focal
+        // we believe the game has (`foc=359` or `569`), while the REAL camera
+        // focal is whatever it is. A wrong focal scales EVERY step.
+        // Fix: measure the true focal every tick from the two independent
+        // measurements — pxErr (projection) and viewErr (real view forward):
+        //     f_true = pxErr / tan(viewErr)
+        // and feed that to the step. Identity when they agree; clamped
+        // 0.40–2.50 and EMA-smoothed so one bad frame cannot rescale it.
+        // ============================================================
+        static float sFocK = 1.f;
+        float focalUseX = focalX, focalUseY = focalY;
+        if (haveScreen && haveFocal) {
+            float pex = (float)tScr.x - (float)screenCenter.x;
+            float pey = (float)tScr.y - (float)screenCenter.y;
+            float pxErr = sqrtf(pex * pex + pey * pey);
+            float vfz[3];
+            float vErrDeg = -1.f;
+            if (pxErr > 6.f && [reader viewForward:vfz]) {
+                float ax2 = tgt.x - aimSrc.x, ay2 = tgt.y - aimSrc.y,
+                      az2 = tgt.z - aimSrc.z;
+                float al2 = sqrtf(ax2*ax2 + ay2*ay2 + az2*az2);
+                if (al2 > 3.0f) {           // close range: the eye is a guess
+                    float c2 = (vfz[0]*ax2 + vfz[1]*ay2 + vfz[2]*az2) / al2;
+                    if (c2 > 1.f) c2 = 1.f; else if (c2 < -1.f) c2 = -1.f;
+                    vErrDeg = acosf(c2) * 57.29578f;
+                }
+            }
+            float angPxDeg = atanf(pxErr / MAX(focalY, 1.f)) * 57.29578f;
+            if (vErrDeg > 0.8f && angPxDeg > 0.8f) {
+                float r = angPxDeg / vErrDeg;    // how much the focal is off
+                if (r > 0.40f && r < 2.50f) {
+                    sFocK += (r - sFocK) * 0.10f;
+                    if (sFocK < 0.40f) sFocK = 0.40f;
+                    if (sFocK > 2.50f) sFocK = 2.50f;
+                }
+            }
+            focalUseX = focalX * sFocK;
+            focalUseY = focalY * sFocK;
+            static CFAbsoluteTime sFocLog = 0;
+            if (nowT - sFocLog > 5.0) {
+                sFocLog = nowT;
+                void (^hf)(NSString *) = reader.logHandler;
+                if (hf) hf([NSString stringWithFormat:
+                    @"aimFoc(210): focK=%.2f pxErr=%.0fpx→%.1fdeg viewErr=%.1fdeg "
+                    @"(focal %.0f → %.0f)",
+                    (double)sFocK, (double)pxErr, (double)angPxDeg,
+                    (double)vErrDeg, (double)focalY, (double)focalUseY]);
+            }
+        }
         if (haveScreen && haveFocal) {
             FFAimStepScreen(cur, (float)tScr.x, (float)tScr.y,
                             (float)screenCenter.x, (float)screenCenter.y,
-                            focalX, focalY, gainEff, maxStepRad,
+                            focalUseX, focalUseY, gainEff, maxStepRad,
                             sSignYaw, sSignPitch, q);
             err = FFQuatAngle(cur, q);
             sPrevStepDeg = err * 57.29578f;   // #209: input of the k estimator
