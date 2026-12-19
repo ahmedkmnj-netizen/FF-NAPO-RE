@@ -119,6 +119,13 @@ float FFPlayerChestHeight(FFPlayer *p);
 // Cheap per-frame update: recompute headPos/chestPos from the cached
 // nodes (falls back to the stance-aware constant when the skeleton is
 // not readable). Returns YES when the head came from a real bone.
+// #215 — the +0x710 / +0xBB8 / +0xF18 POSE CHAIN. This is the read that
+// actually answers on a remote body (`posePos: … +0x710 head=(12.81,9.69,
+// 85.92) dy=1.34 dx=-0.08 dz=0.05 stand` — 3043/8451 ticks = 36 %), while
+// `refreshHeadFor:` walks the UMA bone dictionary, which is all zeros on
+// this build (`bone=0`, `k2=[…] h2=0x…` with every float 0). Exposed so the
+// aim can use the measurement that exists instead of the stance table.
+- (BOOL)ffPosePos:(uint64_t)entity feet:(FFVector3)feet out:(FFVector3 *)out;
 - (BOOL)refreshHeadFor:(FFPlayer *)p;
 
 // #204 — DEDICATED 60 Hz HEAD TRACKER for the locked target.

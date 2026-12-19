@@ -281,7 +281,7 @@ static NSData *FFSilentWAVData(void) {
                 sDeadLog = td;
                 void (^hd)(NSString *) = reader.logHandler;
                 if (hd) hd([NSString stringWithFormat:
-                    @"aim(214): local hp=%d — dead, aim gated", lp.hp]);
+                    @"aim(215): local hp=%d — dead, aim gated", lp.hp]);
             }
             return;
         }
@@ -666,6 +666,7 @@ static NSData *FFSilentWAVData(void) {
                     float tlag = 0.f;
                     FFVector3 seedOff = {0.f, 0.f, 0.f};   // #211
                     float seedAge = 0.f;
+                    FFVector3 chainHead = {0.f, 0.f, 0.f}; // #215
                     if ([reader ffHeadTrackTick:t outHead:&th outVel:&tv outLagS:&tlag]) {
                         t.headPos    = th;
                         t.headHeight = th.y - wp.y;
@@ -679,6 +680,30 @@ static NSData *FFSilentWAVData(void) {
                         sTrkHave = YES; sTrkLag = tlag;
                         sTrkSrc = 1;
                         sPrimeAddr = t.address;
+                    } else if ([reader ffPosePos:t.address feet:wp out:&chainHead]) {
+                        // ============================================================
+                        // #215 — LEVEL 2 IS THE +0x710 POSE CHAIN, NOT THE BONE DICT.
+                        // The 23:42 log proves which read answers:
+                        //   posePos: ALP Meper￿ +0x710 head=(12.81,9.69,85.92)
+                        //            dy=1.34 dx=-0.08 dz=0.05 stand     ← 36 % of ticks
+                        //   bones: … all floats 0 / k2=[…] h2=0x…           ← the dict
+                        //          is EMPTY on this build (`bone=0`), so
+                        //          `refreshHeadFor:` returns nothing and
+                        //          every lock fell through to `hSrc=table`
+                        //          with `off=(0.00,1.34,0.00)`.
+                        // `dx=-0.08 dz=0.05` in that line is the lateral
+                        // component the user asked about: small, but it is a
+                        // MEASUREMENT, and it moves.
+                        // ============================================================
+                        t.headPos    = chainHead;
+                        t.headHeight = chainHead.y - wp.y;
+                        t.headBoneOK = YES;
+                        t.stanceDown = (t.headHeight < 1.15f) ? YES : NO;
+                        t.chestPos   = (FFVector3){
+                            wp.x + (chainHead.x - wp.x) * 0.72f,
+                            wp.y + (chainHead.y - wp.y) * 0.72f,
+                            wp.z + (chainHead.z - wp.z) * 0.72f };
+                        sTrkSrc = 5;
                     } else if ([reader refreshHeadFor:t] && t.headBoneOK) {
                         // ============================================================
                         // #206 — LEVEL 2: THE BODY'S OWN POSE CHAIN.
@@ -760,21 +785,36 @@ static NSData *FFSilentWAVData(void) {
                 // just a height); `spd=`/`v=` is the 60 Hz feet velocity
                 // the lead is driven by. If `spd` stays 0.0 while the
                 // enemy runs, the velocity source is broken again.
+                // #215 — `spd` was measured over the interval between LOG
+                // lines (2 s), and the guard `dt2 < 1.2` rejected exactly
+                // that, so it printed 0.0m/s while the enemy ran 2 m/s.
+                // It is now a short-window EMA updated on EVERY head tick.
                 static uint64_t sHdEnt = 0;
                 static FFVector3 sHdPrev = {0.f, 0.f, 0.f};
                 static CFAbsoluteTime sHdAt = 0;
-                float spd = 0.f, vx = 0.f, vy2 = 0.f, vz = 0.f;
+                static float sHdVel[3] = {0.f, 0.f, 0.f};
                 if (sHdEnt == t.address && sHdAt > 0) {
                     float dt2 = (float)(nowT - sHdAt);
-                    if (dt2 > 0.02f && dt2 < 1.2f) {
-                        vx = (t.headPos.x - sHdPrev.x) / dt2;
-                        vy2 = (t.headPos.y - sHdPrev.y) / dt2;
-                        vz = (t.headPos.z - sHdPrev.z) / dt2;
-                        spd = sqrtf(vx * vx + vy2 * vy2 + vz * vz);
+                    if (dt2 > 0.004f && dt2 < 0.35f) {
+                        float nvx = (t.headPos.x - sHdPrev.x) / dt2;
+                        float nvy = (t.headPos.y - sHdPrev.y) / dt2;
+                        float nvz = (t.headPos.z - sHdPrev.z) / dt2;
+                        float nm = sqrtf(nvx * nvx + nvy * nvy + nvz * nvz);
+                        if (nm < 14.f) {         // > 14 m/s = a bad read
+                            sHdVel[0] += (nvx - sHdVel[0]) * 0.35f;
+                            sHdVel[1] += (nvy - sHdVel[1]) * 0.35f;
+                            sHdVel[2] += (nvz - sHdVel[2]) * 0.35f;
+                        }
+                    } else if (dt2 >= 0.35f) {
+                        sHdVel[0] = sHdVel[1] = sHdVel[2] = 0.f;
                     }
+                } else {
+                    sHdVel[0] = sHdVel[1] = sHdVel[2] = 0.f;
                 }
                 sHdEnt = t.address;
                 sHdPrev = t.headPos; sHdAt = nowT;
+                float vx = sHdVel[0], vy2 = sHdVel[1], vz = sHdVel[2];
+                float spd = sqrtf(vx * vx + vy2 * vy2 + vz * vz);
                 if (hh) hh([NSString stringWithFormat:
                     @"aimHead: %@ wp=(%.1f,%.1f,%.1f) head=(%.1f,%.1f,%.1f) "
                     @"off=(%.2f,%.2f,%.2f) spd=%.1fm/s v=(%.1f,%.1f) "
@@ -1339,19 +1379,25 @@ static NSData *FFSilentWAVData(void) {
             }
             sCamPrev = (FFVector3){cx[0], cx[1], cx[2]};
             sCamPrevAt = nowT;
-            static CFAbsoluteTime sPivotLog = 0;
-            if (!camJunk && dcb > 8.0f && !camMoves) {
-                // frozen camera: keep the body pivot (old behaviour) but say so
-                if (nowT - sPivotLog > 5.0) {
-                    sPivotLog = nowT;
-                    void (^hf)(NSString *) = reader.logHandler;
-                    if (hf) hf([NSString stringWithFormat:
-                        @"aim(214): camera FROZEN %.1fm from body — "
-                        @"pivot falls back to the head", dcb]);
-                }
-                camJunk = YES;
+            // #215 — A 0.35 s TIMER, NOT A MOTION TEST.
+            // The 23:42 log shows the motion discriminator flip-flopping:
+            //   23:42:53  camera FROZEN 93.9m from body → pivot = head
+            //   23:43:00  camera 8.6m from local body → spectating, gated
+            //   23:43:01  aim ran again from eye=[4.3,9.7,80.8] (the stale
+            //             body) and produced raw yaw=+74.7 with the camera
+            //             way off (dView=21.0)
+            // i.e. between two samples the camera looked "still" and the
+            // aim silently fell back to a body that was metres away. A
+            // third-person camera NEVER sits more than 8 m from its body
+            // for a third of a second during play, so the rule is now
+            // simply: far for 0.35 s → do not aim at all.
+            static CFAbsoluteTime sFarSince = 0, sPivotLog = 0;
+            if (camJunk || dcb <= 8.0f) {
+                sFarSince = 0;
+            } else if (sFarSince == 0) {
+                sFarSince = nowT;
             }
-            if (!camJunk && dcb > 8.0f) {
+            if (!camJunk && dcb > 8.0f && sFarSince > 0 && (nowT - sFarSince) > 0.35) {
                 // The third-person camera orbits the body at 1.5-3.5 m. Ten
                 // to twenty-five metres means the camera is following a
                 // DIFFERENT body — spectating after death. Nothing we write
@@ -1360,10 +1406,11 @@ static NSData *FFSilentWAVData(void) {
                     sPivotLog = nowT;
                     void (^hp2)(NSString *) = reader.logHandler;
                     if (hp2) hp2([NSString stringWithFormat:
-                        @"aim(214): camera %.1fm from local body "
-                        @"(cam %.1f,%.1f,%.1f body %.1f,%.1f,%.1f) — "
-                        @"spectating, aim gated",
-                        dcb, cx[0], cx[1], cx[2], bx, by, bz]);
+                        @"aim(215): camera %.1fm from local body for %.2fs "
+                        @"(cam %.1f,%.1f,%.1f body %.1f,%.1f,%.1f camMoves=%d) "
+                        @"— spectating / dead / bad camera read, aim gated",
+                        dcb, (double)(nowT - sFarSince),
+                        cx[0], cx[1], cx[2], bx, by, bz, camMoves ? 1 : 0]);
                 }
                 return;
             }
@@ -1378,7 +1425,7 @@ static NSData *FFSilentWAVData(void) {
                     sPivotOkLog = nowT;
                     void (^hp3)(NSString *) = reader.logHandler;
                     if (hp3) hp3([NSString stringWithFormat:
-                        @"aimPivot(214): src=cam d=%.1fm (%.1f,%.1f,%.1f) "
+                        @"aimPivot(215): src=cam d=%.1fm (%.1f,%.1f,%.1f) "
                         @"body=%.1f,%.1f,%.1f",
                         dcb, cx[0], cx[1], cx[2], bx, by, bz]);
                 }
@@ -1513,7 +1560,7 @@ static NSData *FFSilentWAVData(void) {
                         float turnAvg = sVpTurnN ? (sVpTurnSum / (float)sVpTurnN) : 0.f;
                         void (^hVR)(NSString *) = reader.logHandler;
                         if (hVR) hVR([NSString stringWithFormat:
-                            @"aimView(214): viewErr=%.1fdeg (view vs the POINT) "
+                            @"aimView(215): viewErr=%.1fdeg (view vs the POINT) "
                             @"turn=%.2fdeg/tick kView=%.2f moved=%d still=%d of %d",
                             (double)dReal, (double)turnAvg, (double)sViewK,
                             sVpMoved, sVpStill, sVpTurnN]);
@@ -1614,7 +1661,7 @@ static NSData *FFSilentWAVData(void) {
                 sFocLog = nowT;
                 void (^hf)(NSString *) = reader.logHandler;
                 if (hf) hf([NSString stringWithFormat:
-                    @"aimFoc(214): focK=%.2f pxErr=%.0fpx→%.1fdeg viewErr=%.1fdeg "
+                    @"aimFoc(215): focK=%.2f pxErr=%.0fpx→%.1fdeg viewErr=%.1fdeg "
                     @"(focal %.0f → %.0f)",
                     (double)sFocK, (double)pxErr, (double)angPxDeg,
                     (double)vErrDeg, (double)focalY, (double)focalUseY]);
@@ -1889,7 +1936,8 @@ static NSData *FFSilentWAVData(void) {
                 sTrkHave ? 1 : 0, (double)sTrkLag,
                 (sTrkSrc == 1) ? "track" :
                 ((sTrkSrc == 2) ? "pose" : ((sTrkSrc == 3) ? "table" :
-                 ((sTrkSrc == 4) ? "seed" : [reader ffHeadSrcName])))]);
+                 ((sTrkSrc == 4) ? "seed" :
+                 ((sTrkSrc == 5) ? "chain" : [reader ffHeadSrcName]))))]);
             // #150: candidate-gate summary, once per 6 log ticks — the
             // single number that answers "why is the aim not locking".
             if (nowT - sCandLogAt > 6.0) {
