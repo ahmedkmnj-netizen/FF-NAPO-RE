@@ -3228,10 +3228,13 @@ static BOOL sSkelScanLocked = NO;  // stop scanning once an offset was found
     // head-band accept only (dy 1.05…2.15): #169's foot-level results
     // (dy=0.32, CONSTANT across avatars → the idxs parent chain
     // collapses to feet+0.32) leaked through the 0.30 envelope into
-    // headPos (tgtHeadH=0.45 — aim hit the ground). On a scanned miss,
-    // a boneIdxs probe dumps the parent array + raw locals of entries
-    // 0/1/7/17 (bone_Head = 17 in every dict order) so the next log
-    // shows WHY chains collapse and how to finish the job.
+    // headPos (tgtHeadH=0.45 — aim hit the ground). The #170 boneIdxs
+    // probe then proved idxs = real parent tree but entry.pos ≈ 0 for
+    // every non-root bone (STATIC bind skeleton) — so the #171 probe
+    // on a scanned miss maps the full 48-byte entry layout, the matrix
+    // object header (count fields + unread +0x28) and samples +0x28 as
+    // both a Vector3 array and a 48 B TRS list, hunting the animated
+    // positions.
     {
         static struct { uint64_t node; CFAbsoluteTime t; int32_t idx; } sSkl[256];
         CFAbsoluteTime tSk = CFAbsoluteTimeGetCurrent();
@@ -3279,15 +3282,23 @@ static BOOL sSkelScanLocked = NO;  // stop scanning once an offset was found
             *out = bestW;
             return YES;
         }
-        // #170: scanned-miss probe — WHY does every chain land at
-        // feet+0.32? Dump the parent array and the raw locals of the
-        // root/spine/hips/head entries. One shot per 30 s.
+        // #171: the #170 boneIdxs probe proved idxs = real parent tree
+        // and entry.pos = parent-local NEAR-ZERO (e17 stayed
+        // (-0.05,-0.01,0.01) across 30 s while the root moved) — this
+        // matrix is a STATIC bind skeleton, so no compose can produce
+        // a world head from it. This probe maps the full 48-byte entry
+        // layout (all 12 floats of entries 0/1/7/17), the matrix object
+        // header (count candidates at +0x0C/+0x10/+0x14 and the
+        // never-read +0x28 pointer), and samples +0x28 as BOTH a
+        // Vector3 array (12 B stride: i=0,4,7,17) and a 48 B TRS list
+        // (i=7,17) — one of them should carry the animated positions.
+        // One shot per 30 s.
         static CFAbsoluteTime sPrIx = 0;
         if (tSk - sPrIx > 30.0) {
             sPrIx = tSk;
             static const int mC[6] = {0x38, 0x40, 0x30, 0x48, 0x50, 0x28};
-            uint64_t list = 0, idxs = 0;
-            for (int mi = 0; mi < 6 && !list; mi++) {
+            uint64_t matrix = 0, list = 0, idxs = 0;
+            for (int mi = 0; mi < 6 && !matrix; mi++) {
                 uint64_t m = 0;
                 if (![mem read:nats[0] + (uint64_t)mC[mi] to:&m size:8]) continue;
                 if (m < 0x100000000ULL || m > 0x800000000ULL) continue;
@@ -3296,23 +3307,52 @@ static BOOL sSkelScanLocked = NO;  // stop scanning once an offset was found
                 if (![mem read:m + 0x20 to:&ix size:8]) continue;
                 if (l < 0x100000000ULL || l > 0x800000000ULL) continue;
                 if (ix < 0x100000000ULL || ix > 0x800000000ULL) continue;
-                list = l; idxs = ix;
+                matrix = m; list = l; idxs = ix;
             }
             if (list && idxs) {
-                uint32_t ix16[16] = {0};
-                [mem read:idxs to:ix16 size:64];
-                float e[4][3] = {{0,0,0},{0,0,0},{0,0,0},{0,0,0}};
+                uint64_t m0 = 0, m8 = 0, mA = 0, m28 = 0;
+                int cC = 0, cA = 0, cB = 0;
+                [mem read:matrix + 0x00 to:&m0 size:8];
+                [mem read:matrix + 0x08 to:&m8 size:8];
+                [mem read:matrix + 0x10 to:&mA size:8];
+                [mem read:matrix + 0x28 to:&m28 size:8];
+                [mem read:matrix + 0x0C to:&cC size:4];
+                [mem read:matrix + 0x10 to:&cA size:4];
+                [mem read:matrix + 0x14 to:&cB size:4];
+                NSMutableString *es = [NSMutableString string];
                 const int ei[4] = {0, 1, 7, 17};
-                for (int k = 0; k < 4; k++)
-                    [mem read:list + (uint64_t)48 * ei[k] to:e[k] size:12];
+                for (int k = 0; k < 4; k++) {
+                    float e[12] = {0};
+                    [mem read:list + (uint64_t)48 * ei[k] to:e size:48];
+                    [es appendFormat:@" e%d=[%.3f,%.3f,%.3f,%.3f|%.3f,%.3f,%.3f,%.3f|%.3f,%.3f,%.3f|%.3f]",
+                        ei[k], e[0], e[1], e[2], e[3], e[4], e[5], e[6],
+                        e[7], e[8], e[9], e[10], e[11]];
+                }
                 [self log:[NSString stringWithFormat:
-                    @"boneIdxs: e0=(%.2f,%.2f,%.2f) e1=(%.2f,%.2f,%.2f) e7=(%.2f,%.2f,%.2f) e17=(%.2f,%.2f,%.2f) idxs=[%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d]",
-                    e[0][0], e[0][1], e[0][2], e[1][0], e[1][1], e[1][2],
-                    e[2][0], e[2][1], e[2][2], e[3][0], e[3][1], e[3][2],
-                    (int)ix16[0], (int)ix16[1], (int)ix16[2], (int)ix16[3],
-                    (int)ix16[4], (int)ix16[5], (int)ix16[6], (int)ix16[7],
-                    (int)ix16[8], (int)ix16[9], (int)ix16[10], (int)ix16[11],
-                    (int)ix16[12], (int)ix16[13], (int)ix16[14], (int)ix16[15]]];
+                    @"boneEnt: m=0x%llX hdr=%llX/%llX/%llX cnt=(%d,%d,%d) m28=0x%llX%@",
+                    (unsigned long long)matrix, (unsigned long long)m0,
+                    (unsigned long long)m8, (unsigned long long)mA,
+                    cC, cA, cB, (unsigned long long)m28, es]];
+                if (m28 > 0x100000000ULL && m28 < 0x800000000ULL) {
+                    NSMutableString *ps = [NSMutableString string];
+                    static const int o12[4] = {0, 48, 84, 204};  // 12B: i=0,4,7,17
+                    for (int k = 0; k < 4; k++) {
+                        float v[3] = {0, 0, 0};
+                        if (![mem read:m28 + (uint64_t)o12[k] to:v size:12]) continue;
+                        [ps appendFormat:@" s12@%d=(%.2f,%.2f,%.2f)dy=%.2f",
+                            o12[k], v[0], v[1], v[2], v[1] - feet.y];
+                    }
+                    static const int o48[2] = {336, 816};       // 48B: i=7,17
+                    for (int k = 0; k < 2; k++) {
+                        float v[3] = {0, 0, 0};
+                        if (![mem read:m28 + (uint64_t)o48[k] to:v size:12]) continue;
+                        [ps appendFormat:@" s48@%d=(%.2f,%.2f,%.2f)dy=%.2f",
+                            o48[k], v[0], v[1], v[2], v[1] - feet.y];
+                    }
+                    [self log:[NSString stringWithFormat:
+                        @"boneP28: p=0x%llX%@",
+                        (unsigned long long)m28, ps]];
+                }
             }
         }
     }
