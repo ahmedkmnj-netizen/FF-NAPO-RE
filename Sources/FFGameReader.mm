@@ -34,6 +34,7 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
 // implementation below).
 @interface FFGameReader (FFDiag183)
 - (void)ffNodeDump:(uint64_t)node tag:(NSString *)tag feet:(FFVector3)feet;
+- (void)ffGraphHunt:(uint64_t)entity feet:(FFVector3)feet tag:(NSString *)tag;
 @end
 
 @implementation FFGameReader {
@@ -3304,9 +3305,13 @@ static BOOL sSkelScanLocked = NO;  // stop scanning once an offset was found
     CFAbsoluteTime nowB = CFAbsoluteTimeGetCurrent();
     BOOL allowWide = (nowB - sWideAt > 0.40);
     if (allowWide) sWideAt = nowB;
-    if (!sBonePosOff && allowWide) {
-        for (int o = 0x10; o <= 0x200 && nOff < 160; o += 4) offs[nOff++] = o;
-    }                                       // never on managed-as-native
+    (void)allowWide;
+    // #189 — the wide sweep is OFF. It never produced a bone in any build
+    // (13:33: `native TRS sweep finished (448 combinations, 0 in the head
+    // band)` and the object only carries identity quaternions), while it
+    // cost 232–300 ms per update when active. The eight explicit offsets
+    // below are still tried — they are free.
+    // never on managed-as-native
     uint64_t x = 0;
     if (![mem read:node + OFF_NODE_TRANSFORM to:&x size:8]) return NO;
     if (x < 0x100000000ULL || x > 0x800000000ULL) return NO;
@@ -4338,7 +4343,7 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
                 // fired once per entity on every refresh cycle (log spam).
                 static CFAbsoluteTime sNkAt = 0;
                 CFAbsoluteTime tNk = CFAbsoluteTimeGetCurrent();
-                if (tNk - sNkAt > 30.0) {
+                if (tNk - sNkAt > 60.0) {
                     sNkAt = tNk;
                     NSString *joined2 = [keys2 componentsJoinedByString:@","];
                     if (joined2.length > 400) joined2 = [joined2 substringToIndex:400];
@@ -4355,6 +4360,9 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
                     // so it never reached the log.
                     if (head)
                         [self ffNodeDump:head tag:@"local-head" feet:p.worldPos];
+                    // #189 — the one-hop graph hunt, same 60 s cadence.
+                    [self ffGraphHunt:p.address feet:p.worldPos
+                                  tag:@"local"];
                 }
             }
         }
@@ -5181,6 +5189,78 @@ void FFDeathLatchClearAll(void) {
 // passed nothing. The node itself is findable every single frame
 // (`bones: nodeDict via Player+0x16B8 … head=0x…`), so print its bytes and
 // read the layout off the log instead of searching for it.
+// #189 — ONE-HOP OBJECT-GRAPH HUNT.
+// The 13:33 log closed every bone route we had:
+//   bones: HEAD HUNT local-head — no (feet+1.0..2.25) triple in any slot
+//   bones: HEAD HUNT remote-head — no …
+//   bones: native TRS sweep finished (448 combinations, 0 in the head band)
+//   boneProbe.C 0x28A962300: l+4C=(0,0,1) l+50=(0,1,0) l+54=(1,0,0)
+//                            l+5C=(0,0,1) l+6C=(1,-0,0)
+//   boneProbe.quat 0x28A962300: +48=(0,0,0,1) +4C=(0,0,1,0) +50=(0,1,0,0)
+//                               +54=(1,0,0,0) +58=(0,0,0,1)
+// That is DECISIVE: the "native transform" holds only identity/axis
+// quaternions and no position at all — it is the STATIC BIND POSE. The
+// avatar is skinned in the native animation path; the managed Transform
+// objects are never updated in this build. No offset in that object can
+// ever give a head, which is why #167…#188 all failed on the same wall.
+//
+// So widen the net instead of guessing again: walk ONE hop of the entity's
+// own pointer graph (+0x0000…+0x0FFF), read 0x200 bytes of every object it
+// points at, and look for a triple that IS the head (feet + 1.0…2.25 m,
+// within 1.2 m laterally). The local player is used because the answer is
+// known exactly. If a bone position is reachable at depth 1 this finds it;
+// if not, the question is answered for good.
+- (void)ffGraphHunt:(uint64_t)entity feet:(FFVector3)feet tag:(NSString *)tag {
+    if (!entity || entity < 0x100000000ULL || entity > 0x800000000ULL) return;
+    FFMemory *mem = [FFMemory shared];
+    int hits = 0, probed = 0;
+    uint64_t seen[64];
+    int nSeen = 0;
+    for (int off = 0; off + 8 <= 0x1000 && probed < 480; off += 8) {
+        uint64_t p = 0;
+        if (![mem read:entity + (uint64_t)off to:&p size:8]) continue;
+        if (p < 0x100000000ULL || p > 0x800000000ULL) continue;
+        BOOL dup = NO;
+        for (int i = 0; i < nSeen; i++) if (seen[i] == p) { dup = YES; break; }
+        if (dup) continue;
+        if (nSeen < 64) seen[nSeen++] = p;
+        probed++;
+        uint8_t buf[0x200];
+        memset(buf, 0, sizeof(buf));
+        if (![mem read:p to:buf size:sizeof(buf)]) continue;
+        for (int o = 0x00; o + 8 <= 0x200; o += 4) {
+            float a = 0, b = 0, c = 0;
+            memcpy(&a, buf + o, 4);
+            memcpy(&b, buf + o + 4, 4);
+            memcpy(&c, buf + o + 8, 4);
+            if (!isfinite(a) || !isfinite(b) || !isfinite(c)) continue;
+            if (fabsf(a) > 2000.f || fabsf(c) > 2000.f) continue;
+            if (b < -100.f || b > 2000.f) continue;
+            float dy = b - feet.y;
+            float dx = a - feet.x, dz = c - feet.z;
+            if (dy < 1.00f || dy > 2.25f) continue;
+            if (fabsf(dx) > 1.20f || fabsf(dz) > 1.20f) continue;
+            if (hits < 5) {
+                hits++;
+                [self log:[NSString stringWithFormat:
+                    @"bones: GRAPH HUNT %@ HIT entity+0x%X → 0x%llX +0x%X "
+                    @"= (%.2f,%.2f,%.2f) dy=%.2f dx=%.2f dz=%.2f",
+                    tag, off, (unsigned long long)p, o, a, b, c,
+                    dy, dx, dz]];
+            }
+        }
+    }
+    if (!hits)
+        [self log:[NSString stringWithFormat:
+            @"bones: GRAPH HUNT %@ — %d object(s) reachable from "
+            @"entity+0x0000..0x0FFF, none holds a feet+1.0..2.25 triple",
+            tag, probed]];
+    else
+        [self log:[NSString stringWithFormat:
+            @"bones: GRAPH HUNT %@ — %d hit(s) in %d object(s)",
+            tag, hits, probed]];
+}
+
 // #187 — automated HEAD hunt inside a bone-dict value.
 // The 13:22 dump settled the layout question: the thing the resolver calls
 // "the head node" is NOT a Transform. Its bytes are
@@ -5437,7 +5517,7 @@ void FFDeathLatchClearAll(void) {
         // #186 — every 5th diag line (~50 s) so it cannot be missed.
         {
             static int sDumpTick = 0;
-            if (h2 && (sDumpTick++ % 5) == 0)
+            if (h2 && (sDumpTick++ % 6) == 0)
                 [self ffNodeDump:h2 tag:@"remote-head" feet:p.worldPos];
         }
         [self log:[NSString stringWithFormat:
