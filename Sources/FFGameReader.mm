@@ -3614,7 +3614,7 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
     return YES;
 }
 
-- (BOOL)camRotReady { return sCamRotVer == 2; }   // 2 = probe write confirmed
+- (BOOL)camRotReady { return NO; }   // #194: disabled — see camRotTick
 - (uint64_t)camYawOffResolved { return sCamYawOff; }
 - (uint64_t)camPitchOffResolved { return sCamPitchOff; }
 
@@ -3657,6 +3657,42 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
 }
 
 - (void)camRotTick {
+    // ================================================================
+    // #194 — DEAD STOP. This hunt wrote float yaw/pitch pairs into
+    // Player+0x7F8 and CRASHED THE GAME. Proof from the .ips the user
+    // captured at 16:47:52 (incident 5F803E93…):
+    //
+    //   EXC_BAD_ACCESS  SIGSEGV  KERN_INVALID_ADDRESS at 0xbe0f5c293f24718c
+    //   faulting thread: com.apple.main-thread
+    //   UnityFramework → QuartzCore CA::DisplayLink::dispatch_items
+    //   vmRegionInfo: "0xbe0f5c293f24718c is not in any region"
+    //
+    // Split that "address" into its two 32-bit halves and it is not an
+    // address at all — it is two floats:
+    //   0x3f24718c =  0.642358   (+36.8°)
+    //   0xbe0f5c29 = -0.140000   ( -8.0°)
+    // i.e. exactly a yaw/pitch pair in radians. The game read those 8
+    // bytes at Player+0x7F8, treated them as a POINTER and dereferenced
+    // it. One second earlier this hunt had "confirmed" that field:
+    //
+    //   camRot OK(probe): obj=0x140C81000 yawOff=0x7F8 rad sign=-1
+    //            — probe moved the view 21.8 deg
+    //   aim: camLoop active=1 (off=0x7F8/0x0)
+    //
+    // The probe was lying: writing garbage into a live pointer also
+    // "moves the view" (it breaks the frame). A write-probe cannot tell
+    // "I found the yaw field" from "I just corrupted the player object".
+    // The aim quat channel (Player+0x1C94) has been proven correct for
+    // dozens of builds — this legacy sweep adds nothing but risk, so it
+    // is now permanently off, not "retired for this session".
+    static int sCamOffLogged = 0;
+    if (!sCamOffLogged) {
+        sCamOffLogged = 1;
+        [self log:@"camRot: DISABLED for good — the 0x7F8 write crashed the "
+                  @"game (SIGSEGV on a float pair read as a pointer); the aim "
+                  @"quat at Player+0x1C94 is the only rotation channel"];
+    }
+    return;
     if (sCamHuntRetired) return;
     // #163: yaw-only is NOT the finish line. The old top-level
     // `if (sCamRotVer == 2) return;` froze the resolver the moment a
@@ -4170,6 +4206,11 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
 // drive the camera (radians in; mode/sign handled here). This is the channel
 // the game itself reads when it builds the shot, so the shot follows.
 - (BOOL)camRotDriveYaw:(float)yawRad pitch:(float)pitchRad {
+    // #194 — NEVER WRITE. This is the call that put floats over the
+    // pointer at Player+0x7F8 and killed the process (see camRotTick).
+    // The aim quat write (Player+0x1C94) is the only rotation channel
+    // the cheat is allowed to touch from now on.
+    return NO;
     if (!sCamRotVer || !sCamRotObj) return NO;
     FFMemory *mem = [FFMemory shared];
     BOOL any = NO;

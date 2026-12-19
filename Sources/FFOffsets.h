@@ -288,7 +288,14 @@
 
 // --- Stance-dependent stand-in head heights (metres above the feet) ---
 // ONLY used when no bone can be read. The bone wins whenever it exists.
-#define HH_STANDING                     1.62f
+//
+// #194 — 1.62 was a guess and it was 28 cm too high. Since #190 the real
+// head is readable and every standing measurement lands on 1.34:
+//   Tougn1M1 1.34 / Nam673x55 1.39 1.41 1.43 1.44 / Dipp… 1.10 (crouch)
+//   ☛☛☛☛☚ 0.80 (prone)   refĩnacasino 1.38   ꧁༺TrưởℕᎶ 1.28
+// Those numbers ARE eye height on this build's rigs, so the fallback now
+// matches what the game actually does instead of aiming over helmets.
+#define HH_STANDING                     1.34f
 #define HH_CROUCHING                    1.10f
 #define HH_CREEPING                     0.75f
 #define HH_SITTING                      0.95f
