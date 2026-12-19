@@ -68,6 +68,12 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
     int      _posOffZ;            // scattered layout: x@_posOffset y@_posOffY z@_posOffZ
     int      _posOffY;
     FFVector3 _camPos;            // native camera world position (calibrated)
+    // #217 — the eye that `project:` ACTUALLY used this tick (after the
+    // stale/frozen fallbacks). The aim must pivot about exactly this point,
+    // otherwise the crosshair and the dot are computed from different
+    // places and no amount of gain tuning can close the gap.
+    FFVector3 _projEye;
+    BOOL      _projEyeOK;
     uint64_t _camNat;             // camera transform native (per-tick refresh)
     int      _camPosOff;          // offset where the camera position lives
     NSString *_localName;         // local player's name (world-avatar match)
@@ -1800,6 +1806,7 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     }
     }
 
+    _projEye = eye; _projEyeOK = YES;      // #217 — publish the eye in use
     float vx = pos.x - eye.x, vy = pos.y - eye.y, vz = pos.z - eye.z;
     float x = vx * sv.x + vy * sv.y + vz * sv.z;   // right
     float y = vx * u.x + vy * u.y + vz * u.z;   // up
@@ -2664,6 +2671,14 @@ static BOOL FFVPish(const float *m) {
 // Detects a frozen eye (player moves ≥4 m in 2 s while the eye does
 // not) so project() switches to the axis-derived eye.
 // ============================================================
+// #217 — the projection's own eye (see _projEye).
+- (BOOL)projEye:(float *)xyz ageS:(float *)age {
+    if (!_projEyeOK) return NO;
+    if (xyz) { xyz[0] = _projEye.x; xyz[1] = _projEye.y; xyz[2] = _projEye.z; }
+    if (age) *age = 0.f;
+    return YES;
+}
+
 - (void)camEye:(float *)xyz {
     if (xyz) { xyz[0] = _camPos.x; xyz[1] = _camPos.y; xyz[2] = _camPos.z; }
 }

@@ -281,7 +281,7 @@ static NSData *FFSilentWAVData(void) {
                 sDeadLog = td;
                 void (^hd)(NSString *) = reader.logHandler;
                 if (hd) hd([NSString stringWithFormat:
-                    @"aim(216): local hp=%d — dead, aim gated", lp.hp]);
+                    @"aim(217): local hp=%d — dead, aim gated", lp.hp]);
             }
             return;
         }
@@ -1389,8 +1389,20 @@ static NSData *FFSilentWAVData(void) {
         // the pivot the projection itself uses, so the commanded rotation
         // actually lands on the projected dot.
         {
+            // ============================================================
+            // #217 — PIVOT ABOUT THE EYE THE BOXES WERE DRAWN FROM.
+            // `camEye` is `_camPos`; the projection does NOT always use it:
+            // when the camera pose is stale or the walk fails, `project:`
+            // switches to the aim-quat derived eye (#143/#157). The 06:23
+            // log shows the consequence — `err` 3.9–12.1° at 4–10 m while
+            // every standing target inside `aimView` read 0.3–1.9°: the
+            // crosshair and the dot were computed from two different
+            // points, and no gain tuning can close that gap.
+            // `projEye:` publishes the exact eye used this tick.
+            // ============================================================
             float cx[3] = {0.f, 0.f, 0.f};
-            [reader camEye:cx];
+            BOOL pivotFromProj = [reader projEye:cx ageS:NULL];
+            if (!pivotFromProj) [reader camEye:cx];
             BOOL camJunk = !(isfinite(cx[0]) && isfinite(cx[1]) && isfinite(cx[2])) ||
                            cx[1] < 0.3f || cx[1] > 500.f ||
                            (fabsf(cx[0]) < 0.01f && fabsf(cx[2]) < 0.01f);
@@ -1426,8 +1438,24 @@ static NSData *FFSilentWAVData(void) {
             // third-person camera NEVER sits more than 8 m from its body
             // for a third of a second during play, so the rule is now
             // simply: far for 0.35 s → do not aim at all.
+            // #217 — SAFETY VALVE FOR A FROZEN LOCAL BODY.
+            // If the body read itself freezes (the 06:24 log sat on
+            // `body=15.4,9.5,84.3` for 15 s while the camera walked 19-34 m
+            // away), `dcb` is meaningless and gating would switch the aim
+            // off for the rest of the match. A body that has not moved
+            // 2 cm in 2 s while the camera moved is a STALE READ, not a
+            // spectate state — fall through and pivot on the (live) camera.
+            static FFVector3 sBodyPrev; static CFAbsoluteTime sBodyMoveAt = 0;
+            {
+                float bdx = bx - sBodyPrev.x, bdy = by - sBodyPrev.y,
+                      bdz = bz - sBodyPrev.z;
+                if (bdx * bdx + bdy * bdy + bdz * bdz > 0.0004f)
+                    sBodyMoveAt = nowT;
+                sBodyPrev = (FFVector3){bx, by, bz};
+            }
+            BOOL bodyFrozen = (sBodyMoveAt > 0 && (nowT - sBodyMoveAt) > 2.0f);
             static CFAbsoluteTime sFarSince = 0, sPivotLog = 0;
-            if (camJunk || dcb <= 8.0f) {
+            if (camJunk || dcb <= 8.0f || bodyFrozen) {
                 sFarSince = 0;
             } else if (sFarSince == 0) {
                 sFarSince = nowT;
@@ -1438,7 +1466,7 @@ static NSData *FFSilentWAVData(void) {
             // — the camera had just teleported 71 m (`cam moved` 49.9,27.1
             // → -13.1,60.0) — and produced viewErr=131°.
             BOOL farHard = (dcb > 20.0f);
-            if (!camJunk && dcb > 8.0f && (farHard ||
+            if (!camJunk && !bodyFrozen && dcb > 8.0f && (farHard ||
                 (sFarSince > 0 && (nowT - sFarSince) > 0.35))) {
                 // The third-person camera orbits the body at 1.5-3.5 m. Ten
                 // to twenty-five metres means the camera is following a
@@ -1448,7 +1476,7 @@ static NSData *FFSilentWAVData(void) {
                     sPivotLog = nowT;
                     void (^hp2)(NSString *) = reader.logHandler;
                     if (hp2) hp2([NSString stringWithFormat:
-                        @"aim(216): camera %.1fm from local body for %.2fs "
+                        @"aim(217): camera %.1fm from local body for %.2fs "
                         @"(cam %.1f,%.1f,%.1f body %.1f,%.1f,%.1f camMoves=%d) "
                         @"— spectating / dead / bad camera read, aim gated",
                         dcb, (double)(nowT - sFarSince),
@@ -1467,9 +1495,11 @@ static NSData *FFSilentWAVData(void) {
                     sPivotOkLog = nowT;
                     void (^hp3)(NSString *) = reader.logHandler;
                     if (hp3) hp3([NSString stringWithFormat:
-                        @"aimPivot(216): src=cam d=%.1fm (%.1f,%.1f,%.1f) "
-                        @"body=%.1f,%.1f,%.1f",
-                        dcb, cx[0], cx[1], cx[2], bx, by, bz]);
+                        @"aimPivot(217): src=%s d=%.1fm (%.1f,%.1f,%.1f) "
+                        @"body=%.1f,%.1f,%.1f bodyFrozen=%d",
+                        pivotFromProj ? "proj" : "cam",
+                        dcb, cx[0], cx[1], cx[2], bx, by, bz,
+                        bodyFrozen ? 1 : 0]);
                 }
             }
         }
@@ -1602,7 +1632,7 @@ static NSData *FFSilentWAVData(void) {
                         float turnAvg = sVpTurnN ? (sVpTurnSum / (float)sVpTurnN) : 0.f;
                         void (^hVR)(NSString *) = reader.logHandler;
                         if (hVR) hVR([NSString stringWithFormat:
-                            @"aimView(216): viewErr=%.1fdeg (view vs the POINT) "
+                            @"aimView(217): viewErr=%.1fdeg (view vs the POINT) "
                             @"turn=%.2fdeg/tick kView=%.2f moved=%d still=%d of %d",
                             (double)dReal, (double)turnAvg, (double)sViewK,
                             sVpMoved, sVpStill, sVpTurnN]);
@@ -1703,7 +1733,7 @@ static NSData *FFSilentWAVData(void) {
                 sFocLog = nowT;
                 void (^hf)(NSString *) = reader.logHandler;
                 if (hf) hf([NSString stringWithFormat:
-                    @"aimFoc(216): focK=%.2f pxErr=%.0fpx→%.1fdeg viewErr=%.1fdeg "
+                    @"aimFoc(217): focK=%.2f pxErr=%.0fpx→%.1fdeg viewErr=%.1fdeg "
                     @"(focal %.0f → %.0f)",
                     (double)sFocK, (double)pxErr, (double)angPxDeg,
                     (double)vErrDeg, (double)focalY, (double)focalUseY]);

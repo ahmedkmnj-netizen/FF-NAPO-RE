@@ -71,6 +71,8 @@ float FFPlayerChestHeight(FFPlayer *p);
 
 // #126 camera eye copy — overlay ghost-hold guard
 - (void)camEye:(float *)xyz;
+// #217 — the eye `project:` used for the boxes/dots this tick.
+- (BOOL)projEye:(float *)xyz ageS:(float *)age;
 // #150: YES while the camera pose walk is valid this session (the
 // camera-eye source the aimbot/ESP trust). Read-only.
 - (BOOL)camPoseValid;
