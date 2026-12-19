@@ -3220,48 +3220,52 @@ static BOOL sSkelScanLocked = NO;  // stop scanning once an offset was found
             }
         }
     }
-    // #169: SKELETON-ENTRY SCAN — the avatar's shared skeleton matrix
-    // (posExtFull's container) holds EVERY bone's local transform, but a
-    // bone's own index field resolves to the ROOT entry (posExtFull on
-    // head nodes returned dy=0.00). Enumerate entries 0..47 through the
-    // SAME validated compose path and keep the HIGHEST point inside the
-    // head window over these feet (head/hat beat hands by dy; col<1.0
-    // kills outstretched limbs). Per-node cache: full scan at most every
-    // 0.35 s, single-entry re-compose between (fresh bone locals).
+    // #170: SKELETON SCAN — throttled hard after #169's perf blow-up
+    // (8-slot cache thrashed across ~56 nodes → full 48-entry scans on
+    // nearly EVERY call → up=973…1407 ms, aim went stale and drifted
+    // off target). Now: direct-mapped 256-slot cache (fresh miss = two
+    // compares, ZERO reads), one full scan per 300 ms GLOBALLY, and a
+    // head-band accept only (dy 1.05…2.15): #169's foot-level results
+    // (dy=0.32, CONSTANT across avatars → the idxs parent chain
+    // collapses to feet+0.32) leaked through the 0.30 envelope into
+    // headPos (tgtHeadH=0.45 — aim hit the ground). On a scanned miss,
+    // a boneIdxs probe dumps the parent array + raw locals of entries
+    // 0/1/7/17 (bone_Head = 17 in every dict order) so the next log
+    // shows WHY chains collapse and how to finish the job.
     {
-        static struct { uint64_t node; CFAbsoluteTime t; int32_t idx; } sSkl[8];
-        static int sSklN = 0;
+        static struct { uint64_t node; CFAbsoluteTime t; int32_t idx; } sSkl[256];
         CFAbsoluteTime tSk = CFAbsoluteTimeGetCurrent();
-        int slot = -1;
-        for (int ci = 0; ci < sSklN; ci++)
-            if (sSkl[ci].node == node) { slot = ci; break; }
-        if (slot >= 0 && tSk - sSkl[slot].t < 0.35) {
+        int slot = (int)((node >> 4) & 255u);
+        if (sSkl[slot].node == node && tSk - sSkl[slot].t < 0.50) {
             if (sSkl[slot].idx >= 0) {
                 FFVector3 w = {0, 0, 0};
                 if ([self posExtIdx:x index:sSkl[slot].idx pos:&w rot:NULL]) {
                     float dy = w.y - feet.y;
                     float dx = w.x - feet.x, dz = w.z - feet.z;
-                    if (dy > 0.30f && dy < 2.20f &&
+                    if (dy > 1.05f && dy < 2.15f &&
                         fabsf(dx) < 1.0f && fabsf(dz) < 1.0f) {
                         *out = w;
                         return YES;
                     }
                 }
-                sSkl[slot].t = tSk;          // cooldown — no rescan each tick
+                sSkl[slot].t = tSk;
+                sSkl[slot].idx = -1;
             }
-            if (tSk - sSkl[slot].t < 0.35) return NO;   // fresh known-miss
+            return NO;                       // fresh known-miss: no reads
         }
+        static CFAbsoluteTime sSkLast = 0;   // global full-scan budget
+        if (tSk - sSkLast < 0.30) return NO; // retry next call, uncached
+        sSkLast = tSk;
         float bestDy = -1e9f; int32_t bestI = -1; FFVector3 bestW = {0, 0, 0};
         for (int i = 0; i < 48; i++) {
             FFVector3 w = {0, 0, 0};
             if (![self posExtIdx:x index:i pos:&w rot:NULL]) continue;
             float dy = w.y - feet.y;
             float dx = w.x - feet.x, dz = w.z - feet.z;
-            if (dy <= 0.30f || dy >= 2.20f) continue;
+            if (dy <= 1.05f || dy >= 2.15f) continue;
             if (fabsf(dx) >= 1.0f || fabsf(dz) >= 1.0f) continue;
             if (dy > bestDy) { bestDy = dy; bestI = i; bestW = w; }
         }
-        if (slot < 0) { slot = sSklN & 7; if (sSklN < 8) sSklN++; }
         sSkl[slot].node = node; sSkl[slot].t = tSk; sSkl[slot].idx = bestI;
         if (bestI >= 0) {
             static CFAbsoluteTime sSkLg = 0;
@@ -3274,6 +3278,42 @@ static BOOL sSkelScanLocked = NO;  // stop scanning once an offset was found
             }
             *out = bestW;
             return YES;
+        }
+        // #170: scanned-miss probe — WHY does every chain land at
+        // feet+0.32? Dump the parent array and the raw locals of the
+        // root/spine/hips/head entries. One shot per 30 s.
+        static CFAbsoluteTime sPrIx = 0;
+        if (tSk - sPrIx > 30.0) {
+            sPrIx = tSk;
+            static const int mC[6] = {0x38, 0x40, 0x30, 0x48, 0x50, 0x28};
+            uint64_t list = 0, idxs = 0;
+            for (int mi = 0; mi < 6 && !list; mi++) {
+                uint64_t m = 0;
+                if (![mem read:nats[0] + (uint64_t)mC[mi] to:&m size:8]) continue;
+                if (m < 0x100000000ULL || m > 0x800000000ULL) continue;
+                uint64_t l = 0, ix = 0;
+                if (![mem read:m + 0x18 to:&l size:8]) continue;
+                if (![mem read:m + 0x20 to:&ix size:8]) continue;
+                if (l < 0x100000000ULL || l > 0x800000000ULL) continue;
+                if (ix < 0x100000000ULL || ix > 0x800000000ULL) continue;
+                list = l; idxs = ix;
+            }
+            if (list && idxs) {
+                uint32_t ix16[16] = {0};
+                [mem read:idxs to:ix16 size:64];
+                float e[4][3] = {{0,0,0},{0,0,0},{0,0,0},{0,0,0}};
+                const int ei[4] = {0, 1, 7, 17};
+                for (int k = 0; k < 4; k++)
+                    [mem read:list + (uint64_t)48 * ei[k] to:e[k] size:12];
+                [self log:[NSString stringWithFormat:
+                    @"boneIdxs: e0=(%.2f,%.2f,%.2f) e1=(%.2f,%.2f,%.2f) e7=(%.2f,%.2f,%.2f) e17=(%.2f,%.2f,%.2f) idxs=[%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d]",
+                    e[0][0], e[0][1], e[0][2], e[1][0], e[1][1], e[1][2],
+                    e[2][0], e[2][1], e[2][2], e[3][0], e[3][1], e[3][2],
+                    (int)ix16[0], (int)ix16[1], (int)ix16[2], (int)ix16[3],
+                    (int)ix16[4], (int)ix16[5], (int)ix16[6], (int)ix16[7],
+                    (int)ix16[8], (int)ix16[9], (int)ix16[10], (int)ix16[11],
+                    (int)ix16[12], (int)ix16[13], (int)ix16[14], (int)ix16[15]]];
+            }
         }
     }
     // #168: nothing passed — dump BOTH candidate bases (nA = x+0x10
@@ -4288,8 +4328,9 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
             // #163: name-keyed head, but the sanity window still had to
             // tighten — −0.80…2.80 m / 1.80 m column also swallowed a
             // stale transform from a previous avatar ("aim 1 chỗ cố
-            // định"). Real heads: [0.30, 2.15] m, 1.30 m column.
-            if (dy > 0.30f && dy < 2.15f &&
+            // định"). #170: min 0.30→1.05 — skeleton results land at
+            // feet+0.32 and must never become a "head".
+            if (dy > 1.05f && dy < 2.15f &&
                 fabsf(bp.x - wp.x) < 1.30f && fabsf(bp.z - wp.z) < 1.30f) {
                 bp.y += 0.10f;              // skull base → hit centre
                 if (outHead) *outHead = bp;
@@ -4483,9 +4524,10 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
             // #163: the old window (−0.60…2.60 m, 1.60 m column) also
             // accepted shoulder-height and overhead (hat/weapon) nodes —
             // the resolver then aimed at ONE fixed body spot per enemy.
-            // A real head — standing, crouching or prone — lives in
-            // [0.30, 2.15] m and within 1.30 m of the feet.
-            if (dy > 0.30f && dy < 2.15f &&
+            // A real head — standing or crouching — lives in
+            // [1.05, 2.15] m and within 1.30 m of the feet (#170:
+            // 0.30 let foot-level skeleton results poison aim).
+            if (dy > 1.05f && dy < 2.15f &&
                 fabsf(bp.x - wp.x) < 1.30f && fabsf(bp.z - wp.z) < 1.30f) {
                 // +lift: the Head bone sits at the base of the skull; the
                 // hit collider / visual centre is ~0.10 m above it.
@@ -4499,7 +4541,7 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
                     if (p.chestNode) {
                         FFVector3 cp;
                         if ([self ffBoneWorld:p.chestNode feet:wp out:&cp] &&
-                            (cp.y - wp.y) > 0.15f && (cp.y - wp.y) < 1.80f &&
+                            (cp.y - wp.y) > 0.55f && (cp.y - wp.y) < 1.80f &&
                             fabsf(cp.x - wp.x) < 1.30f && fabsf(cp.z - wp.z) < 1.30f) {
                             p.chestPos = cp;
                             bc.pos[1] = cp;
@@ -4556,7 +4598,8 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
                 float dy = hp2.y - wp.y;
                 // #163: same tightened head envelope as above — the old
                 // −0.80…2.80 m window accepted knees and overhead props.
-                if (dy > 0.30f && dy < 2.15f &&
+                // #170: min 0.30→1.05, same foot-level poison guard.
+                if (dy > 1.05f && dy < 2.15f &&
                     fabsf(hp2.x - wp.x) < 1.30f && fabsf(hp2.z - wp.z) < 1.30f) {
                     hp2.y += 0.10f;                 // skull base → hit centre
                     p.headPos    = hp2;
