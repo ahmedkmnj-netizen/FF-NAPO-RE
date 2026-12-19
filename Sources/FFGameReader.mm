@@ -4752,7 +4752,12 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
             CFAbsoluteTime tP = CFAbsoluteTimeGetCurrent();
             sPoseAll++;
             sPoseOK++;
-            if (sPoseEnt != p.address || (tP - sPoseAt) > 15.0) {
+            // #192: rate-limited to one line per 2 s. The old
+            // `entity changed` test fired on every call in the multi-entity
+            // loop, which is why 14:47:54 printed ten posePos lines in the
+            // same second and buried the rest of the log.
+            if ((sPoseEnt != p.address) ? ((tP - sPoseAt) > 2.0)
+                                        : ((tP - sPoseAt) > 15.0)) {
                 sPoseEnt = p.address; sPoseAt = tP;
                 void (^hp)(NSString *) = self.logHandler;
                 if (hp) hp([NSString stringWithFormat:
