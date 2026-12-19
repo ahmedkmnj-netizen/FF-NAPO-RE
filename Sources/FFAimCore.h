@@ -55,6 +55,13 @@ void FFAimCoreAssistOff(uint64_t matchGame, uint64_t localPlayer, BOOL enable);
 
 // Aim from `eye` toward `tgt`. Returns YES when a channel accepted the
 // write. `silent` = only while firing. `firing` = trigger state.
+// #178 — diagnostics: the exact rotation we last wrote, and the inverse of
+// ffac_quatFromYawPitch, so the log can answer two questions in one line:
+//   did the write stick?      readback == wrote ?
+//   is the aim the VIEW?      camera yaw  == wrote yaw ?
+void FFAimCoreLastQuat(float out[4]);
+void FFAimCoreQuatYawPitch(const float q[4], float *yawDeg, float *pitchDeg);
+
 BOOL FFAimCoreAimAt(uint64_t localPlayer, const float eye[3],
                     const float tgt[3], BOOL silent, BOOL firing);
 

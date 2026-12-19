@@ -77,6 +77,7 @@
     [self addToggle:@"Drive Camera (real aim)" get:^BOOL{ return cfg.aimDriveCamera; } set:^(BOOL v){ cfg.aimDriveCamera = v; } atY:&y];
     // 2026-12-19 — aim pipeline (FFAimCore.h)
     [self addToggle:@"Kill Game Assist" get:^BOOL{ return cfg.aimKillGameAssist; } set:^(BOOL v){ cfg.aimKillGameAssist = v; } atY:&y];
+    [self addToggle:@"Aim khi ADS/Scope" get:^BOOL{ return cfg.aimOnAds; } set:^(BOOL v){ cfg.aimOnAds = v; } atY:&y];
     [self addToggle:@"Aim via Game API" get:^BOOL{ return cfg.aimManagedWrite; } set:^(BOOL v){ cfg.aimManagedWrite = v; } atY:&y];
     [self addToggle:@"Silent Aim" get:^BOOL{ return cfg.aimSilent; } set:^(BOOL v){ cfg.aimSilent = v; } atY:&y];
     

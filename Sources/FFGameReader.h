@@ -167,6 +167,11 @@ float FFPlayerChestHeight(FFPlayer *p);
 
 @end
 
+// #178 — diagnostics that must reach the ON-SCREEN LOG PANEL. NSLog goes
+// to the device syslog and is invisible in the app's log, which is why the
+// bone-layout probe never showed up in the 12:15 report.
+void FFDiagLog(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
+
 // #112: roster nickname for an entity (HMGPJFPFGNN key @Player+0x480) —
 // nil when the map is empty or the key has no nameplate entry.
 NSString *FFRosterNameForEntity(uint64_t addr);

@@ -12,6 +12,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdatomic.h>
+#include <stdarg.h>
 #ifndef MIN
 #define MIN(a,b) ((a)<(b)?(a):(b))
 #endif
@@ -2718,6 +2719,16 @@ static uint64_t FFStaticFieldsOfClass(uint64_t klass, const char *expectName) {
         return sf;
     }
     return 0;
+}
+
+void FFDiagLog(NSString *fmt, ...) {
+    if (!fmt) return;
+    va_list ap;
+    va_start(ap, fmt);
+    NSString *line = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    va_end(ap);
+    void (^h)(NSString *) = [FFGameReader shared].logHandler;
+    if (h) h(line);
 }
 
 - (BOOL)readFireState:(int *)aimType {

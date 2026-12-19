@@ -277,15 +277,33 @@ static NSData *FFSilentWAVData(void) {
         BOOL trigFire = [reader readFireState:&trigAim];
         static BOOL  sSawTrigger = NO;
         static CFAbsoluteTime sAimIdleLog = 0;
-        if (trigFire) sSawTrigger = YES;
-        if (!trigFire) {
+        // #179 — ENGAGEMENT. `m_FireController.IsButtonDown` is 1 only on the
+        // frames the game holds the trigger; on a semi-auto weapon that is
+        // one frame per shot, so the old hard gate gave the aim a single
+        // tick per bullet and the crosshair never had time to climb to the
+        // head ("bắn xong là aim thôi lên đầu"). Two additions, both
+        // conservative:
+        //   * aimHoldSecs — keep the gate open ~0.15 s after the last seen
+        //     fire sample, which bridges a semi-auto burst without dragging
+        //     the aim past the end of the shooting (the 12:02/12:15 reports
+        //     show fire=1 only ~1 sample in 5).
+        //   * aimOnAds — engaging while the scope/ADS is up is what the
+        //     player expects, and the shot direction is the same channel.
+        static CFAbsoluteTime sLastFireAt = 0;
+        if (trigFire) { sSawTrigger = YES; sLastFireAt = nowT; }
+        float holdS = cfg.aimHoldSecs > 0.f ? cfg.aimHoldSecs : 0.15f;
+        BOOL holdFire = (sLastFireAt > 0.0 &&
+                         (nowT - sLastFireAt) <= (CFAbsoluteTime)holdS);
+        BOOL engage = trigFire || holdFire || (cfg.aimOnAds && trigAim != 0);
+        if (!engage) {
             // Idle: aim is hard-gated while the trigger is dead. Log a
             // throttled idle line so the user can see the probe state.
             if (sSawTrigger && (nowT - sAimIdleLog > 1.0)) {
                 sAimIdleLog = nowT;
                 void (^h)(NSString *) = reader.logHandler;
                 if (h) h([NSString stringWithFormat:
-                    @"aim idle: fire=%d ads=%d (gated)", trigFire, trigAim]);
+                    @"aim idle: fire=%d ads=%d hold=%d (gated)",
+                    trigFire, trigAim, holdFire ? 1 : 0]);
             }
             return;
         }
@@ -740,11 +758,31 @@ static NSData *FFSilentWAVData(void) {
                 static CFAbsoluteTime sACLog = 0;
                 if (nowT - sACLog > 4.0) {
                     sACLog = nowT;
+                    // #178 — the two questions this line answers:
+                    //   1) does the write STICK?      readback vs wrote
+                    //   2) is the aim the actual VIEW? camera yaw vs wrote yaw
+                    // Both are read back independently (the quat from the
+                    // player object, the view from the VP matrix), so a dead
+                    // channel cannot hide behind our own bookkeeping.
+                    float wq[4] = { 0, 0, 0, 1 }, rbq[4] = { 0, 0, 0, 1 };
+                    FFAimCoreLastQuat(wq);
+                    [[FFMemory shared] read:lp.address + OFF_PLAYER_AIM_QUAT
+                                        to:rbq size:16];
+                    float wYaw = 0, wPit = 0, rYaw = 0, rPit = 0, camY = 0, camP = 0;
+                    FFAimCoreQuatYawPitch(wq, &wYaw, &wPit);
+                    FFAimCoreQuatYawPitch(rbq, &rYaw, &rPit);
+                    BOOL camOK = [reader camYawPitchYaw:&camY pitch:&camP];
+                    camY *= 57.29578f; camP *= 57.29578f;
                     void (^hAC)(NSString *) = reader.logHandler;
                     if (hAC) hAC([NSString stringWithFormat:@"%@ | %@ | %@ | %@ | ok=%d",
                                   FFAimCoreStatus(), FFMgrStatusString(),
                                   FFBoneStatusString(), FFBoneSrcStatus(),
                                   ok ? 1 : 0]);
+                    if (hAC) hAC([NSString stringWithFormat:
+                        @"aimChk: wrote=(%.1f,%.1f) readback=(%.1f,%.1f) "
+                        @"cam=(%.1f,%.1f) camOK=%d dView=%.1f dStick=%.1f",
+                        wYaw, wPit, rYaw, rPit, camY, camP, camOK ? 1 : 0,
+                        camY - wYaw, rYaw - wYaw]);
                 }
             }
             FFAimCoreEndTick();

@@ -52,6 +52,8 @@
     _aimManagedWrite = YES;   // aim qua API của game (FFAimCore)
     _aimSilent = NO;          // silent aim mặc định TẮT (bullet đi theo đầu, tâm không xoay)
     _aimKillGameAssist = YES; // tắt aim assist body-lock của game
+    _aimOnAds = YES;          // #179 ngắm (ADS/scope) là aim luôn
+    _aimHoldSecs = 0.15f;     // #179 cầu nối cho súng bán tự động
     
     // MISC defaults
     _noRecoil = NO;
@@ -96,6 +98,8 @@
     [ud setBool:_aimManagedWrite forKey:@"aimManagedWrite"];
     [ud setBool:_aimSilent forKey:@"aimSilent"];
     [ud setBool:_aimKillGameAssist forKey:@"aimKillGameAssist"];
+    [ud setBool:_aimOnAds forKey:@"aimOnAds"];
+    [ud setFloat:_aimHoldSecs forKey:@"aimHoldSecs"];
     
     // MISC
     [ud setBool:_noRecoil forKey:@"noRecoil"];
@@ -143,6 +147,8 @@
     if ([ud objectForKey:@"aimManagedWrite"]) _aimManagedWrite = [ud boolForKey:@"aimManagedWrite"];
     if ([ud objectForKey:@"aimSilent"]) _aimSilent = [ud boolForKey:@"aimSilent"];
     if ([ud objectForKey:@"aimKillGameAssist"]) _aimKillGameAssist = [ud boolForKey:@"aimKillGameAssist"];
+    if ([ud objectForKey:@"aimOnAds"]) _aimOnAds = [ud boolForKey:@"aimOnAds"];
+    if ([ud objectForKey:@"aimHoldSecs"]) _aimHoldSecs = [ud floatForKey:@"aimHoldSecs"];
     
     // MISC
     if ([ud objectForKey:@"noRecoil"]) _noRecoil = [ud boolForKey:@"noRecoil"];

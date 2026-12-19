@@ -1,6 +1,7 @@
 #import "FFBoneSolver.h"
 #import "FFManaged.h"
 #import "FFMemory.h"
+#import "FFGameReader.h"
 #import "FFOffsets.h"
 #import "FFBone.h"
 #include <string.h>
@@ -97,62 +98,92 @@ BOOL FFBoneComposeWorld(uint64_t boneTr, uint64_t rootTr,
 static uint64_t sCurEnt = 0;
 
 // ============================================================
-// 2026-12-19 (#175) — BONE POSITION AUTO-RESOLVER
+// 2026-12-19 (#175 → #178) — BONE POSITION AUTO-RESOLVER
 // ============================================================
-// Device log 12:02:09 proved the NODE side is solved:
+// What the device logs settled:
 //
-//   nodeDict via Player+0x16B8 count=18
-//   keys=[bone_Root,…,bone_Neck,bone_Head] head=0x13F0D5810
+//   12:02  bones: nodeDict via Player+0x16B8 count=18
+//          keys=[…,bone_Neck,bone_Head] head=0x142E18DB0        ← IDENTITY OK
+//   12:02  chase#1: tr=0x13F399940 nat=0x0
+//   12:15  boneMapDiag … h2=0x143002420 g718=0x143002480
+//                          g3=[-999,-999,-999] r58=(0,0,0)      ← POSITION DEAD
 //
-// and that the POSITION side is the only thing left:
+// and, after #175 shipped:
 //
-//   chase#1: tr=0x13F399940 nat=0x0        ← m_CachedPtr@+0x10 is ZERO
-//   r58 = (0.00,0.00,0.00)                 ← +0x58 zero on a bone node
+//   12:15  bones[1] node-only bone_Head + src: scanning        (5 minutes!)
 //
-// So in THIS build a bone node carries no cached world position, and the
-// "Transform" reachable from it is not a managed wrapper with a
-// m_CachedPtr (the external reader cannot call get_position anyway).
-// The world position therefore has to be RESOLVED, not looked up — same
-// idea as the camera yaw/pitch resolver, with a much better oracle:
-// a HEAD bone has to sit 1.3–2.1 m above the entity's own feet and at
-// most 0.95 m to the side. That is a geometric fact about the avatar,
-// so a wrong candidate cannot survive it.
+// i.e. the sweep of `node+off` and `node+0x10+off` over 0x10…0x180 found
+// nothing that sits in the head band of any entity. The conclusion is that
+// the world position is NOT a float3 hanging off the managed node or its
+// Transform wrapper — in this build those are pure IL2CPP wrappers and the
+// real data lives on the NATIVE object they point at.
 //
-//   path 1  node      + off
-//   path 2  Transform + off          (Transform = node+0x10)
-//   path 3  Transform2+ off          (Transform2 = Transform+0x10)
+// So the sweep is now three levels deep and describes each candidate by a
+// portable flat INDEX (the same index means the same layout on every
+// entity, which is what makes the two-entity confirmation possible):
 //
-// Each (path, off) is evaluated on EVERY entity seen; the layout is a
-// property of the build, so a candidate is latched only after it holds
-// for TWO different entities. Cost: 12 triplet reads per 0.5 s while
-// unresolved, ONE read per entity after — cheaper than the dictionary
-// walk it feeds.
+//   A  node                      + off    (0x00…0x17C)
+//   B  [node+0x10]               + off    (0x00…0x17C)   managed Transform
+//   C  [ [node+0x10] + 0x00…0x80 ] + off  (0x00…0x100)   native Transform
+//
+// C is the level the 12:15 log says we were missing: `m_CachedPtr` read 0
+// through the fixed +0x10 slot, but the pointer may simply live at another
+// slot of the managed object — so C tries them all.
+//
+// Oracle (unchanged and strict): a HEAD bone must sit 1.28–2.15 m above
+// THAT entity's own feet, ≤0.95 m to the side, and the same index must do
+// it on TWO different entities before it is latched.
 // ============================================================
 
-// A candidate layout seen on exactly one entity. It is only latched after
-// the SAME (path, off) also lands in the head band of a DIFFERENT entity —
-// that is what makes the guess a build property instead of a coincidence.
-typedef struct { int path, off; uint64_t ent; } FFBoneCand;
-#define FFBS_MAX_CAND 8
+#define FFBS_OFF_N      96                                   // 0x00…0x17C
+#define FFBS_NAT_OFF_N  65                                   // 0x00…0x100
+#define FFBS_NAT_PTR_N  17                                   // +0x00…0x80
+#define FFBS_MAX_CAND   12
+#define FFBS_SWEEP_LEN  (FFBS_OFF_N * 2 + FFBS_NAT_PTR_N * FFBS_NAT_OFF_N)
+
+typedef struct { int idx; uint64_t ent; } FFBoneCand;
 
 typedef struct {
-    int      path;          // 1/2/3, 0 = unresolved
-    int      off;
+    int      latched;                  // 1 = idx below is in use
+    int      idx;                      // latched flat index
+    int      cursor;                   // sweep position
+    int      exhausted;
     FFBoneCand cand[FFBS_MAX_CAND];
     int      nCand;
 } FFBoneSrcT;
-static FFBoneSrcT sSrc;
-static int  sScanPath = 1, sScanOff = 0x10;
-static char sSrcStatus[96] = "src: scanning";
+
+static FFBoneSrcT sSrc;                // zero-initialised: latched = 0
+static char sSrcStatus[128] = "src: scanning";
 static int  sProbed = 0;
 
-static uint64_t ffbs_srcBase(uint64_t node, int path) {
-    if (path == 1) return node;
-    uint64_t t = ffbs_r64(node + OFF_NODE_TRANSFORM);
-    if (!ffbs_ptr(t)) return 0;
-    if (path == 2) return t;
-    uint64_t t2 = ffbs_r64(t + OFF_MANAGED_CACHED_PTR);
-    return ffbs_ptr(t2) ? t2 : 0;
+// flat index → (object, offset). `t1` is the managed Transform, passed in so
+// the batch pays for it once.
+static BOOL ffbs_sweepAt(uint64_t node, uint64_t t1, int idx,
+                         uint64_t *baseOut, int *offOut) {
+    if (!baseOut || !offOut || idx < 0 || idx >= FFBS_SWEEP_LEN) return NO;
+    if (idx < FFBS_OFF_N) {                       // A — the node
+        *baseOut = node; *offOut = idx * 4; return YES;
+    }
+    idx -= FFBS_OFF_N;
+    if (idx < FFBS_OFF_N) {                       // B — managed Transform
+        if (!ffbs_ptr(t1)) return NO;
+        *baseOut = t1; *offOut = idx * 4; return YES;
+    }
+    idx -= FFBS_OFF_N;
+    if (!ffbs_ptr(t1)) return NO;
+    int po = idx / FFBS_NAT_OFF_N, of = idx % FFBS_NAT_OFF_N;   // C — native
+    uint64_t nat = ffbs_r64(t1 + (uint64_t)(po * 8));
+    if (!ffbs_ptr(nat)) return NO;
+    *baseOut = nat; *offOut = of * 4;
+    return YES;
+}
+
+static void ffbs_sweepName(int idx, char out[32]) {
+    if (idx < 0) { snprintf(out, 32, "none"); return; }
+    if (idx < FFBS_OFF_N) { snprintf(out, 32, "A+0x%X", idx * 4); return; }
+    if (idx < FFBS_OFF_N * 2) { snprintf(out, 32, "B+0x%X", (idx - FFBS_OFF_N) * 4); return; }
+    int k = idx - FFBS_OFF_N * 2;
+    snprintf(out, 32, "C[%d]+0x%X", (k / FFBS_NAT_OFF_N) * 8, (k % FFBS_NAT_OFF_N) * 4);
 }
 
 static BOOL ffbs_triplet(uint64_t base, int off, float out[3]) {
@@ -176,86 +207,120 @@ static BOOL ffbs_headBand(const float v[3], const float feet[3]) {
 }
 
 static BOOL ffbs_srcPos(uint64_t node, const float feet[3], float out[3]) {
-    if (!sSrc.path) return NO;
-    uint64_t base = ffbs_srcBase(node, sSrc.path);
-    if (!base) return NO;
+    if (!sSrc.latched) return NO;
+    uint64_t t1 = ffbs_r64(node + OFF_NODE_TRANSFORM);
+    uint64_t base = 0;
+    int off = 0;
+    if (!ffbs_sweepAt(node, t1, sSrc.idx, &base, &off)) return NO;
     float v[3] = { 0, 0, 0 };
-    if (!ffbs_triplet(base, sSrc.off, v)) return NO;
+    if (!ffbs_triplet(base, off, v)) return NO;
     if (!ffbs_headBand(v, feet)) return NO;
     out[0] = v[0]; out[1] = v[1]; out[2] = v[2];
     return YES;
 }
 
-// One-shot layout dump: tells us where the floats actually live when the
-// resolver cannot find them.
+// One-shot layout dump — visible in the app log (FFDiagLog). Logs the raw
+// words of the node / its Transform / the first native pointer, then every
+// triplet in a LOOSE body band, which is what pins the layout by hand when
+// the automatic sweep cannot.
 static void ffbs_probe(uint64_t node, const float feet[3]) {
     if (sProbed) return;
     sProbed = 1;
-    uint64_t bases[3] = { node, ffbs_r64(node + OFF_NODE_TRANSFORM), 0 };
-    if (ffbs_ptr(bases[1])) bases[2] = ffbs_r64(bases[1] + OFF_MANAGED_CACHED_PTR);
-    char buf[700];
-    int n = 0;
-    n += snprintf(buf + n, sizeof(buf) - n,
-                  "boneProbe: N=0x%llX T=0x%llX T2=0x%llX feet=(%.1f,%.1f,%.1f)",
-                  (unsigned long long)node, (unsigned long long)bases[1],
-                  (unsigned long long)bases[2], feet[0], feet[1], feet[2]);
+    uint64_t t1 = ffbs_r64(node + OFF_NODE_TRANSFORM);
+    uint64_t nat = ffbs_ptr(t1) ? ffbs_r64(t1) : 0;
+    FFDiagLog(@"boneProbe: N=0x%llX T1=0x%llX NAT0=0x%llX feet=(%.1f,%.1f,%.1f) "
+              @"nodeWords=%llX,%llX,%llX,%llX t1Words=%llX,%llX,%llX,%llX",
+              (unsigned long long)node, (unsigned long long)t1,
+              (unsigned long long)nat, feet[0], feet[1], feet[2],
+              (unsigned long long)ffbs_r64(node), (unsigned long long)ffbs_r64(node + 8),
+              (unsigned long long)ffbs_r64(node + 0x10), (unsigned long long)ffbs_r64(node + 0x18),
+              (unsigned long long)(ffbs_ptr(t1) ? ffbs_r64(t1) : 0),
+              (unsigned long long)(ffbs_ptr(t1) ? ffbs_r64(t1 + 8) : 0),
+              (unsigned long long)(ffbs_ptr(t1) ? ffbs_r64(t1 + 0x10) : 0),
+              (unsigned long long)(ffbs_ptr(t1) ? ffbs_r64(t1 + 0x18) : 0));
+
+    uint64_t bases[3] = { node, t1, nat };
+    const char *tags[3] = { "A", "B", "C" };
     for (int b = 0; b < 3; b++) {
         if (!ffbs_ptr(bases[b])) continue;
-        for (int off = 0x10; off <= 0x80 && n < (int)sizeof(buf) - 120; off += 4) {
+        char buf[900];
+        int n = snprintf(buf, sizeof(buf), "boneProbe.%s 0x%llX:", tags[b],
+                         (unsigned long long)bases[b]);
+        int shown = 0;
+        for (int off = 0; off <= 0x100 && n < (int)sizeof(buf) - 90; off += 4) {
             float v[3] = { 0, 0, 0 };
             if (!ffbs_triplet(bases[b], off, v)) continue;
             float dy = v[1] - feet[1];
-            if (dy > -3.f && dy < 3.f && fabsf(v[0] - feet[0]) < 6.f &&
-                fabsf(v[2] - feet[2]) < 6.f)
-                n += snprintf(buf + n, sizeof(buf) - n,
-                              " | p%d+%X=(%.2f,%.2f,%.2f)", b + 1, off, v[0], v[1], v[2]);
+            float dx = v[0] - feet[0], dz = v[2] - feet[2];
+            BOOL near = (dy > -0.6f && dy < 3.4f && fabsf(dx) < 8.f && fabsf(dz) < 8.f);
+            float mag = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+            BOOL small = (mag > 0.02f && mag < 1.20f);      // looks like a LOCAL pos
+            if (!near && !small) continue;
+            n += snprintf(buf + n, sizeof(buf) - n, " %s+%X=(%.2f,%.2f,%.2f)",
+                          near ? "w" : "l", off, v[0], v[1], v[2]);
+            if (++shown >= 14) break;
         }
+        if (shown == 0) snprintf(buf + n, sizeof(buf) - n, " (no plausible triplet)");
+        FFDiagLog(@"%s", buf);
     }
-    NSLog(@"[FFBone] %s", buf);
 }
 
 static void ffbs_scanBatch(uint64_t node, uint64_t ent, const float feet[3], int budget) {
-    if (sSrc.path || !budget || !ent) return;
+    if (sSrc.latched || !budget || !ent) return;
+    uint64_t t1 = ffbs_r64(node + OFF_NODE_TRANSFORM);
 
-    // (1) RE-VERIFY first. A candidate recorded for another entity is
-    //     tested against THIS one before any new offset is tried, so a
-    //     second sighting can always happen (the sweep pointer only moves
-    //     forward and would otherwise never revisit an offset).
+    // (1) re-verify earlier candidates against THIS entity first — the sweep
+    //     cursor only moves forward and would never revisit an offset, so
+    //     the second sighting has to be checked explicitly.
     for (int i = 0; i < sSrc.nCand; i++) {
         FFBoneCand *c = &sSrc.cand[i];
         if (c->ent == ent) continue;
-        uint64_t base = ffbs_srcBase(node, c->path);
+        uint64_t base = 0;
+        int off = 0;
+        if (!ffbs_sweepAt(node, t1, c->idx, &base, &off)) continue;
         float v[3] = { 0, 0, 0 };
-        if (ffbs_triplet(base, c->off, v) && ffbs_headBand(v, feet)) {
-            sSrc.path = c->path;
-            sSrc.off = c->off;
+        if (ffbs_triplet(base, off, v) && ffbs_headBand(v, feet)) {
+            sSrc.latched = 1;
+            sSrc.idx = c->idx;
+            char nm[32];
+            ffbs_sweepName(c->idx, nm);
             snprintf(sSrcStatus, sizeof(sSrcStatus),
-                     "src: LATCHED p%d+0x%X (2 entities)", sSrc.path, sSrc.off);
+                     "src: LATCHED %s (2 entities)", nm);
+            FFDiagLog(@"bones: POSITION LAYOUT LATCHED %s — head is now a real "
+                      @"animated bone (%.2f m above feet)", nm, v[1] - feet[1]);
             return;
         }
     }
 
-    // (2) sweep the layout space, 12 offsets per call (~35 s worst case)
-    for (int k = 0; k < budget; k++) {
-        if (sScanPath > 3) return;
-        uint64_t base = ffbs_srcBase(node, sScanPath);
-        if (!base) { sScanPath++; sScanOff = 0x10; continue; }
+    // (2) sweep
+    int tries = 0;
+    while (tries < budget && sSrc.cursor < FFBS_SWEEP_LEN) {
+        int idx = sSrc.cursor++;
+        uint64_t basen = 0;
+        int offn = 0;
+        if (!ffbs_sweepAt(node, t1, idx, &basen, &offn)) continue;
         float v[3] = { 0, 0, 0 };
-        if (ffbs_triplet(base, sScanOff, v) && ffbs_headBand(v, feet)) {
-            BOOL dup = NO;
-            for (int i = 0; i < sSrc.nCand; i++)
-                if (sSrc.cand[i].path == sScanPath &&
-                    sSrc.cand[i].off == sScanOff &&
-                    sSrc.cand[i].ent == ent) dup = YES;
-            if (!dup && sSrc.nCand < FFBS_MAX_CAND) {
-                sSrc.cand[sSrc.nCand].path = sScanPath;
-                sSrc.cand[sSrc.nCand].off = sScanOff;
-                sSrc.cand[sSrc.nCand].ent = ent;
-                sSrc.nCand++;
-            }
+        if (!ffbs_triplet(basen, offn, v)) continue;
+        tries++;
+        if (!ffbs_headBand(v, feet)) continue;
+        BOOL dup = NO;
+        for (int i = 0; i < sSrc.nCand; i++)
+            if (sSrc.cand[i].idx == idx && sSrc.cand[i].ent == ent) dup = YES;
+        if (!dup && sSrc.nCand < FFBS_MAX_CAND) {
+            sSrc.cand[sSrc.nCand].idx = idx;
+            sSrc.cand[sSrc.nCand].ent = ent;
+            sSrc.nCand++;
         }
-        sScanOff += 4;
-        if (sScanOff > 0x180) { sScanPath++; sScanOff = 0x10; }
+    }
+    if (sSrc.cursor >= FFBS_SWEEP_LEN && !sSrc.exhausted) {
+        sSrc.exhausted = 1;
+        snprintf(sSrcStatus, sizeof(sSrcStatus),
+                 "src: sweep done, %d candidates", sSrc.nCand);
+        FFDiagLog(@"bones: layout sweep finished (%d reads deep, %d candidates) "
+                  @"— head stays on the %.2f m fallback until a candidate is "
+                  @"confirmed on a second entity",
+                  FFBS_SWEEP_LEN, sSrc.nCand, 1.62);
+        ffbs_probe(node, feet);
     }
 }
 
@@ -293,16 +358,8 @@ static BOOL ffbs_nodePos(uint64_t node, const float feet[3], float out[3]) {
         }
     }
 
-    // ---- 4) resolve the layout from behaviour (see #175 block above) ---
-    {
-        static CFAbsoluteTime sScanAt = 0;
-        CFAbsoluteTime nowS = CFAbsoluteTimeGetCurrent();
-        if (nowS - sScanAt > 0.50) {
-            sScanAt = nowS;
-            ffbs_scanBatch(node, sCurEnt, feet, 12);
-        }
-    }
-    if (!sSrc.path) ffbs_probe(node, feet);
+    // ---- 4) resolve the layout from behaviour (see the #175/#178 block) --
+    ffbs_scanBatch(node, sCurEnt, feet, 24);
     return NO;
 }
 
@@ -533,10 +590,12 @@ BOOL FFBoneSolve(uint64_t ent, const float feet[3], FFBoneHit *out) {
             out->source = s->source;
             out->keys = s->keys;
             snprintf(out->headKey, sizeof(out->headKey), "%s", s->headKey);
-            if (sSrc.path)
-                snprintf(sStatus, sizeof(sStatus),
-                         "bones[%d] %s via %s p%d+0x%X",
-                         s->source, s->headKey, "resolved", sSrc.path, sSrc.off);
+            if (sSrc.latched) {
+                char nm[32];
+                ffbs_sweepName(sSrc.idx, nm);
+                snprintf(sStatus, sizeof(sStatus), "bones[%d] %s via %s",
+                         s->source, s->headKey, nm);
+            }
             if (s->chestNode && ffbs_nodePos(s->chestNode, feet, p)) {
                 memcpy(out->chest, p, sizeof(p));
                 out->chestNode = s->chestNode; out->hasChest = 1;
@@ -588,7 +647,7 @@ BOOL FFBoneSolve(uint64_t ent, const float feet[3], FFBoneHit *out) {
             snprintf(s->headKey, sizeof(s->headKey), "%s", nh.headKey);
             ffbs_scanBatch(nh.headNode, ent, feet, 24);
             snprintf(sStatus, sizeof(sStatus),
-                     "bones[1] node-only %s + %s", nh.headKey, sSrcStatus);
+                     "bones[1] node-only %s | %s", nh.headKey, sSrcStatus);
         }
         return NO;
     }
@@ -615,6 +674,10 @@ void FFBoneInvalidate(uint64_t ent) {
 void FFBoneInvalidateAll(void) {
     memset(sCache, 0, sizeof(sCache));
     snprintf(sStatus, sizeof(sStatus), "bones: cache cleared");
+    // Keep the latched layout (it is a property of the build), but re-arm the
+    // one-shot probe so the next match re-documents the node if it is still
+    // unresolved.
+    if (!sSrc.latched) sProbed = 0;
 }
 
 NSString *FFBoneSrcStatus(void) {

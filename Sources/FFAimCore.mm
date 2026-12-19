@@ -12,6 +12,7 @@
 #define FF_D2R 0.017453292519943295f
 
 static char  sStatus[192] = "aimCore: idle";
+static float sLastQ[4] = { 0.f, 0.f, 0.f, 1.f };   // #178 last rotation written
 static CFAbsoluteTime sAssistAt = 0;
 static uint64_t sAssistMatch = 0, sAssistPlayer = 0;
 static int   sAssistOn = 0;
@@ -110,6 +111,7 @@ BOOL FFAimCoreAimAt(uint64_t localPlayer, const float eye[3],
     FFAimCoreYawPitch(eye, tgt, &yaw, &pitch);
     float q[4];
     ffac_quatFromYawPitch(yaw, pitch, q);
+    memcpy(sLastQ, q, sizeof(q));      // #178 telemetry
 
     // remember what the game had, so silent aim can put it back
     if (!sSilentSaved) {
@@ -147,6 +149,17 @@ BOOL FFAimCoreAimAt(uint64_t localPlayer, const float eye[3],
              "aimCore: raw yaw=%+.1f pitch=%+.1f wrote=%d%s",
              yaw, pitch, wrote, silent ? " (silent)" : "");
     return wrote != 0;
+}
+
+void FFAimCoreLastQuat(float out[4]) {
+    if (out) memcpy(out, sLastQ, sizeof(sLastQ));
+}
+
+// Inverse of ffac_quatFromYawPitch (q = Qy(yaw) * Qx(pitch)).
+void FFAimCoreQuatYawPitch(const float q[4], float *yawDeg, float *pitchDeg) {
+    if (!q) return;
+    if (yawDeg)   *yawDeg   = 2.f * atan2f(q[1], q[3]) * 57.29578f;
+    if (pitchDeg) *pitchDeg = 2.f * atan2f(q[0], q[3]) * 57.29578f;
 }
 
 void FFAimCoreEndTick(void) {

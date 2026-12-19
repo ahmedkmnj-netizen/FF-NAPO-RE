@@ -42,6 +42,12 @@
 @property (nonatomic) BOOL aimManagedWrite;     // Player.SetAimRotation qua IL2CPP (kênh game thật)
 @property (nonatomic) BOOL aimSilent;           // silent aim: chỉ ghi đúng lúc bắn rồi trả lại
 @property (nonatomic) BOOL aimKillGameAssist;   // tắt aim assist của game (BanAimAssist + EAimAssist.AllOff)
+// 2026-12-19 (#179) — engagement: semi-auto fire flaps 1 frame on / N off,
+// so a strict "only while the trigger is down" gate gave the aim ONE tick
+// per shot and the crosshair never climbed. Hold the gate open briefly and
+// let ADS engage too.
+@property (nonatomic) BOOL aimOnAds;         // aim khi đang ADS/scope (không cần bấm bắn)
+@property (nonatomic) float aimHoldSecs;     // giữ gate mở sau lần bắn cuối (giây)
 
 // MISC
 @property (nonatomic) BOOL noRecoil;
