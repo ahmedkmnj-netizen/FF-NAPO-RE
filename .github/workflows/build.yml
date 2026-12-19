@@ -65,12 +65,12 @@ jobs:
           git clone --recursive https://github.com/theos/theos.git $THEOS
           
           mkdir -p $THEOS/sdks && cd $THEOS/sdks
-          curl -fsSL -o sdk.tar.xz "https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS14.5.sdk.tar.xz" && \
-          tar xf sdk.tar.xz && rm sdk.tar.xz
+          curl -fsSL --retry 3 --retry-all-errors --connect-timeout 20 -o sdk.tar.xz "https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS14.5.sdk.tar.xz" && \
+          tar xf sdk.tar.xz && rm sdk.tar.xz || { echo "SDK download FAILED"; exit 1; }
           
           mkdir -p $THEOS/toolchain && cd $THEOS/toolchain
-          curl -fsSL -o tc.tar.lzma "https://github.com/sbingner/llvm-project/releases/latest/download/linux-ios-arm64e-clang-toolchain.tar.lzma" && \
-          tar xf tc.tar.lzma && rm tc.tar.lzma
+          curl -fsSL --retry 3 --retry-all-errors --connect-timeout 20 -o tc.tar.lzma "https://github.com/sbingner/llvm-project/releases/latest/download/linux-ios-arm64e-clang-toolchain.tar.lzma" && \
+          tar xf tc.tar.lzma && rm tc.tar.lzma || { echo "Toolchain download FAILED"; exit 1; }
           
           mkdir -p $THEOS/toolchain/linux
           ln -sf $THEOS/toolchain/ios-arm64e-clang-toolchain $THEOS/toolchain/linux/iphone
