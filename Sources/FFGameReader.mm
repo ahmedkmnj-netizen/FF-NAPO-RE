@@ -3259,39 +3259,43 @@ static BOOL sSkelScanLocked = NO;  // stop scanning once an offset was found
         static CFAbsoluteTime sSkLast = 0;   // global full-scan budget
         if (tSk - sSkLast < 0.30) return NO; // retry next call, uncached
         sSkLast = tSk;
-        float bestDy = -1e9f; int32_t bestI = -1; FFVector3 bestW = {0, 0, 0};
-        for (int i = 0; i < 48; i++) {
+        // #172: the node knows its OWN skeleton index — native+0x40,
+        // the same io field posExtIdx composes with. The #169/#170
+        // sweep over all 48 entries could only ever surface foot-level
+        // bind results; composing THIS node's index is both cheaper
+        // and the right bone (head node → head entry, chest → chest).
+        sSkl[slot].node = node; sSkl[slot].t = tSk; sSkl[slot].idx = -1;
+        int32_t selfIdx = -1;
+        if (nats[0])
+            [mem read:nats[0] + 0x40 to:&selfIdx size:4];
+        if (selfIdx >= 0 && selfIdx < 128) {
             FFVector3 w = {0, 0, 0};
-            if (![self posExtIdx:x index:i pos:&w rot:NULL]) continue;
-            float dy = w.y - feet.y;
-            float dx = w.x - feet.x, dz = w.z - feet.z;
-            if (dy <= 1.05f || dy >= 2.15f) continue;
-            if (fabsf(dx) >= 1.0f || fabsf(dz) >= 1.0f) continue;
-            if (dy > bestDy) { bestDy = dy; bestI = i; bestW = w; }
-        }
-        sSkl[slot].node = node; sSkl[slot].t = tSk; sSkl[slot].idx = bestI;
-        if (bestI >= 0) {
-            static CFAbsoluteTime sSkLg = 0;
-            if (tSk - sSkLg > 10.0) {
-                sSkLg = tSk;
-                [self log:[NSString stringWithFormat:
-                    @"boneSkel: i=%d w=(%.2f,%.2f,%.2f) dy=%.2f node=0x%llX",
-                    bestI, bestW.x, bestW.y, bestW.z, bestDy,
-                    (unsigned long long)node]];
+            if ([self posExtIdx:x index:selfIdx pos:&w rot:NULL]) {
+                float dy = w.y - feet.y;
+                float dx = w.x - feet.x, dz = w.z - feet.z;
+                if (dy > 1.05f && dy < 2.15f &&
+                    fabsf(dx) < 1.0f && fabsf(dz) < 1.0f) {
+                    sSkl[slot].idx = selfIdx;
+                    static CFAbsoluteTime sSkLg = 0;
+                    if (tSk - sSkLg > 10.0) {
+                        sSkLg = tSk;
+                        [self log:[NSString stringWithFormat:
+                            @"boneSkel: self=%d w=(%.2f,%.2f,%.2f) dy=%.2f node=0x%llX",
+                            selfIdx, w.x, w.y, w.z, dy,
+                            (unsigned long long)node]];
+                    }
+                    *out = w;
+                    return YES;
+                }
             }
-            *out = bestW;
-            return YES;
         }
-        // #171: the #170 boneIdxs probe proved idxs = real parent tree
-        // and entry.pos = parent-local NEAR-ZERO (e17 stayed
-        // (-0.05,-0.01,0.01) across 30 s while the root moved) — this
-        // matrix is a STATIC bind skeleton, so no compose can produce
-        // a world head from it. This probe maps the full 48-byte entry
-        // layout (all 12 floats of entries 0/1/7/17), the matrix object
-        // header (count candidates at +0x0C/+0x10/+0x14 and the
-        // never-read +0x28 pointer), and samples +0x28 as BOTH a
-        // Vector3 array (12 B stride: i=0,4,7,17) and a 48 B TRS list
-        // (i=7,17) — one of them should carry the animated positions.
+        // #172: boneEnt keeps the layout/count header plus the node's
+        // own index bidx (native+0x40 — is it per-bone or a constant?);
+        // boneTop walks idxs/entries to pin the real count, then
+        // composes EVERY entry keeping the top-5 dy — if nothing
+        // reaches ~1.5 m the matrix carries no body shape and the
+        // pose table stays the head source; boneMArr samples the last
+        // unread matrix slots (+0x30/+0x38) as Vector3 arrays.
         // One shot per 30 s.
         static CFAbsoluteTime sPrIx = 0;
         if (tSk - sPrIx > 30.0) {
@@ -3328,31 +3332,75 @@ static BOOL sSkelScanLocked = NO;  // stop scanning once an offset was found
                         ei[k], e[0], e[1], e[2], e[3], e[4], e[5], e[6],
                         e[7], e[8], e[9], e[10], e[11]];
                 }
+                int32_t bidx = -1;
+                if (nats[0])
+                    [mem read:nats[0] + 0x40 to:&bidx size:4];
                 [self log:[NSString stringWithFormat:
-                    @"boneEnt: m=0x%llX hdr=%llX/%llX/%llX cnt=(%d,%d,%d) m28=0x%llX%@",
-                    (unsigned long long)matrix, (unsigned long long)m0,
+                    @"boneEnt: m=0x%llX bidx=%d hdr=%llX/%llX/%llX cnt=(%d,%d,%d) m28=0x%llX%@",
+                    (unsigned long long)matrix, bidx, (unsigned long long)m0,
                     (unsigned long long)m8, (unsigned long long)mA,
                     cC, cA, cB, (unsigned long long)m28, es]];
-                if (m28 > 0x100000000ULL && m28 < 0x800000000ULL) {
-                    NSMutableString *ps = [NSMutableString string];
-                    static const int o12[4] = {0, 48, 84, 204};  // 12B: i=0,4,7,17
+                int nIdx = 0, nEnt = 0;
+                for (int i = 0; i < 128; i++) {
+                    int32_t pv = 0;
+                    if (![mem read:idxs + (uint64_t)4 * i to:&pv size:4]) break;
+                    if (pv < -1 || pv > i) break;
+                    nIdx = i + 1;
+                }
+                for (int i = 0; i < 128; i++) {
+                    float q[4] = {0, 0, 0, 0};
+                    if (![mem read:list + (uint64_t)48 * i + 16 to:q size:16]) break;
+                    float n2 = q[0]*q[0] + q[1]*q[1] + q[2]*q[2] + q[3]*q[3];
+                    if (!(n2 > 0.5f && n2 < 1.5f)) break;
+                    nEnt = i + 1;
+                }
+                int nTry = (nIdx > 0) ? nIdx : 48;
+                if (nEnt > 0 && nEnt < nTry) nTry = nEnt;
+                if (nTry > 120) nTry = 120;
+                float tDy[5] = {-1e9f, -1e9f, -1e9f, -1e9f, -1e9f};
+                int tI[5] = {-1, -1, -1, -1, -1};
+                int passN = 0;
+                for (int i = 0; i < nTry; i++) {
+                    FFVector3 w = {0, 0, 0};
+                    if (![self posExtIdx:x index:i pos:&w rot:NULL]) continue;
+                    float dy = w.y - feet.y;
+                    float dx = w.x - feet.x, dz = w.z - feet.z;
+                    if (dy > 1.05f && dy < 2.15f &&
+                        fabsf(dx) < 1.0f && fabsf(dz) < 1.0f) passN++;
+                    for (int k = 0; k < 5; k++) {
+                        if (dy > tDy[k]) {
+                            for (int j = 4; j > k; j--) {
+                                tDy[j] = tDy[j - 1]; tI[j] = tI[j - 1];
+                            }
+                            tDy[k] = dy; tI[k] = i;
+                            break;
+                        }
+                    }
+                }
+                [self log:[NSString stringWithFormat:
+                    @"boneTop: nIdx=%d nEnt=%d try=%d pass=%d top=[%d:%.2f,%d:%.2f,%d:%.2f,%d:%.2f,%d:%.2f]",
+                    nIdx, nEnt, nTry, passN,
+                    tI[0], tDy[0], tI[1], tDy[1], tI[2], tDy[2],
+                    tI[3], tDy[3], tI[4], tDy[4]]];
+                uint64_t m30 = 0, m38 = 0;
+                [mem read:matrix + 0x30 to:&m30 size:8];
+                [mem read:matrix + 0x38 to:&m38 size:8];
+                NSMutableString *ms = [NSMutableString string];
+                uint64_t mp[2] = {m30, m38};
+                static const int oA[4] = {0, 48, 84, 204};
+                for (int a = 0; a < 2; a++) {
+                    if (mp[a] < 0x100000000ULL || mp[a] > 0x800000000ULL) continue;
                     for (int k = 0; k < 4; k++) {
                         float v[3] = {0, 0, 0};
-                        if (![mem read:m28 + (uint64_t)o12[k] to:v size:12]) continue;
-                        [ps appendFormat:@" s12@%d=(%.2f,%.2f,%.2f)dy=%.2f",
-                            o12[k], v[0], v[1], v[2], v[1] - feet.y];
+                        if (![mem read:mp[a] + (uint64_t)oA[k] to:v size:12]) continue;
+                        [ms appendFormat:@" %X@%d=(%.2f,%.2f,%.2f)dy=%.2f",
+                            a == 0 ? 0x30 : 0x38, oA[k],
+                            v[0], v[1], v[2], v[1] - feet.y];
                     }
-                    static const int o48[2] = {336, 816};       // 48B: i=7,17
-                    for (int k = 0; k < 2; k++) {
-                        float v[3] = {0, 0, 0};
-                        if (![mem read:m28 + (uint64_t)o48[k] to:v size:12]) continue;
-                        [ps appendFormat:@" s48@%d=(%.2f,%.2f,%.2f)dy=%.2f",
-                            o48[k], v[0], v[1], v[2], v[1] - feet.y];
-                    }
-                    [self log:[NSString stringWithFormat:
-                        @"boneP28: p=0x%llX%@",
-                        (unsigned long long)m28, ps]];
                 }
+                [self log:[NSString stringWithFormat:
+                    @"boneMArr: m30=0x%llX m38=0x%llX%@",
+                    (unsigned long long)m30, (unsigned long long)m38, ms]];
             }
         }
     }
@@ -5062,6 +5110,38 @@ void FFDeathLatchClearAll(void) {
         }
         uint8_t kb2 = 0;
         [mem read:p.address + OFF_PLAYER_KNOCKED_BLEED to:&kb2 size:1];
+        // #172: FFEX (1.132.1) reads the body-part node's OWN +0x20
+        // as world position. Raw-read the four 0x718 slots + slot0's
+        // +0x58/+0x90 with NO conversion — the last untested source.
+        NSMutableString *gr = [NSMutableString string];
+        for (int gi = 0; gi < 4; gi++) {
+            uint64_t gn2 = 0;
+            [mem read:p.address + OFF_PLAYER_NODE_GROUP0 + (uint64_t)gi * 8
+                    to:&gn2 size:8];
+            if (gn2 < 0x100000000ULL || gn2 > 0x800000000ULL) {
+                [gr appendFormat:@" [%d]=bad", gi];
+                continue;
+            }
+            float f3[3] = {0, 0, 0};
+            if ([mem read:gn2 + 0x20 to:f3 size:12])
+                [gr appendFormat:@" [%d]20=(%.2f,%.2f,%.2f)dy=%.2f",
+                    gi, f3[0], f3[1], f3[2], f3[1] - p.worldPos.y];
+        }
+        {
+            uint64_t gn0 = 0;
+            [mem read:p.address + OFF_PLAYER_NODE_GROUP0 to:&gn0 size:8];
+            if (gn0 > 0x100000000ULL && gn0 < 0x800000000ULL) {
+                float f3[3] = {0, 0, 0};
+                if ([mem read:gn0 + 0x58 to:f3 size:12])
+                    [gr appendFormat:@" s0:58=(%.2f,%.2f,%.2f)dy=%.2f",
+                        f3[0], f3[1], f3[2], f3[1] - p.worldPos.y];
+                if ([mem read:gn0 + 0x90 to:f3 size:12])
+                    [gr appendFormat:@" s0:90=(%.2f,%.2f,%.2f)dy=%.2f",
+                        f3[0], f3[1], f3[2], f3[1] - p.worldPos.y];
+            }
+        }
+        [self log:[NSString stringWithFormat:@"boneMapRaw: g0=0x%llX%@",
+            (unsigned long long)g0, gr]];
         [self log:[NSString stringWithFormat:
             @"boneMapDiag: dict=0 @0x%llX → %@ pose[flight=%d net=%d preknock=%d shadow=0x%llX pose=%d move=%d] hp=%d/%d h=%.2f | "
             @"hlp=0x%llX d2=0x%llX k2=[%@] h2=0x%llX g718=0x%llX dy=%.2f kb=%d | "
