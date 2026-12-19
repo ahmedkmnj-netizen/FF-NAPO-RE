@@ -2239,6 +2239,18 @@ static BOOL FFVPish(const float *m) {
         } else {
             _camEyeInvalid = (localPose < 0);
         }
+        // #177 — an eye that is not within a human head height of the
+        // local player's OWN feet is not an eye. The 12:02 log alternated
+        // "eye: y=13.06 / 10.84 / 69.70" from frame to frame; a projection
+        // origin 50 m in the air skews every box AND every aim solve that
+        // reads it, so reject it and use the stance height instead.
+        if (_localPos[1] > 0.f) {
+            float eyeDy = eyeY - _localPos[1];
+            if (!(eyeDy > 0.25f && eyeDy < 2.30f)) {
+                eyeY = _localPos[1] + fallbackEyeH;
+                _camEyeInvalid = YES;
+            }
+        }
         _camEyeY = eyeY;
         static CFAbsoluteTime sEyeWarn = 0;
         CFAbsoluteTime tEye = CFAbsoluteTimeGetCurrent();
@@ -2653,6 +2665,61 @@ static BOOL FFVPish(const float *m) {
 // readFireState must use the SAME pointer, not a private copy.
 static _Atomic(uint64_t) sUIBKlass = 0;
 
+// ============================================================
+// #176 — Il2CppClass.static_fields resolution
+// ============================================================
+// Device log 12:02:35 (build b8b72a4):
+//
+//   fireDiag: sf=0x0 bad (klass=0x10B7A7430)
+//
+// classScan did find UIBaseScene (the klass address is real), but reading
+// static_fields at the hardcoded 0xB8 gave 0 — so the fire button, the ADS
+// flag and the crosshair state were ALL unreadable, which kills fast fire,
+// auto fire and the ADS/scope camera swap. 0xB8 is the common IL2CPP
+// layout, not a law: builds differ. So resolve it instead of trusting it:
+// try the documented candidates and accept the first one whose Instance
+// slot (+0x20) really points at an object whose klass says "UIBaseScene".
+// A wrong candidate cannot pass that name check.
+static BOOL ffr_cstrEq(FFMemory *mem, uint64_t ptr, const char *want) {
+    if (!ptr || !want) return NO;
+    size_t n = strlen(want);
+    if (n == 0 || n > 63) return NO;
+    char buf[64] = { 0 };
+    if (![mem read:ptr to:buf size:n + 1]) return NO;
+    return memcmp(buf, want, n + 1) == 0;
+}
+
+static int sSfOff = -1;            // -1 = unprobed, 0 = failed, else offset
+
+static uint64_t FFStaticFieldsOfClass(uint64_t klass, const char *expectName) {
+    if (!klass) return 0;
+    FFMemory *mem = [FFMemory shared];
+    if (sSfOff > 0) {
+        uint64_t sf = 0;
+        if ([mem read:klass + (uint64_t)sSfOff to:&sf size:8] &&
+            sf > 0x100000000ULL && sf < 0x800000000ULL)
+            return sf;
+        sSfOff = -1;               // build/layout changed → re-probe
+    }
+    static const int kCand[] = { 0xB8, 0xB0, 0xC0, 0xA8, 0xC8, 0xD0 };
+    for (unsigned i = 0; i < sizeof(kCand) / sizeof(kCand[0]); i++) {
+        uint64_t sf = 0;
+        if (![mem read:klass + (uint64_t)kCand[i] to:&sf size:8]) continue;
+        if (sf < 0x100000000ULL || sf >= 0x800000000ULL) continue;
+        uint64_t inst = 0;
+        if (![mem read:sf + OFF_UIBASE_INSTANCE to:&inst size:8]) continue;
+        if (inst < 0x100000000ULL || inst >= 0x800000000ULL) continue;
+        uint64_t ik = 0, namePtr = 0;
+        if (![mem read:inst to:&ik size:8]) continue;
+        if (ik < 0x100000000ULL || ik >= 0x800000000ULL) continue;
+        if (![mem read:ik + 0x10 to:&namePtr size:8]) continue;
+        if (!ffr_cstrEq(mem, namePtr, expectName)) continue;
+        sSfOff = kCand[i];
+        return sf;
+    }
+    return 0;
+}
+
 - (BOOL)readFireState:(int *)aimType {
     if (aimType) *aimType = 0;
     static _Atomic(uint64_t) sFbKlass = 0;
@@ -2693,14 +2760,17 @@ static _Atomic(uint64_t) sUIBKlass = 0;
     }
     FFMemory *mem = [FFMemory shared];
     uint64_t sf = 0, scene = 0;
-    [mem read:sFbKlassV + OFF_KLASS_STATIC_FIELDS to:&sf size:8];
+    sf = FFStaticFieldsOfClass(sFbKlassV, "UIBaseScene");
+    if (!sf)
+        [mem read:sFbKlassV + OFF_KLASS_STATIC_FIELDS to:&sf size:8];
     if (sf < 0x100000000ULL || sf >= 0x800000000ULL) {
         static CFAbsoluteTime sFdS = 0;
         CFAbsoluteTime tS = CFAbsoluteTimeGetCurrent();
         if (tS - sFdS > 5.0) {
             sFdS = tS;
             [self log:[NSString stringWithFormat:
-                @"fireDiag: sf=0x%llX bad (klass=0x%llX)", sf, sFbKlassV]];
+                @"fireDiag: sf=0x%llX bad (klass=0x%llX, sfOff=%d)",
+                sf, sFbKlassV, sSfOff]];
         }
         return NO;
     }
@@ -3521,6 +3591,23 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
     BOOL yawDone = (sCamRotVer == 2 && sCamYawOff != 0);
     if (yawDone && sCamPitchOff) return;   // both channels resolved — done
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+
+    // #177 — PROBE BACKOFF. Every unverified candidate costs a +14° yaw
+    // write to the real camera: when the write channel does not answer in
+    // this build (12:02 log: "probe moved the view 0.00 deg — BLACKLISTED"
+    // over and over) the resolver keeps firing those writes while the aim
+    // is trying to hold the crosshair on a head — the view gets kicked
+    // sideways, the aim re-corrects, and it reads as "aimbot stops aiming".
+    // Keep hunting, but back off exponentially per blacklist, so a build
+    // that cannot verify stops being disturbed.
+    static CFAbsoluteTime sCamCooldownAt = 0;
+    static int sCamBlackSeen = 0;
+    if (sCamBlackN < sCamBlackSeen) sCamBlackSeen = sCamBlackN;   // match reset
+    if (sCamBlackN > sCamBlackSeen) {
+        sCamBlackSeen = sCamBlackN;
+        sCamCooldownAt = now + 20.0 * (double)sCamBlackSeen;      // 20s,40s,…
+    }
+    if (now < sCamCooldownAt) return;
 
     // ---- probe result: did our test write actually move the camera? ----
     if (!yawDone && sCamTestStage == 1) {
@@ -5513,7 +5600,9 @@ static uint64_t sRosterScene = 0;
     uint64_t sf = 0, scene = 0, nd = 0, ne2 = 0;
     int32_t nc = 0;
     if (kb) {
-        [mem read:kb + OFF_KLASS_STATIC_FIELDS to:&sf size:8];
+        sf = FFStaticFieldsOfClass(kb, "UIBaseScene");
+        if (!sf)
+            [mem read:kb + OFF_KLASS_STATIC_FIELDS to:&sf size:8];
         if (sf > 0x100000000ULL && sf < 0x800000000ULL)
             [mem read:sf + OFF_UIBASE_INSTANCE to:&scene size:8];
         // #128: latch BEFORE the nameplate-dict walk — this condition
