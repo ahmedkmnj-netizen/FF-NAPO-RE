@@ -120,7 +120,51 @@ int FFBonePoseIsDown(int pose) {
     }
 }
 
+// #201 — LEARN THE STANCE HEIGHT INSTEAD OF GUESSING IT.
+// Three builds of hand-tuned constants all turned out wrong on device:
+// 1.62 was 28 cm high, and the "knocked down = 0.45" guess is refuted by
+// the same log twice over —
+//     posePos: Tougn1M1@8k … dy=1.00 … DOWN   (20:17:57 and 3 more)
+//     posePos: Tougn1M1@8k … dy=0.32 … DOWN   (20:25:26, + eye h=0.32)
+// — two DOWN bodies on this build sit 0.32 m and 1.00 m above their
+// feet, because "down" covers knocked-flat, kneeling and sitting. There
+// is no constant that fits all of them.
+// But the pose walk MEASURES the real height whenever it succeeds
+// (0.32 / 1.00 / 1.10 / 1.28 / 1.29 / 1.32 / 1.34 / 1.40 so far), and
+// the pose id is known at that moment. So each stance id learns its own
+// average; once a pose has 3 measurements the learned value replaces
+// the constant. Constants stay as the cold-start values.
+static float sPoseHeadLearned[64];
+static float sPoseHeadMin[64];
+static float sPoseHeadMax[64];
+static int   sPoseHeadN[64];
+
+void FFBoneLearnHeadHeight(int pose, float h) {
+    if (pose < 0 || pose >= 64) return;
+    if (!(h > 0.20f && h < 2.30f)) return;
+    if (sPoseHeadN[pose] > 100000) sPoseHeadN[pose] = 100000;
+    float n = (float)sPoseHeadN[pose];
+    sPoseHeadLearned[pose] = (sPoseHeadLearned[pose] * n + h) / (n + 1.f);
+    if (sPoseHeadN[pose] == 0) { sPoseHeadMin[pose] = h; sPoseHeadMax[pose] = h; }
+    if (h < sPoseHeadMin[pose]) sPoseHeadMin[pose] = h;
+    if (h > sPoseHeadMax[pose]) sPoseHeadMax[pose] = h;
+    sPoseHeadN[pose]++;
+}
+
+float FFBoneLearnedHeadHeight(int pose) {
+    if (pose < 0 || pose >= 64) return 0.f;
+    if (sPoseHeadN[pose] < 3) return 0.f;
+    // A pose id can cover several real stances in this build — the
+    // knockdown samples alone range 0.32 (flat) to 1.00 (kneeling up).
+    // Averaging those two would give 0.66, which fits neither, so a pose
+    // only teaches a value when its measurements agree to 25 cm.
+    if (sPoseHeadMax[pose] - sPoseHeadMin[pose] > 0.25f) return 0.f;
+    return sPoseHeadLearned[pose];
+}
+
 float FFBoneHeadHeightForPose(int pose) {
+    float learned = FFBoneLearnedHeadHeight(pose);
+    if (learned > 0.20f) return learned;
     switch (pose) {
         case POSE_CROUCHING: return HH_CROUCHING;
         case POSE_CREEPING:  return HH_CREEPING;

@@ -4784,6 +4784,11 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
             // #197 — 1.35 split real standing bodies (1.28–1.44) down the
             // middle and labelled them DOWN. Measured crouch is 1.00–1.10.
             p.stanceDown = (dy < 1.15f);
+            // #201 — this dy IS the stance height for p.pose, measured.
+            // Feed it to the per-pose table so the fallback stops being a
+            // guess; a body that stops resolving keeps the height this
+            // stance was really measured at, not 1.34/1.10/0.45.
+            FFBoneLearnHeadHeight(p.pose, dy);
             {
                 FFBoneCache bc = p.bones;
                 bc.pos[0] = p.headPos;

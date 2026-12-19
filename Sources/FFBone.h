@@ -34,6 +34,9 @@ int FFBoneChestScore(const char *name);
 // when the skeleton cannot be read; the live bone always wins.
 // pose is the JKLBHBEFFAI physx pose (EPHYSXPOSE_*).
 float FFBoneHeadHeightForPose(int pose);
+// #201 — per-stance height learned from the live pose walk (0 = not yet).
+void  FFBoneLearnHeadHeight(int pose, float h);
+float FFBoneLearnedHeadHeight(int pose);
 float FFBoneChestHeightForPose(int pose);
 // 1 = the pose puts the head far below standing height (crouch/creep/
 // sit/knockdown) — drives the "prone" box colour and the aim fallback.

@@ -573,6 +573,58 @@ static NSData *FFSilentWAVData(void) {
         // is unavailable, so aimBone 3 degrades gracefully).
 
         // ============================================================
+        // #201 — MOTION LEAD. "Lúc địch chạy và bắn aim bị lệch khó vào
+        // đầu" is not a stance problem — it is a LATENCY problem. The aim
+        // point is a snapshot of where the head was when the read
+        // happened, and the loop then needs 2–3 ticks to put the
+        // crosshair on it; by then the head has moved. The 20:25 log
+        // measures the speed directly, on the locked target:
+        //     tgt z 78.8 → 78.9 → 90.7 over 5 s, x −3.7 → −8.9 in 1 s
+        // i.e. 5–7 m/s. At ~50 ms of loop latency that is 25–35 cm of
+        // lag — wider than a head. A still target (0 m/s) is unaffected:
+        // the lead is zeroed below 0.35 m/s.
+        // Velocity is an exponential average of the per-tick delta, so a
+        // single bad read cannot fling the crosshair, and it is reset on
+        // target change and on a teleport-sized jump.
+        static uint64_t sLeadEnt = 0;
+        static FFVector3 sLeadPrev = {0.f, 0.f, 0.f};
+        static float    sLeadVel[3] = {0.f, 0.f, 0.f};
+        static CFAbsoluteTime sLeadAt = 0;
+        static float    sLeadLast[3] = {0.f, 0.f, 0.f};
+        {
+            uint64_t ea = best ? best.address : 0;
+            float dtt = (float)(nowT - sLeadAt);
+            BOOL same = (ea == sLeadEnt) && (sLeadEnt != 0);
+            if (same && dtt > 0.004f && dtt < 0.40f) {
+                float vx = (tgt.x - sLeadPrev.x) / dtt;
+                float vy = (tgt.y - sLeadPrev.y) / dtt;
+                float vz = (tgt.z - sLeadPrev.z) / dtt;
+                float vm = sqrtf(vx * vx + vy * vy + vz * vz);
+                if (vm < 16.f) {            // >16 m/s = a bad read, not speed
+                    const float a = 0.30f;  // ~3-tick time constant
+                    sLeadVel[0] += (vx - sLeadVel[0]) * a;
+                    sLeadVel[1] += (vy - sLeadVel[1]) * a;
+                    sLeadVel[2] += (vz - sLeadVel[2]) * a;
+                }
+            } else {
+                sLeadVel[0] = sLeadVel[1] = sLeadVel[2] = 0.f;
+            }
+            sLeadEnt = ea; sLeadPrev = tgt; sLeadAt = nowT;
+            float sp = sqrtf(sLeadVel[0]*sLeadVel[0] +
+                             sLeadVel[1]*sLeadVel[1] +
+                             sLeadVel[2]*sLeadVel[2]);
+            sLeadLast[0] = sLeadVel[0];
+            sLeadLast[1] = sLeadVel[1];
+            sLeadLast[2] = sLeadVel[2];
+            if (sp > 0.35f) {
+                const float LEAD_S = 0.055f;   // loop latency, seconds
+                tgt.x += sLeadVel[0] * LEAD_S;
+                tgt.y += sLeadVel[1] * LEAD_S;
+                tgt.z += sLeadVel[2] * LEAD_S;
+            }
+        }
+
+        // ============================================================
         // STEERING  (2026-12-18 — closed loop in SCREEN space)
         // ============================================================
         // The old path built an ABSOLUTE quaternion from the world
@@ -1135,7 +1187,7 @@ static NSData *FFSilentWAVData(void) {
             BOOL st = sAimStuck;
             BOOL co = [reader camEyeBoneSource];
             h([NSString stringWithFormat:
-                @"aim(150) lock: %@ addr=0x%llX tgt=[%.1f,%.1f,%.1f] aimT=[%.1f,%.1f,%.1f] eye=[%.1f,%.1f,%.1f] headBest=[%.1f,%.1f,%.1f] scr=(%.0f,%.0f) dist=%.0fm err=%.1fdeg q=(%.3f,%.3f,%.3f,%.3f) ps=%d f=%d a=%d wrote=%d stuck=%d offScr=%d scoped=%d zoom=%.2f vpOK=%d stale=%d alive=%d self=%d mate=%d far=%d off=%d cone=%d tgtMate=%d tgtKn=%d tgtHeadH=%.2f hOK=%d src=%@ path=%@ foc=%.0f",
+                @"aim(150) lock: %@ addr=0x%llX tgt=[%.1f,%.1f,%.1f] aimT=[%.1f,%.1f,%.1f] eye=[%.1f,%.1f,%.1f] headBest=[%.1f,%.1f,%.1f] scr=(%.0f,%.0f) dist=%.0fm err=%.1fdeg q=(%.3f,%.3f,%.3f,%.3f) ps=%d f=%d a=%d wrote=%d stuck=%d offScr=%d scoped=%d zoom=%.2f vpOK=%d stale=%d alive=%d self=%d mate=%d far=%d off=%d cone=%d tgtMate=%d tgtKn=%d tgtHeadH=%.2f hOK=%d src=%@ path=%@ foc=%.0f lead=(%.1f,%.1f,%.1f)",
                 targetName, best ? best.address : 0ULL,
                 best ? best.worldPos.x : 0.f, best ? best.worldPos.y : 0.f, best ? best.worldPos.z : 0.f,
                 tgt.x, tgt.y, tgt.z,
@@ -1152,7 +1204,8 @@ static NSData *FFSilentWAVData(void) {
                 headH2, (best && best.headBoneOK) ? 1 : 0,
                 srcFromCamPose ? @"camPose" : @"headPos",
                 (haveScreen && haveFocal) ? (focalFromVP ? @"S" : @"Sv") : @"A",
-                (double)focalY]);
+                (double)focalY,
+                sLeadLast[0], sLeadLast[1], sLeadLast[2]]);
             // #150: candidate-gate summary, once per 6 log ticks — the
             // single number that answers "why is the aim not locking".
             if (nowT - sCandLogAt > 6.0) {
