@@ -299,12 +299,20 @@
 #define HH_CROUCHING                    1.10f
 #define HH_CREEPING                     0.75f
 #define HH_SITTING                      0.95f
-#define HH_KNOCKDOWN                    0.45f
+// #200 — 0.45 was a guess about a body lying flat. On this build a
+// knocked-down player is KNEELING/SEATED-UP, and the device logs measure
+// it directly in three independent ways:
+//   posePos: Tougn1M1@8k … dy=1.00 … DOWN      (20:17:57, 20:17:59,
+//   posePos: hoànglêvưown … dy=1.00 … DOWN        20:18:14, 20:18:29)
+//   eye: y=33.83 src=bone h=1.00 (fallback 1.34)   ← local eye = head
+//   20:17:46 lock: tgtHeadH=0.45 … err=12.4deg     ← what 0.45 did
+// 0.45 aimed 55 cm under the head on every downed enemy.
+#define HH_KNOCKDOWN                    1.00f
 #define CH_STANDING                     1.30f
 #define CH_CROUCHING                    0.85f
 #define CH_CREEPING                     0.55f
 #define CH_SITTING                      0.75f
-#define CH_KNOCKDOWN                    0.30f
+#define CH_KNOCKDOWN                    0.72f   // #200: 0.28 below the 1.00 head, same as standing 1.34/1.30 split
 
 // --- ESP Constants ---
 #define ESP_MAX_DISTANCE                300.0f

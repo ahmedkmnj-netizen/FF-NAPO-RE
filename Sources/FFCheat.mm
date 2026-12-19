@@ -513,6 +513,9 @@ static NSData *FFSilentWAVData(void) {
                     t.chestPos = (FFVector3){wp.x, wp.y + FFPlayerChestHeight(t), wp.z};
                 }
             }
+            // #200 — ask the READER what it can actually see about the
+            // body we are locked on. Runs ~15 s per entity, self-throttled.
+            [reader ffLockProbe:t.address name:t.name feet:t.worldPos];
             // 1 line / 2 s answers "is the aim locking the real head".
             if (nowT - sHeadLogAt > 2.0) {
                 sHeadLogAt = nowT;

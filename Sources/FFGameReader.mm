@@ -35,6 +35,7 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
 @interface FFGameReader (FFDiag183)
 - (void)ffNodeDump:(uint64_t)node tag:(NSString *)tag feet:(FFVector3)feet;
 - (void)ffGraphHunt:(uint64_t)entity feet:(FFVector3)feet tag:(NSString *)tag;
+- (void)ffLockProbe:(uint64_t)entity name:(NSString *)name feet:(FFVector3)feet;
 - (BOOL)ffPosePos:(uint64_t)entity feet:(FFVector3)feet out:(FFVector3 *)out;
 @end
 
@@ -5682,6 +5683,87 @@ static int sPoseFreshN = 0, sPoseCarriedN = 0, sPoseLatN = 0;
     }
     if (slot >= 0) sMemo[slot].e = 0;
     return NO;
+}
+
+// ============================================================
+// #200 — PROBE THE LOCKED REMOTE, NOT THE LOCAL PLAYER.
+// Every head diagnostic in the log so far has been spent on the LOCAL
+// player, because the 60 s gate in refreshBones: is global and the local
+// entity is processed first:
+//     bones: nodeDict via Player+0x16B8 … keys=[bone_Root … bone_Head]
+//     bones: DUMP local-head … / GRAPH HUNT local …
+// The result is that we know exactly where the local head is (5 graph
+// hits, dy 1.28/1.29/1.34) and NOTHING about a remote one — while the
+// lock reports `hOK=0 tgtHeadH=1.34` forever, i.e. the aim point is
+// `feet + table constant` and never a measured head.
+//
+// The two entities that never resolve — 0x14AF38000 ({dâu}@) and
+// 0x145C07000 (snzjshshtwsv) — report `posePos: MISS … lat=608.85`,
+// i.e. the known graph pairs hand back a point 600 m away. This prints,
+// for the entity the aim is actually locked on:
+//   (1) what each of the 5 proven pairs returns right now (dy / lateral),
+//   (2) whether that entity has its own Player+0x16B8 bone dict (the
+//       path that yields bone_Head for the local player),
+//   (3) the full one-hop graph hunt for THAT body, which has never run
+//       on a remote.
+// ============================================================
+- (void)ffLockProbe:(uint64_t)entity name:(NSString *)name feet:(FFVector3)feet {
+    static CFAbsoluteTime sAt = 0;
+    static uint64_t sEnt = 0;
+    CFAbsoluteTime tNow = CFAbsoluteTimeGetCurrent();
+    if (entity == sEnt && tNow - sAt < 15.0) return;
+    sEnt = entity; sAt = tNow;
+    if (!entity || entity < 0x100000000ULL || entity > 0x800000000ULL) return;
+    FFMemory *mem = [FFMemory shared];
+    NSString *nm = name.length ? name : @"?";
+    [self log:[NSString stringWithFormat:
+        @"aimProbe: %@ e=0x%llX feet=(%.2f,%.2f,%.2f) local=%d",
+        nm, (unsigned long long)entity, feet.x, feet.y, feet.z,
+        (entity == _localPlayer) ? 1 : 0]];
+    // (1) the five proven pairs, one line
+    static const int kP[5] = { 0x710, 0x710, 0xBB8, 0xBB8, 0xF18 };
+    static const int kI[5] = { 0x104, 0x114, 0x18C, 0x1B4, 0x04C };
+    NSMutableString *ms = [NSMutableString string];
+    for (int c = 0; c < 5; c++) {
+        uint64_t obj = 0;
+        if (![mem read:entity + (uint64_t)kP[c] to:&obj size:8] ||
+            obj < 0x100000000ULL || obj > 0x800000000ULL) {
+            [ms appendFormat:@"+0x%X>nil | ", kP[c]];
+            continue;
+        }
+        float v[3] = {0, 0, 0};
+        if (![mem read:obj + (uint64_t)kI[c] to:v size:12]) {
+            [ms appendFormat:@"+0x%X>rd | ", kP[c]];
+            continue;
+        }
+        float lat = sqrtf((v[0]-feet.x)*(v[0]-feet.x) + (v[2]-feet.z)*(v[2]-feet.z));
+        [ms appendFormat:@"+0x%X>+0x%X dy=%.2f lat=%.2f | ",
+            kP[c], kI[c], v[1] - feet.y, lat];
+    }
+    [self log:[NSString stringWithFormat:@"aimProbe: %@ pairs %@", nm, ms]];
+    // (2) does THIS body carry its own bone dictionary?
+    uint64_t helper = 0, dict2 = 0;
+    if ([mem read:entity + OFF_PLAYER_BONE_HELPER to:&helper size:8] &&
+        helper > 0x100000000ULL && helper < 0x800000000ULL &&
+        [mem read:helper + OFF_BONE_HELPER_DICT to:&dict2 size:8] &&
+        dict2 > 0x100000000ULL && dict2 < 0x800000000ULL) {
+        uint64_t hd = 0, ch = 0, nk = 0;
+        NSMutableArray<NSString *> *keys = [NSMutableArray array];
+        [self ffScanBoneDict:dict2 head:&hd chest:&ch neck:&nk keys:keys];
+        NSString *j = [keys componentsJoinedByString:@","];
+        if (j.length > 400) j = [j substringToIndex:400];
+        [self log:[NSString stringWithFormat:
+            @"aimProbe: %@ +0x16B8=0x%llX dict=0x%llX count=%lu head=0x%llX keys=[%@]",
+            nm, (unsigned long long)helper, (unsigned long long)dict2,
+            (unsigned long)keys.count, (unsigned long long)hd, j]];
+        if (hd) [self ffNodeDump:hd tag:[NSString stringWithFormat:@"lock:%@", nm] feet:feet];
+    } else {
+        [self log:[NSString stringWithFormat:
+            @"aimProbe: %@ +0x16B8=0x%llX dict=0x%llX — no bone dictionary on this body",
+            nm, (unsigned long long)helper, (unsigned long long)dict2]];
+    }
+    // (3) the graph hunt for THIS body
+    [self ffGraphHunt:entity feet:feet tag:[NSString stringWithFormat:@"lock:%@", nm]];
 }
 
 - (void)ffGraphHunt:(uint64_t)entity feet:(FFVector3)feet tag:(NSString *)tag {

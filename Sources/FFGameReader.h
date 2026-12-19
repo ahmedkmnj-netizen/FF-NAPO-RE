@@ -124,6 +124,10 @@ float FFPlayerChestHeight(FFPlayer *p);
 - (int)poseFor:(uint64_t)player;
 // One-shot: dump every bone key of the local/selected entity (lets the
 // build self-document which rig names this version uses).
+// #200 — probe the entity the aim is LOCKED ON (not the local player):
+// the five proven graph pairs, its own Player+0x16B8 bone dict, and a
+// one-hop graph hunt for that body. ~15 s cadence per entity.
+- (void)ffLockProbe:(uint64_t)entity name:(NSString *)name feet:(FFVector3)feet;
 - (void)boneMapDiag:(FFPlayer *)p;
 // Live focal length in PIXELS of the current view (0.5*W*|m0|,
 // 0.5*H*|m5|). The aim solver needs it to turn a pixel error into an
