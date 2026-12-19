@@ -281,7 +281,7 @@ static NSData *FFSilentWAVData(void) {
                 sDeadLog = td;
                 void (^hd)(NSString *) = reader.logHandler;
                 if (hd) hd([NSString stringWithFormat:
-                    @"aim(217): local hp=%d — dead, aim gated", lp.hp]);
+                    @"aim(218): local hp=%d — dead, aim gated", lp.hp]);
             }
             return;
         }
@@ -1290,60 +1290,73 @@ static NSData *FFSilentWAVData(void) {
         // last MEASURED head-minus-feet offset is re-applied to the live
         // feet (the same trick #198 uses per enemy) instead of jumping to
         // the camera. camPose is used only after 5 s with no head at all.
-        FFVector3 aimSrc = lp.headPos;
+        // ============================================================
+        // #218 — THE EYE IS THE CAMERA. FULL STOP.
+        // The 06:41 log (build 217) printed this, and it is the whole
+        // reason "aim bot vẫn thế":
+        //   aim: eye source head → head-held (-10.7,10.3,23.2)
+        //   aim(150) lock: … aimT=[-11.8,10.6,26.7] eye=[-10.7,10.3,23.1]
+        //                  dist=2m err=3.1deg
+        //   aim: eye jump 60.6m rejected (kept -10.7,10.3,23.2)
+        // The pivot had collapsed ONTO THE TARGET's head: the "head" and
+        // "head-held" sources take `lp.headPos`, and `lp` is re-resolved
+        // every tick — when the spectate camera switched bodies, the local
+        // struct came back holding the enemy's head. (tgt − eye) then
+        // measured 2 m instead of 55 m, the commanded yaw was garbage
+        // (viewErr=162.9deg), and the eye-jump guard dutifully PINNED that
+        // body so the tick after could not recover either.
+        // A bone is never an eye: the camera is. The head/head-held
+        // sources (#202) are deleted, not disabled — they were the "aim at
+        // a fixed spot" bug in #213 and the "aim at the enemy's head with
+        // the enemy's head" bug here. Source classes, in order:
+        //   proj  — the eye `project:` used this tick (same point the
+        //           ESP dot was drawn from, #217)
+        //   cam   — the calibrated camera position
+        //   hold  — the last good camera eye, for at most 0.30 s
+        // Anything else: no aim at all (the pivot gate below decides).
+        // ============================================================
+        FFVector3 aimSrc = (FFVector3){0.f, 0.f, 0.f};
         BOOL srcFromCamPose = NO;
         {
-            static FFVector3 sLocalHeadOff = {0.f, 1.34f, 0.f};
-            static CFAbsoluteTime sLocalHeadOffAt = 0;
+            static FFVector3 sCamEyeLast;
+            static CFAbsoluteTime sCamEyeAt = 0;
             static int sSrcPrev = -1;
             static CFAbsoluteTime sSrcLogAt = 0;
-            if (lp.headBoneOK) {
-                sLocalHeadOff.x = lp.headPos.x - lp.worldPos.x;
-                sLocalHeadOff.y = lp.headPos.y - lp.worldPos.y;
-                sLocalHeadOff.z = lp.headPos.z - lp.worldPos.z;
-                if (sLocalHeadOff.y > 0.20f && sLocalHeadOff.y < 2.30f)
-                    sLocalHeadOffAt = nowT;
-            }
-            BOOL offFresh = (nowT - sLocalHeadOffAt) < 5.0;
-            int srcNow = 0;
-            if (lp.headBoneOK) {
-                aimSrc = lp.headPos;                    // measured, live
-            } else if (offFresh) {
-                aimSrc = (FFVector3){
-                    lp.worldPos.x + sLocalHeadOff.x,
-                    lp.worldPos.y + sLocalHeadOff.y,
-                    lp.worldPos.z + sLocalHeadOff.z };  // held stance, live feet
-                srcNow = 1;
-            } else if ([reader camPoseValid]) {
-                float camXYZ[3] = {0.f, 0.f, 0.f};
-                [reader camEye:camXYZ];
-                if (isfinite(camXYZ[0]) && isfinite(camXYZ[1]) && isfinite(camXYZ[2]) &&
-                    (fabsf(camXYZ[0]) > 0.01f || fabsf(camXYZ[1]) > 0.01f ||
-                     fabsf(camXYZ[2]) > 0.01f)) {
-                    aimSrc.x = camXYZ[0]; aimSrc.y = camXYZ[1]; aimSrc.z = camXYZ[2];
-                    srcFromCamPose = YES;
-                    srcNow = 2;
-                }
+            float camXYZ[3] = {0.f, 0.f, 0.f};
+            BOOL haveProj = [reader projEye:camXYZ ageS:NULL];
+            if (!haveProj) [reader camEye:camXYZ];
+            BOOL camOK = isfinite(camXYZ[0]) && isfinite(camXYZ[1]) &&
+                         isfinite(camXYZ[2]) &&
+                         camXYZ[1] > 0.3f && camXYZ[1] < 500.f &&
+                         !(fabsf(camXYZ[0]) < 0.01f && fabsf(camXYZ[2]) < 0.01f);
+            int srcNow = -1;
+            if (camOK) {
+                aimSrc = (FFVector3){camXYZ[0], camXYZ[1], camXYZ[2]};
+                srcFromCamPose = YES;
+                sCamEyeLast = aimSrc;
+                sCamEyeAt = nowT;
+                srcNow = haveProj ? 0 : 1;
+            } else if (sCamEyeAt > 0 && (nowT - sCamEyeAt) < 0.30) {
+                aimSrc = sCamEyeLast;           // 0.3 s hold, never longer
+                srcFromCamPose = YES;
+                srcNow = 2;
             }
             if (srcNow != sSrcPrev && nowT - sSrcLogAt > 2.0) {
                 sSrcLogAt = nowT;
                 void (^hs2)(NSString *) = reader.logHandler;
                 if (hs2) hs2([NSString stringWithFormat:
-                    @"aim: eye source %s → %s (%.1f,%.1f,%.1f)",
-                    sSrcPrev == 0 ? "head" : (sSrcPrev == 1 ? "head-held" :
-                                              (sSrcPrev == 2 ? "camPose" : "?")),
-                    srcNow == 0 ? "head" : (srcNow == 1 ? "head-held" : "camPose"),
+                    @"aim: eye src=%s (%.1f,%.1f,%.1f)",
+                    srcNow < 0 ? "NONE" : (srcNow == 0 ? "proj" :
+                                          (srcNow == 1 ? "cam" : "hold")),
                     aimSrc.x, aimSrc.y, aimSrc.z]);
             }
             sSrcPrev = srcNow;
         }
-        // #188 — EYE JUMP GUARD. At 3–8 m the eye position is the dominant
-        // error term (0.6 m at 6 m = 5.7° of aim). The 13:23 log shows the
-        // eye snapping 3.8 m in one tick (-19.7 → -15.9) while the target
-        // stood still (tien124309, tgt identical for 7 ticks): that is
-        // exactly the 4–7° "err zig-zag that never settles" at short range,
-        // and it is a bad read, not a real teleport — the camera-moved lines
-        // around it report ~1 m/s of ordinary walking.
+        // #188 — EYE JUMP GUARD, CAMERA-TO-CAMERA ONLY.
+        // #213 made this 12 m for the camera pivot: a camera jump is a real
+        // move (spectate switch / respawn), not a bad read. #202 read it the
+        // other way round and pinned the *body* the camera had left behind;
+        // with the bone sources gone there is no class change left to pin.
         {
             static FFVector3 sEyePrev;
             static CFAbsoluteTime sEyeAt = 0, sEyeLog = 0;
@@ -1352,13 +1365,9 @@ static NSData *FFSilentWAVData(void) {
             float jy = aimSrc.y - sEyePrev.y;
             float jz = aimSrc.z - sEyePrev.z;
             float jump = sqrtf(jx * jx + jy * jy + jz * jz);
-            // #213 — 12 m, not 3 m, and only when the pivot is a BODY. With
-            // the camera pivot a jump is a real camera move (spectate
-            // switch / respawn) and pinning the old point is what kept the
-            // aim pointing at a fixed spot for whole seconds.
-            float jumpLim = srcFromCamPose ? 12.0f : 3.0f;
-            if (sEyeSeen && (nowT - sEyeAt) < 0.40f && jump > jumpLim) {
-                aimSrc = sEyePrev;              // keep the last sane eye
+            if (!srcFromCamPose) { sEyeSeen = NO; }
+            else if (sEyeSeen && (nowT - sEyeAt) < 0.40f && jump > 12.0f) {
+                aimSrc = sEyePrev;              // keep the last sane camera
                 if (nowT - sEyeLog > 1.0) {
                     sEyeLog = nowT;
                     void (^hj)(NSString *) = reader.logHandler;
@@ -1367,7 +1376,7 @@ static NSData *FFSilentWAVData(void) {
                         @"%.1f,%.1f,%.1f)", jump,
                         aimSrc.x, aimSrc.y, aimSrc.z]);
                 }
-            } else {
+            } else if (srcFromCamPose) {
                 sEyePrev = aimSrc;
                 sEyeAt = nowT;
                 sEyeSeen = YES;
@@ -1476,7 +1485,7 @@ static NSData *FFSilentWAVData(void) {
                     sPivotLog = nowT;
                     void (^hp2)(NSString *) = reader.logHandler;
                     if (hp2) hp2([NSString stringWithFormat:
-                        @"aim(217): camera %.1fm from local body for %.2fs "
+                        @"aim(218): camera %.1fm from local body for %.2fs "
                         @"(cam %.1f,%.1f,%.1f body %.1f,%.1f,%.1f camMoves=%d) "
                         @"— spectating / dead / bad camera read, aim gated",
                         dcb, (double)(nowT - sFarSince),
@@ -1495,7 +1504,7 @@ static NSData *FFSilentWAVData(void) {
                     sPivotOkLog = nowT;
                     void (^hp3)(NSString *) = reader.logHandler;
                     if (hp3) hp3([NSString stringWithFormat:
-                        @"aimPivot(217): src=%s d=%.1fm (%.1f,%.1f,%.1f) "
+                        @"aimPivot(218): src=%s d=%.1fm (%.1f,%.1f,%.1f) "
                         @"body=%.1f,%.1f,%.1f bodyFrozen=%d",
                         pivotFromProj ? "proj" : "cam",
                         dcb, cx[0], cx[1], cx[2], bx, by, bz,
@@ -1503,6 +1512,9 @@ static NSData *FFSilentWAVData(void) {
                 }
             }
         }
+        // #218 — no camera eye, no aim. Without this the tick fell through
+        // to `dir = tgt - (0,0,0)` and aimed from the world origin.
+        if (!srcFromCamPose) return;
         FFAimVec3 dir = {tgt.x - aimSrc.x, tgt.y - aimSrc.y, tgt.z - aimSrc.z};
         float fl = sqrtf(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);
         if (fl < 0.3f) return;
@@ -1619,9 +1631,13 @@ static NSData *FFSilentWAVData(void) {
                         float vfa[3] = {0.f, 0.f, 0.f};
                         float dReal = -1.f;
                         if ([reader viewForward:vfa]) {
-                            float ax = tgt.x - lp.headPos.x;
-                            float ay = tgt.y - lp.headPos.y;
-                            float az = tgt.z - lp.headPos.z;
+                            // #218 — from the aim's own eye, not lp.headPos.
+                            // This is why aimView read 162.9deg while the
+                            // lock read err=3.1deg on the same tick: the
+                            // two numbers used two different pivots.
+                            float ax = tgt.x - aimSrc.x;
+                            float ay = tgt.y - aimSrc.y;
+                            float az = tgt.z - aimSrc.z;
                             float al = sqrtf(ax*ax + ay*ay + az*az);
                             if (al > 1e-3f) {
                                 float c = (vfa[0]*ax + vfa[1]*ay + vfa[2]*az) / al;
@@ -1632,7 +1648,7 @@ static NSData *FFSilentWAVData(void) {
                         float turnAvg = sVpTurnN ? (sVpTurnSum / (float)sVpTurnN) : 0.f;
                         void (^hVR)(NSString *) = reader.logHandler;
                         if (hVR) hVR([NSString stringWithFormat:
-                            @"aimView(217): viewErr=%.1fdeg (view vs the POINT) "
+                            @"aimView(218): viewErr=%.1fdeg (view vs the POINT) "
                             @"turn=%.2fdeg/tick kView=%.2f moved=%d still=%d of %d",
                             (double)dReal, (double)turnAvg, (double)sViewK,
                             sVpMoved, sVpStill, sVpTurnN]);
@@ -1733,7 +1749,7 @@ static NSData *FFSilentWAVData(void) {
                 sFocLog = nowT;
                 void (^hf)(NSString *) = reader.logHandler;
                 if (hf) hf([NSString stringWithFormat:
-                    @"aimFoc(217): focK=%.2f pxErr=%.0fpx→%.1fdeg viewErr=%.1fdeg "
+                    @"aimFoc(218): focK=%.2f pxErr=%.0fpx→%.1fdeg viewErr=%.1fdeg "
                     @"(focal %.0f → %.0f)",
                     (double)sFocK, (double)pxErr, (double)angPxDeg,
                     (double)vErrDeg, (double)focalY, (double)focalUseY]);
@@ -1980,11 +1996,11 @@ static NSData *FFSilentWAVData(void) {
             BOOL st = sAimStuck;
             BOOL co = [reader camEyeBoneSource];
             h([NSString stringWithFormat:
-                @"aim(150) lock: %@ addr=0x%llX tgt=[%.1f,%.1f,%.1f] aimT=[%.1f,%.1f,%.1f] eye=[%.1f,%.1f,%.1f] headBest=[%.1f,%.1f,%.1f] scr=(%.0f,%.0f) dist=%.0fm err=%.1fdeg q=(%.3f,%.3f,%.3f,%.3f) ps=%d f=%d a=%d wrote=%d stuck=%d offScr=%d scoped=%d zoom=%.2f vpOK=%d stale=%d alive=%d self=%d mate=%d far=%d off=%d cone=%d tgtMate=%d tgtKn=%d tgtHeadH=%.2f hH=%.2f hOK=%d src=%@ path=%@ foc=%.0f lead=(%.1f,%.1f,%.1f) trk=%d tLag=%.2f hSrc=%s",
+                @"aim(218) lock: %@ addr=0x%llX tgt=[%.1f,%.1f,%.1f] aimT=[%.1f,%.1f,%.1f] eye=[%.1f,%.1f,%.1f] headBest=[%.1f,%.1f,%.1f] scr=(%.0f,%.0f) dist=%.0fm err=%.1fdeg q=(%.3f,%.3f,%.3f,%.3f) ps=%d f=%d a=%d wrote=%d stuck=%d offScr=%d scoped=%d zoom=%.2f vpOK=%d stale=%d alive=%d self=%d mate=%d far=%d off=%d cone=%d tgtMate=%d tgtKn=%d tgtHeadH=%.2f hH=%.2f hOK=%d src=%@ path=%@ foc=%.0f lead=(%.1f,%.1f,%.1f) trk=%d tLag=%.2f hSrc=%s",
                 targetName, best ? best.address : 0ULL,
                 best ? best.worldPos.x : 0.f, best ? best.worldPos.y : 0.f, best ? best.worldPos.z : 0.f,
                 tgt.x, tgt.y, tgt.z,
-                lp.headPos.x, lp.headPos.y, lp.headPos.z,
+                aimSrc.x, aimSrc.y, aimSrc.z,
                 best ? best.headPos.x : 0.f, best ? best.headPos.y : 0.f, best ? best.headPos.z : 0.f,
                 hs2.x, hs2.y, fl, err * 57.2958f,
                 q[0], q[1], q[2], q[3], pitchSign, trigFire ? 1 : 0, trigAim ? 1 : 0,
@@ -2016,7 +2032,7 @@ static NSData *FFSilentWAVData(void) {
             if (nowT - sCandLogAt > 6.0) {
                 sCandLogAt = nowT;
                 h([NSString stringWithFormat:
-                    @"aim(150) gates: players=%lu alive-rej=%d self-rej=%d mate-rej=%d far-rej=%d off-rej=%d cone-rej=%d candidates=%d fovPx=%.0f center=(%.0f,%.0f) eye=%.2f bone=%d adsEdges=%d trueSwaps=%d noSwaps=%d",
+                    @"aim(218) gates: players=%lu alive-rej=%d self-rej=%d mate-rej=%d far-rej=%d off-rej=%d cone-rej=%d candidates=%d fovPx=%.0f center=(%.0f,%.0f) eye=%.2f bone=%d adsEdges=%d trueSwaps=%d noSwaps=%d",
                     (unsigned long)players.count, rAlive, rSelf, rMate, rFar, rOff, rCone, rOK,
                     fovPx, screenCenter.x, screenCenter.y,
                     [reader camEyeY], co ? 1 : 0,

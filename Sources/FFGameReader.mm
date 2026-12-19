@@ -39,6 +39,15 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
 - (BOOL)ffPosePos:(uint64_t)entity feet:(FFVector3)feet out:(FFVector3 *)out;
 @end
 
+// #218 — the three diagnostics below have produced NOTHING since #204 and
+// cost 19-23 ms a frame (log: perf: up=22.86ms reads=92697/s while up was
+// 0.47 ms on the ticks that skipped them). Bone node floats are il2cpp
+// metadata (8.473e-07 / 1.401e-45), the 101-117 object graph walk never
+// holds a feet+1.0..2.25 triple, and the 160-pointer LEARN sweep has
+// hits=0 on every try #48..#120. Deleted from the hot path, kept behind a
+// flag so a future session can re-enable one line if it ever needs them.
+#define FF_DIAG_BONES 0
+
 @implementation FFGameReader {
     void (^_logHandler)(NSString *);
 
@@ -5826,7 +5835,7 @@ static int sPoseFreshN = 0, sPoseCarriedN = 0, sPoseLatN = 0;
     // hangs off +0x710 / +0xBB8 / +0xF18, all inside that window; a remote's
     // may sit higher) with a cap on how many objects we probe, so one
     // attempt can never stall the render tick.
-    if (!ok && usefulN == 0) {
+    if (FF_DIAG_BONES && !ok && usefulN == 0) {
         static CFAbsoluteTime sLearnAt = 0;
         static int sLearnTries = 0, sLearnHits = 0, sMapDumps = 0;
         void (^hl0)(NSString *) = self.logHandler;
@@ -6130,6 +6139,7 @@ static int sPoseFreshN = 0, sPoseCarriedN = 0, sPoseLatN = 0;
     [self ffGraphHunt:entity feet:feet tag:[NSString stringWithFormat:@"lock:%@", nm]];
 }
 
+#if FF_DIAG_BONES   // #218 — real ffGraphHunt/ffHeadHunt/ffNodeDump
 - (void)ffGraphHunt:(uint64_t)entity feet:(FFVector3)feet tag:(NSString *)tag {
     if (!entity || entity < 0x100000000ULL || entity > 0x800000000ULL) return;
     FFMemory *mem = [FFMemory shared];
@@ -6344,6 +6354,20 @@ static int sPoseFreshN = 0, sPoseCarriedN = 0, sPoseLatN = 0;
     }
     [self ffHeadHunt:node feet:feet tag:tag];
 }
+#endif  // FF_DIAG_BONES
+
+#if !FF_DIAG_BONES
+// #218 — stubs: same signature, zero work. Call sites stay untouched.
+- (void)ffHeadHunt:(uint64_t)node feet:(FFVector3)feet tag:(NSString *)tag {
+    (void)node; (void)feet; (void)tag;
+}
+- (void)ffGraphHunt:(uint64_t)entity feet:(FFVector3)feet tag:(NSString *)tag {
+    (void)entity; (void)feet; (void)tag;
+}
+- (void)ffNodeDump:(uint64_t)node tag:(NSString *)tag feet:(FFVector3)feet {
+    (void)node; (void)tag; (void)feet;
+}
+#endif
 
 - (void)boneMapDiag:(FFPlayer *)p {
     if (!p || !p.address) return;
