@@ -29,6 +29,14 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
 // Uses IL2CPP metadata parsing + pattern scanning
 // ============================================================
 
+// #183 — declared up here so the raw node dump can be called from methods
+// that textually precede its definition (all of them live in the single
+// implementation below).
+@interface FFGameReader (FFDiag183)
+- (void)ffNodeDump:(uint64_t)node tag:(NSString *)tag feet:(FFVector3)feet;
+- (void)retireCamRotHunt;
+@end
+
 @implementation FFGameReader {
     void (^_logHandler)(NSString *);
 
@@ -3536,6 +3544,7 @@ static float ffWrapRadF(float r) {
 }
 
 static uint64_t sCamRotObj = 0;
+static int sCamHuntRetired = 0;          // #184: quat proven → stop sweeping
 static uint64_t sCamYawOff = 0, sCamPitchOff = 0;
 static int sCamYawMode = 0, sCamPitchMode = 0;     // 0 = degrees, 1 = radians
 static int sCamYawSign = 1, sCamPitchSign = 1;
@@ -3610,7 +3619,24 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
     return obj;
 }
 
+// #184 — the camRot hunt can be RETIRED once the aim quat is proven to be
+// the real channel. Evidence (12:45 log): on 10 consecutive aimChk samples
+// the camera's own yaw tracked the written yaw to within a degree
+// (dView 0.2 … 2.7) and its pitch matched with the opposite sign
+// (cam p -16.9 vs wrote +16.8), i.e. the game already derives the view from
+// Player.m_CurrentAimRotation. Meanwhile the hunt is still sweeping 1297
+// offsets of obj#0 (the LOCAL PLAYER — a known dead end) at 20 sweeps/s and
+// logging `confirm keepYaw=0 … rescan` forever: that sweep is the bulk of
+// the ~110k reads/s and it keeps writing ±14° probes into a live aim.
+- (void)retireCamRotHunt {
+    if (sCamHuntRetired) return;
+    sCamHuntRetired = 1;
+    [self log:@"camRot: hunt retired — the aim quat drives the view "
+              @"(no more offset sweeps, no more ±14° probes)"];
+}
+
 - (void)camRotTick {
+    if (sCamHuntRetired) return;
     // #163: yaw-only is NOT the finish line. The old top-level
     // `if (sCamRotVer == 2) return;` froze the resolver the moment a
     // yaw field latched — and when no pitch candidate had been collected
@@ -4307,6 +4333,13 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
                         (unsigned long long)dict2, (unsigned long)keys2.count, joined2,
                         (unsigned long long)head, (unsigned long long)chest,
                         (unsigned long long)neck]];
+                    // #183 — the LOCAL head node, whose ground truth we
+                    // know exactly (it must sit ≈1.6 m above p.worldPos).
+                    static int sDumpedLocal = 0;
+                    if (!sDumpedLocal && head) {
+                        sDumpedLocal = 1;
+                        [self ffNodeDump:head tag:@"local-head" feet:p.worldPos];
+                    }
                 }
             }
         }
@@ -5127,6 +5160,74 @@ void FFDeathLatchClearAll(void) {
 
 // One-shot dictionary dump for maintenance: shows every rig key of a
 // live player so the name matcher can be extended without a new build.
+// #183 — one-shot RAW dump of a transform node.
+// Every attempt so far guessed which offset inside the node holds the
+// position (0x40/0x38/0x48/0x50/0x58/0x60/0x30/0x90 …) and every guess
+// passed nothing. The node itself is findable every single frame
+// (`bones: nodeDict via Player+0x16B8 … head=0x…`), so print its bytes and
+// read the layout off the log instead of searching for it.
+- (void)ffNodeDump:(uint64_t)node tag:(NSString *)tag feet:(FFVector3)feet {
+    if (!node || node < 0x100000000ULL || node > 0x800000000ULL) return;
+    FFMemory *mem = [FFMemory shared];
+    uint8_t buf[0x80];
+    memset(buf, 0, sizeof(buf));
+    if (![mem read:node to:buf size:sizeof(buf)]) {
+        [self log:[NSString stringWithFormat:
+            @"bones: DUMP %@ @0x%llX unreadable", tag,
+            (unsigned long long)node]];
+        return;
+    }
+    [self log:[NSString stringWithFormat:
+        @"bones: DUMP %@ node=0x%llX feet=(%.2f,%.2f,%.2f) — floats +0x00..+0x7F",
+        tag, (unsigned long long)node, feet.x, feet.y, feet.z]];
+    for (int half = 0; half < 2; half++) {
+        NSMutableString *s = [NSMutableString string];
+        for (int i = 0; i < 0x40; i += 4) {
+            int off = half * 0x40 + i;
+            uint32_t bits = 0;
+            float f = 0.f;
+            memcpy(&bits, buf + off, 4);
+            memcpy(&f, buf + off, 4);
+            if (isfinite(f) && fabsf(f) < 1.0e5f)
+                [s appendFormat:@"+%02X=%.4g ", off, f];
+            else
+                [s appendFormat:@"+%02X=0x%08X ", off, bits];
+        }
+        [self log:[NSString stringWithFormat:@"bones: DUMP %@ %@",
+                   tag, s]];
+    }
+    // Follow the managed Transform hop the composer uses, so the next line
+    // shows the object the C++ side actually reads.
+    uint64_t tr = 0, nat = 0;
+    if ([mem read:node + OFF_NODE_TRANSFORM to:&tr size:8] &&
+        tr > 0x100000000ULL && tr < 0x800000000ULL &&
+        [mem read:tr + OFF_MANAGED_CACHED_PTR to:&nat size:8] &&
+        nat > 0x100000000ULL && nat < 0x800000000ULL) {
+        uint8_t nb[0x60];
+        memset(nb, 0, sizeof(nb));
+        if ([mem read:nat to:nb size:sizeof(nb)]) {
+            NSMutableString *s = [NSMutableString string];
+            for (int off = 0; off < 0x60; off += 4) {
+                uint32_t bits = 0;
+                float f = 0.f;
+                memcpy(&bits, nb + off, 4);
+                memcpy(&f, nb + off, 4);
+                if (isfinite(f) && fabsf(f) < 1.0e5f)
+                    [s appendFormat:@"+%02X=%.4g ", off, f];
+                else
+                    [s appendFormat:@"+%02X=0x%08X ", off, bits];
+            }
+            [self log:[NSString stringWithFormat:
+                @"bones: DUMP %@ native=0x%llX (via 0x%llX+0x10) %@",
+                tag, (unsigned long long)nat, (unsigned long long)tr, s]];
+        }
+    } else {
+        [self log:[NSString stringWithFormat:
+            @"bones: DUMP %@ has NO native hop (tr=0x%llX nat=0x%llX)",
+            tag, (unsigned long long)tr, (unsigned long long)nat]];
+    }
+}
+
 - (void)boneMapDiag:(FFPlayer *)p {
     if (!p || !p.address) return;
     // 2026-12-18: the aim tick called this EVERY frame for the locked
@@ -5217,6 +5318,12 @@ void FFDeathLatchClearAll(void) {
         }
         uint8_t kb2 = 0;
         [mem read:p.address + OFF_PLAYER_KNOCKED_BLEED to:&kb2 size:1];
+        // #183 — one remote head node per session, raw.
+        static int sDumpedRemote = 0;
+        if (!sDumpedRemote && h2) {
+            sDumpedRemote = 1;
+            [self ffNodeDump:h2 tag:@"remote-head" feet:p.worldPos];
+        }
         [self log:[NSString stringWithFormat:
             @"boneMapDiag: dict=0 @0x%llX → %@ pose[flight=%d net=%d preknock=%d shadow=0x%llX pose=%d move=%d] hp=%d/%d h=%.2f | "
             @"hlp=0x%llX d2=0x%llX k2=[%@] h2=0x%llX g718=0x%llX dy=%.2f kb=%d | "

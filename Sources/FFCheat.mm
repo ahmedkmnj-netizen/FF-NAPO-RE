@@ -458,6 +458,32 @@ static NSData *FFSilentWAVData(void) {
             lockWorld <= bestWorld * stickyPct) {
             best = lockP; bestDist = lockDist; bestWorld = lockWorld;
         }
+        // #185 — MINIMUM DWELL. The 12:45 log shows the aim converging
+        // perfectly whenever a target survives 2–3 ticks
+        //   scr=(369,207) err=0.2 / scr=(368,207) err=0.0 / scr=(365,198) err=1.3
+        // and then immediately being handed to another enemy
+        //   Bảokhánh → giabaookpl → ah.tệ.vl™ → Cớpnèhjhj → meok7R4_ …
+        // The 15% near-first stickiness cannot stop this: the enlarged
+        // cone (the camera is being pulled onto a target, so its
+        // neighbours enter the 93 px ring) contains four enemies whose
+        // world distances differ by far more than 15%. Every switch costs
+        // one full re-solve, so the crosshair reads as "never locks".
+        // Hold the current target for DWELL seconds unless it disappears
+        // (dead / out of cone / teammate) — near-first still decides who
+        // wins once the dwell expires.
+        {
+            static uint64_t sDwellAd = 0;
+            static CFAbsoluteTime sDwellAt = 0;
+            const CFAbsoluteTime DWELL = 0.55;
+            if (lockP && sDwellAd == lockP.address &&
+                (nowT - sDwellAt) < DWELL) {
+                best = lockP; bestDist = lockDist; bestWorld = lockWorld;
+            }
+            if (!best || best.address != sDwellAd) {
+                sDwellAd = best ? best.address : 0;
+                sDwellAt = nowT;
+            }
+        }
         sAimLockAd = best ? best.address : 0;
         // #155: head-position refresh — the aim tick re-reads the CHOSEN
         // target's world position at ~30 Hz on the aim queue (the same
@@ -783,6 +809,31 @@ static NSData *FFSilentWAVData(void) {
                         @"cam=(%.1f,%.1f) camOK=%d dView=%.1f dStick=%.1f",
                         wYaw, wPit, rYaw, rPit, camY, camP, camOK ? 1 : 0,
                         camY - wYaw, rYaw - wYaw]);
+                    // #184 — is the aim quat the real view channel?
+                    // cam pitch is reported with the OPPOSITE sign
+                    // convention to the aim pitch (cam -16.9 vs wrote
+                    // +16.8 on the same frame), so the vertical check is
+                    // camP + wPit, not camP - wPit.
+                    {
+                        static int sFollowN = 0;
+                        BOOL camLive = camOK &&
+                            (fabsf(camY) > 0.01f || fabsf(camP) > 0.01f);
+                        BOOL follows = camLive &&
+                            fabsf(camY - wYaw) < 8.f &&
+                            fabsf(camP + wPit) < 8.f;
+                        if (follows && sFollowN < 3) {
+                            if (++sFollowN == 3) {
+                                if (hAC) hAC([NSString stringWithFormat:
+                                    @"aim: camera follows the aim quat "
+                                    @"(dYaw=%.1f dPit=%.1f over 3 samples) "
+                                    @"— retiring the camRot sweep",
+                                    camY - wYaw, camP + wPit]);
+                                [reader retireCamRotHunt];
+                            }
+                        } else if (!follows) {
+                            sFollowN = 0;
+                        }
+                    }
                 }
             }
             FFAimCoreEndTick();
