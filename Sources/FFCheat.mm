@@ -281,7 +281,7 @@ static NSData *FFSilentWAVData(void) {
                 sDeadLog = td;
                 void (^hd)(NSString *) = reader.logHandler;
                 if (hd) hd([NSString stringWithFormat:
-                    @"aim(215): local hp=%d — dead, aim gated", lp.hp]);
+                    @"aim(216): local hp=%d — dead, aim gated", lp.hp]);
             }
             return;
         }
@@ -667,6 +667,8 @@ static NSData *FFSilentWAVData(void) {
                     FFVector3 seedOff = {0.f, 0.f, 0.f};   // #211
                     float seedAge = 0.f;
                     FFVector3 chainHead = {0.f, 0.f, 0.f}; // #215
+                    FFVector3 looseHead = {0.f, 0.f, 0.f}; // #216
+                    float looseLat = 0.f;
                     if ([reader ffHeadTrackTick:t outHead:&th outVel:&tv outLagS:&tlag]) {
                         t.headPos    = th;
                         t.headHeight = th.y - wp.y;
@@ -704,6 +706,39 @@ static NSData *FFSilentWAVData(void) {
                             wp.y + (chainHead.y - wp.y) * 0.72f,
                             wp.z + (chainHead.z - wp.z) * 0.72f };
                         sTrkSrc = 5;
+                    } else if ([reader ffPoseHeadLoose:t.address feet:wp
+                                                    out:&looseHead lat:&looseLat]) {
+                        // ============================================================
+                        // #216 — A LAGGED POSE STILL GIVES THE STANCE.
+                        // 00:06 log, the locked body while it runs:
+                        //   posePos: trùm quận 12 +0x710 head=(1.82,9.73,78.15) dy=1.34
+                        //   aim(150) lock: trùm quận 12 … wp=(1.9,8.4,78.9)
+                        // The body had moved 0.73 m since the pose buffer was
+                        // written, so the strict read rejected the point as "a
+                        // neighbour's head" (lat > 0.45) and the aim fell back
+                        // to the 1.34 m table — ON EVERY MOVING ENEMY. That is
+                        // the whole of "địch di chuyển là không trúng đầu":
+                        // standing still the table is right by luck, moving it
+                        // is the previous stance/height.
+                        // Off-column we keep x/z on the body's own column
+                        // (the head is always above the feet) and take only
+                        // the HEIGHT from the chain — 1.10 prone / 1.28
+                        // crouch / 1.34 stand are all measured values, and
+                        // this is the only source of them for a running body.
+                        // ============================================================
+                        float dyL = looseHead.y - wp.y;
+                        if (dyL < 0.25f) dyL = 0.25f;
+                        if (dyL > 2.30f) dyL = 2.30f;
+                        if (looseLat <= 0.45f) {
+                            t.headPos = looseHead;          // on-column: real head
+                        } else {
+                            t.headPos = (FFVector3){wp.x, wp.y + dyL, wp.z};
+                        }
+                        t.headHeight = dyL;
+                        t.headBoneOK = YES;
+                        t.stanceDown = (dyL < 1.15f) ? YES : NO;
+                        t.chestPos   = (FFVector3){wp.x, wp.y + dyL * 0.72f, wp.z};
+                        sTrkSrc = (looseLat <= 0.45f) ? 5 : 6;
                     } else if ([reader refreshHeadFor:t] && t.headBoneOK) {
                         // ============================================================
                         // #206 — LEVEL 2: THE BODY'S OWN POSE CHAIN.
@@ -1397,7 +1432,14 @@ static NSData *FFSilentWAVData(void) {
             } else if (sFarSince == 0) {
                 sFarSince = nowT;
             }
-            if (!camJunk && dcb > 8.0f && sFarSince > 0 && (nowT - sFarSince) > 0.35) {
+            // #216 — a 20 m+ camera is impossible in third person, so it
+            // gets no grace period at all. The 00:06:08 line ran a full aim
+            // tick from `src=cam d=73.3m (49.9,9.9,27.1) body=-15.6,9.8,60.0`
+            // — the camera had just teleported 71 m (`cam moved` 49.9,27.1
+            // → -13.1,60.0) — and produced viewErr=131°.
+            BOOL farHard = (dcb > 20.0f);
+            if (!camJunk && dcb > 8.0f && (farHard ||
+                (sFarSince > 0 && (nowT - sFarSince) > 0.35))) {
                 // The third-person camera orbits the body at 1.5-3.5 m. Ten
                 // to twenty-five metres means the camera is following a
                 // DIFFERENT body — spectating after death. Nothing we write
@@ -1406,7 +1448,7 @@ static NSData *FFSilentWAVData(void) {
                     sPivotLog = nowT;
                     void (^hp2)(NSString *) = reader.logHandler;
                     if (hp2) hp2([NSString stringWithFormat:
-                        @"aim(215): camera %.1fm from local body for %.2fs "
+                        @"aim(216): camera %.1fm from local body for %.2fs "
                         @"(cam %.1f,%.1f,%.1f body %.1f,%.1f,%.1f camMoves=%d) "
                         @"— spectating / dead / bad camera read, aim gated",
                         dcb, (double)(nowT - sFarSince),
@@ -1425,7 +1467,7 @@ static NSData *FFSilentWAVData(void) {
                     sPivotOkLog = nowT;
                     void (^hp3)(NSString *) = reader.logHandler;
                     if (hp3) hp3([NSString stringWithFormat:
-                        @"aimPivot(215): src=cam d=%.1fm (%.1f,%.1f,%.1f) "
+                        @"aimPivot(216): src=cam d=%.1fm (%.1f,%.1f,%.1f) "
                         @"body=%.1f,%.1f,%.1f",
                         dcb, cx[0], cx[1], cx[2], bx, by, bz]);
                 }
@@ -1560,7 +1602,7 @@ static NSData *FFSilentWAVData(void) {
                         float turnAvg = sVpTurnN ? (sVpTurnSum / (float)sVpTurnN) : 0.f;
                         void (^hVR)(NSString *) = reader.logHandler;
                         if (hVR) hVR([NSString stringWithFormat:
-                            @"aimView(215): viewErr=%.1fdeg (view vs the POINT) "
+                            @"aimView(216): viewErr=%.1fdeg (view vs the POINT) "
                             @"turn=%.2fdeg/tick kView=%.2f moved=%d still=%d of %d",
                             (double)dReal, (double)turnAvg, (double)sViewK,
                             sVpMoved, sVpStill, sVpTurnN]);
@@ -1661,7 +1703,7 @@ static NSData *FFSilentWAVData(void) {
                 sFocLog = nowT;
                 void (^hf)(NSString *) = reader.logHandler;
                 if (hf) hf([NSString stringWithFormat:
-                    @"aimFoc(215): focK=%.2f pxErr=%.0fpx→%.1fdeg viewErr=%.1fdeg "
+                    @"aimFoc(216): focK=%.2f pxErr=%.0fpx→%.1fdeg viewErr=%.1fdeg "
                     @"(focal %.0f → %.0f)",
                     (double)sFocK, (double)pxErr, (double)angPxDeg,
                     (double)vErrDeg, (double)focalY, (double)focalUseY]);
@@ -1937,7 +1979,8 @@ static NSData *FFSilentWAVData(void) {
                 (sTrkSrc == 1) ? "track" :
                 ((sTrkSrc == 2) ? "pose" : ((sTrkSrc == 3) ? "table" :
                  ((sTrkSrc == 4) ? "seed" :
-                 ((sTrkSrc == 5) ? "chain" : [reader ffHeadSrcName]))))]);
+                 ((sTrkSrc == 5) ? "chain" :
+                  ((sTrkSrc == 6) ? "chainY" : [reader ffHeadSrcName])))))]);
             // #150: candidate-gate summary, once per 6 log ticks — the
             // single number that answers "why is the aim not locking".
             if (nowT - sCandLogAt > 6.0) {

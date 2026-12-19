@@ -126,6 +126,15 @@ float FFPlayerChestHeight(FFPlayer *p);
 // this build (`bone=0`, `k2=[…] h2=0x…` with every float 0). Exposed so the
 // aim can use the measurement that exists instead of the stance table.
 - (BOOL)ffPosePos:(uint64_t)entity feet:(FFVector3)feet out:(FFVector3 *)out;
+// #216 — the SAME chains, without the 0.45 m "head must sit on the body
+// column" filter. The 00:06 log shows why that filter has to have a second
+// path: `trùm quận 12` answered `+0x710 head=(1.82,9.73,78.15) dy=1.34`
+// while the body had already run to z=78.9 — a 0.73 m lateral offset,
+// rejected as "a neighbour's head", so every MOVING enemy fell back to the
+// stance table. The pose buffer lags the body; a lagged head is still a
+// measurement of the STANCE (dy 1.10 prone / 1.28 crouch / 1.34 stand).
+- (BOOL)ffPoseHeadLoose:(uint64_t)entity feet:(FFVector3)feet
+                    out:(FFVector3 *)out lat:(float *)lat;
 - (BOOL)refreshHeadFor:(FFPlayer *)p;
 
 // #204 — DEDICATED 60 Hz HEAD TRACKER for the locked target.

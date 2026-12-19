@@ -5662,6 +5662,52 @@ void FFDeathLatchClearAll(void) {
 // can never quietly mean "guessed".
 static int sPoseFreshN = 0, sPoseCarriedN = 0, sPoseLatN = 0;
 
+// ============================================================
+// #216 — LOOSE POSE READ (no lateral filter, no LEARN, no logging).
+// Used only when the strict read failed. It returns the head a chain
+// answers together with |head - feet| in the XZ plane, so the caller can
+// decide: on-column (lat < 0.45) the point is the head; off-column it is a
+// LAGGED pose buffer and only its HEIGHT is trustworthy.
+// ============================================================
+- (BOOL)ffPoseHeadLoose:(uint64_t)entity feet:(FFVector3)feet
+                    out:(FFVector3 *)out lat:(float *)lat {
+    if (!entity || entity < 0x100000000ULL || entity > 0x800000000ULL) return NO;
+    static const uint64_t kLP[10] = {0x710, 0x710, 0xBB8, 0xBB8, 0xF18,
+                                     0xF20, 0xF18, 0xF18, 0x710, 0xF20};
+    static const uint64_t kLI[10] = {0x104, 0x114, 0x18C, 0x1B4, 0x04C,
+                                     0x04C, 0x18C, 0x1B4, 0x0C4, 0x0EC};
+    FFMemory *mem = [FFMemory shared];
+    BOOL ok = NO;
+    float bestLat = 1e9f;
+    FFVector3 got = (FFVector3){0, 0, 0};
+    for (int c = 0; c < 10; c++) {
+        uint64_t obj = 0;
+        if (![mem read:entity + kLP[c] to:&obj size:8]) continue;
+        if (obj < 0x100000000ULL || obj > 0x800000000ULL) continue;
+        float v[3] = {0, 0, 0};
+        if (![mem read:obj + kLI[c] to:v size:12]) continue;
+        if (!isfinite(v[0]) || !isfinite(v[1]) || !isfinite(v[2])) continue;
+        if (fabsf(v[0]) > 2000.f || fabsf(v[2]) > 2000.f) continue;
+        if (v[1] < -100.f || v[1] > 2000.f) continue;
+        if (fabsf(v[0]) < 0.01f && fabsf(v[1]) < 0.01f && fabsf(v[2]) < 0.01f)
+            continue;                       // zeroed pose slot
+        float dy = v[1] - feet.y;
+        if (dy < 0.25f || dy > 2.30f) continue;   // not a head-height point
+        float dx = v[0] - feet.x, dz = v[2] - feet.z;
+        float l = sqrtf(dx * dx + dz * dz);
+        if (l > 6.0f) continue;             // not this body at all
+        if (l < bestLat) {
+            bestLat = l;
+            got = (FFVector3){v[0], v[1], v[2]};
+            ok = YES;
+        }
+    }
+    if (!ok) return NO;
+    if (out) *out = got;
+    if (lat) *lat = bestLat;
+    return YES;
+}
+
 - (BOOL)ffPosePos:(uint64_t)entity feet:(FFVector3)feet out:(FFVector3 *)out {
     if (!entity || entity < 0x100000000ULL || entity > 0x800000000ULL) return NO;
     // #191 — one-entry-per-entity memo. The chain read drops out for a
