@@ -930,6 +930,14 @@ static float sCmpLpTop[3] = { 0.f, 0.f, 0.f };
 // paste window started (twice in a row), so the state must ride the
 // line that always prints.
 static char sFaState[64] = "never";
+// #226 — skip accounting for the compose walk + top-node dw/ok so the
+// detail line can prove WHY an anchor did or did not fire (the build-225
+// log showed a=-1 next to lpTop≈feet, which is unexplainable without
+// these values).
+static int sCmpSkip = 0;    // nodes skipped (bad read / non-finite / huge)
+static int sCmpSkipI = -1;  // first skipped chain index
+static float sCmpDwTop = -1.f; // |lps[n-1]-feet| at walk end (nan if lp NaN)
+static int sCmpOkTop = 0;   // lpOk[n-1] at walk end
 
 // Walk the chain and compose. `rotOff == 0` means "ignore rotations" — a
 // deliberate candidate: an avatar's bone offsets are dominated by the
@@ -990,9 +998,16 @@ static BOOL ffbs_composeTRS(uint64_t boneNat, int posOff, int rotOff,
     }
     sCmpN = n;
     sCmpAnchor = anchor;
+    sCmpSkip = 0;
+    sCmpSkipI = -1;
     if (n > 0) {
         memcpy(sCmpLp0, lps[0], sizeof(sCmpLp0));
         memcpy(sCmpLpTop, lps[n - 1], sizeof(sCmpLpTop));
+        sCmpOkTop = lpOk[n - 1] ? 1 : 0;
+        float dxt = lps[n - 1][0] - feet[0];
+        float dyt = lps[n - 1][1] - feet[1];
+        float dzt = lps[n - 1][2] - feet[2];
+        sCmpDwTop = sqrtf(dxt * dxt + dyt * dyt + dzt * dzt);
     }
     if (n < 2) { sCmpWhy = "n<2"; return NO; }   // a single node says nothing
     // ============================================================
@@ -1026,15 +1041,25 @@ static BOOL ffbs_composeTRS(uint64_t boneNat, int posOff, int rotOff,
         }
     }
     int start = (anchor >= 0) ? anchor - 1 : n - 1;
+    int skips = 0, skipI = -1;
     for (int i = start; i >= 0; i--) {
-        if (!lpOk[i]) { sCmpWhy = "lp-read"; return NO; }
+        // #226 — SKIP broken links instead of killing the whole compose.
+        // The build-225 log pinned the killer: bone nodes read
+        // `localPos=(0,0,nan)` at posOff, and ONE NaN used to `return NO`
+        // for the entire entity (fa=c:finite), so the latch never fired on
+        // ANY of them. A skipped node contributes nothing (its rotation is
+        // not applied either) and the BAND judges the result — a compose
+        // landing in the head band is still a measured point on this body,
+        // while a hard fail guarantees the fixed stance table instead.
         float *lp = lps[i];
-        if (!isfinite(lp[0]) || !isfinite(lp[1]) || !isfinite(lp[2])) {
-            sCmpWhy = "finite"; return NO;
+        if (!lpOk[i] ||
+            !isfinite(lp[0]) || !isfinite(lp[1]) || !isfinite(lp[2]) ||
+            fabsf(lp[0]) > 50.f || fabsf(lp[1]) > 50.f ||
+            fabsf(lp[2]) > 50.f) {
+            skips++;
+            if (skipI < 0) skipI = i;
+            continue;
         }
-        // below the anchor only bone-sized localPos vectors are real
-        if (fabsf(lp[0]) > 50.f || fabsf(lp[1]) > 50.f ||
-            fabsf(lp[2]) > 50.f) { sCmpWhy = "mag50"; return NO; }
         if (rotOff) {
             float lq[4] = { 0, 0, 0, 1 };
             if (![[FFMemory shared] read:chain[i] + (uint64_t)rotOff
@@ -1056,6 +1081,8 @@ static BOOL ffbs_composeTRS(uint64_t boneNat, int posOff, int rotOff,
             pos[0] += lp[0]; pos[1] += lp[1]; pos[2] += lp[2];
         }
     }
+    sCmpSkip = skips;
+    sCmpSkipI = skipI;
     sCmpWhy = "ok";
     out[0] = pos[0]; out[1] = pos[1]; out[2] = pos[2];
     return YES;
@@ -1133,8 +1160,13 @@ static void ffbs_composeSweep(uint64_t node, uint64_t ent,
         float lat = sqrtf((v[0] - feet[0]) * (v[0] - feet[0]) +
                           (v[2] - feet[2]) * (v[2] - feet[2]));
         if (faComp) {
-            snprintf(sFaState, sizeof(sFaState), "band dy=%+.2f lat=%.2f",
-                     dyl, lat);
+            if (sCmpSkip > 0)
+                snprintf(sFaState, sizeof(sFaState),
+                         "band dy=%+.2f lat=%.2f sk=%d@%d",
+                         dyl, lat, sCmpSkip, sCmpSkipI);
+            else
+                snprintf(sFaState, sizeof(sFaState), "band dy=%+.2f lat=%.2f",
+                         dyl, lat);
         } else {
             snprintf(sFaState, sizeof(sFaState), "c:%s n=%d a=%d",
                      sCmpWhy, sCmpN, sCmpAnchor);
@@ -1159,11 +1191,13 @@ static void ffbs_composeSweep(uint64_t node, uint64_t ent,
             } else {
                 FFDiagLog(@"bones: F-A compose FAIL why=%s n=%d a=%d "
                           @"nat=0x%llX lp0=(%.2f,%.2f,%.2f) "
-                          @"lpTop=(%.2f,%.2f,%.2f) feet=(%.1f,%.1f,%.1f) "
+                          @"lpTop=(%.2f,%.2f,%.2f) dwTop=%.2f okTop=%d "
+                          @"sk=%d@%d feet=(%.1f,%.1f,%.1f) "
                           @"pos=0x%X rot=0x%X par=0x%X",
                           sCmpWhy, sCmpN, sCmpAnchor, nat,
                           sCmpLp0[0], sCmpLp0[1], sCmpLp0[2],
                           sCmpLpTop[0], sCmpLpTop[1], sCmpLpTop[2],
+                          sCmpDwTop, sCmpOkTop, sCmpSkip, sCmpSkipI,
                           feet[0], feet[1], feet[2],
                           sTrsPosOff, sTrsRotOff, sTrsParentOff);
             }
