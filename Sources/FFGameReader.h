@@ -151,6 +151,15 @@ float FFPlayerChestHeight(FFPlayer *p);
 - (BOOL)ffHeadTrackTick:(FFPlayer *)p outHead:(FFVector3 *)head
                 outVel:(FFVector3 *)vel outLagS:(float *)lagS;
 - (void)ffHeadTrackReset;
+// #220 — feed a MEASURED head (a same-tick head/feet pair) into the
+// tracker's latch from any caller that just resolved one. The ESP pump's
+// refreshHeadFor runs at 30 Hz for every rostered body and gets clean
+// reads far more often than the aim's own chain polls (build-219 log:
+// posePos fresh=3193 while hSrc stayed table/none — the clean reads
+// existed, they just never reached this table, so the 15 s carry never
+// started and every lock re-acquired from zero).
+- (void)ffHeadObserve:(uint64_t)ent head:(FFVector3)h feet:(FFVector3)f
+                 pose:(int)pose;
 // #205 — the aim lock and the ESP must point at the SAME measured head.
 // The overlay used to draw its dot from p.headPos, which the 60 Hz ESP
 // refresh rewrote from the pose TABLE every frame — so the dot followed

@@ -59,17 +59,28 @@ static void ffac_quatFromYawPitch(float yawDeg, float pitchDeg, float q[4]) {
     q[3] = cy * cp;
 }
 
+// #220 — public twin of the static above (see FFAimCore.h): the aim's
+// screen step needs to rebuild the CURRENT view quaternion every tick.
+void FFAimCoreQuatFromYawPitch(float yawDeg, float pitchDeg, float q[4]) {
+    if (!q) return;
+    ffac_quatFromYawPitch(yawDeg, pitchDeg, q);
+}
+
 // Shared rate-limited write of BanAimAssist + EAimAssist mode.
 // state: 0 = cleared, 1 = assist KILLED (BanAimAssist=1, AllOff),
-//        2 = assist RESTORED (BanAimAssist=0, AllOn).
-static void ffac_assistWrite(uint64_t matchGame, uint64_t localPlayer,
-                             int state, int banVal, int modeVal) {
+//        2 = assist RESTORED (BanAimAssist=0, AllOn),
+//        3 = assist YIELDED for the steer (BanAimAssist=1, AllOff,
+//            temporary — the caller's watchdog restores 2).
+// Returns the state written, or -1 when rate-limited (same state within
+// the 2 s re-assert window).
+static int ffac_assistWrite(uint64_t matchGame, uint64_t localPlayer,
+                            int state, int banVal, int modeVal) {
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     // Re-assert every 2 s: GameModeSetting is replaced on match start and
     // some modes reload it mid-round; SetEAimAssitMode can be re-applied
     // by the game's own setting UI (and by a previous session's kill).
     if (sAssistOn == state && sAssistPlayer == localPlayer &&
-        sAssistMatch == matchGame && now - sAssistAt < 2.0) return;
+        sAssistMatch == matchGame && now - sAssistAt < 2.0) return -1;
     sAssistAt = now;
     sAssistPlayer = localPlayer;
     sAssistMatch = matchGame;
@@ -99,6 +110,7 @@ static void ffac_assistWrite(uint64_t matchGame, uint64_t localPlayer,
     snprintf(sStatus, sizeof(sStatus),
              "aimCore: assist state=%d (mode setting 0x%llX, wrote=0x%X)",
              state, (unsigned long long)modeSetting, wrote);
+    return state;
 }
 
 void FFAimCoreAssistOff(uint64_t matchGame, uint64_t localPlayer, BOOL enable) {
@@ -119,6 +131,20 @@ void FFAimCoreAssistOn(uint64_t matchGame, uint64_t localPlayer) {
     // closed screen loop compensates the assist's body pull every tick,
     // so the assist holds the target without pinning the aim.
     ffac_assistWrite(matchGame, localPlayer, 2, 0, 0);
+}
+
+// #220 — the aimbot is DRIVING now: the assist yields for the duration
+// of the steer (state 3) so its per-frame body pull cannot pin the
+// crosshair while the closed loop climbs onto the head. Same writes as
+// the kill, but the watchdog in FFCheat puts AllOn back within ~0.4 s of
+// the last steer tick — the game's own catch is only gone while the
+// aimbot actually holds the lock.
+int FFAimCoreAssistSteer(uint64_t matchGame, uint64_t localPlayer) {
+    return ffac_assistWrite(matchGame, localPlayer, 3, 1, 2);
+}
+
+int FFAimCoreAssistState(void) {
+    return sAssistOn;
 }
 
 BOOL FFAimCoreAimAt(uint64_t localPlayer, const float eye[3],

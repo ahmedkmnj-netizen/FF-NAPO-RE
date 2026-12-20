@@ -65,6 +65,21 @@ void FFAimCoreAssistOff(uint64_t matchGame, uint64_t localPlayer, BOOL enable);
 // FFAimCoreAssistOff.
 void FFAimCoreAssistOn(uint64_t matchGame, uint64_t localPlayer);
 
+// #220 — STEER STATE: while the aimbot is actively driving the view the
+// game's assist must YIELD (EAimAssist.AllOff + BanAimAssist=1 for the
+// duration) or it keeps re-pulling the crosshair onto the torso — the
+// "aim bot bị bắt tâm ghì lại" report. It is NOT the #219 kill: the
+// mode SETTING is untouched (the game's own catch comes back the moment
+// the aimbot stops steering), and the kill path (aimKillGameAssist=YES)
+// still writes the permanent ban. Returns the state written (3) or -1
+// when rate-limited (2 s re-assert window).
+int FFAimCoreAssistSteer(uint64_t matchGame, uint64_t localPlayer);
+
+// 0 = untouched, 1 = killed, 2 = restored/on, 3 = steering (yielded).
+// The caller uses this to restore AllOn from its own watchdog when no
+// steer has happened for a while (trigger released, lock lost, aim off).
+int FFAimCoreAssistState(void);
+
 // Aim from `eye` toward `tgt`. Returns YES when a channel accepted the
 // write. `silent` = only while firing. `firing` = trigger state.
 // #178 — diagnostics: the exact rotation we last wrote, and the inverse of
@@ -73,6 +88,13 @@ void FFAimCoreAssistOn(uint64_t matchGame, uint64_t localPlayer);
 //   is the aim the VIEW?      camera yaw  == wrote yaw ?
 void FFAimCoreLastQuat(float out[4]);
 void FFAimCoreQuatYawPitch(const float q[4], float *yawDeg, float *pitchDeg);
+
+// #220 — forward of FFAimCoreQuatYawPitch: build the yaw/pitch quaternion
+// (Unity YXZ) from DEGREES. Used to anchor the screen-step to the live
+// camera every tick so m_CurrentAimRotation can never wind up while the
+// assist holds the view (build-219 log: pitch −0.2° → −64.6° → −131.7°
+// in 2 s while the camera stayed on target).
+void FFAimCoreQuatFromYawPitch(float yawDeg, float pitchDeg, float q[4]);
 
 BOOL FFAimCoreAimAt(uint64_t localPlayer, const float eye[3],
                     const float tgt[3], BOOL silent, BOOL firing);

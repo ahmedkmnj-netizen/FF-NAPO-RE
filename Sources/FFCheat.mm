@@ -157,11 +157,22 @@ static NSData *FFSilentWAVData(void) {
     NSLog(@"[FFCheat] Started OK");
 }
 
+// #220 — last tick the aimbot actually STEERED (assist yielded). The
+// watchdog on the ESP tick reads this: no steer for 0.4 s and the
+// game's own catch is handed straight back (AllOn, Ban=0).
+static CFAbsoluteTime sSteerAt = 0;
+
 - (void)stop {
     _running = NO;
     [_tickTimer invalidate];
     [_aimTimer invalidate];
     [self stopKeepAlive];
+    // #220 — never leave the assist yielded across a stop: if the last
+    // state was the steer (3), restore the game's catch before teardown.
+    if (FFAimCoreAssistState() == 3) {
+        FFPlayer *lpS = [[FFGameReader shared] localPlayer];
+        if (lpS) FFAimCoreAssistOn([FFGame shared].matchInstance, lpS.address);
+    }
     [[FFOverlay shared] hide];
     NSLog(@"[FFCheat] Stopped");
 }
@@ -209,6 +220,29 @@ static NSData *FFSilentWAVData(void) {
             fc.fastRevive  = cfg.fastRevive;
             FFPlayer *lpF = [[FFGameReader shared] localPlayer];
             FFFeaturesTick(lpF.address, matchNow, &fc);
+
+            // ============================================================
+            // #220 — ASSIST WATCHDOG (runs even when aimTick is gated:
+            // trigger released, aim disabled, lock lost). The steer state
+            // is set per-tick by the deep block; if no steer happened for
+            // 0.4 s, hand the game's own catch straight back (AllOn,
+            // Ban=0). Rate-limited to ~3 Hz and only ever fires while
+            // the state is actually 3, so an untouched assist is never
+            // written to (the #219 default: game keeps its catch).
+            // ============================================================
+            static CFAbsoluteTime sAssistWatch = 0;
+            CFAbsoluteTime tAw = CFAbsoluteTimeGetCurrent();
+            if (tAw - sAssistWatch > 0.30) {
+                sAssistWatch = tAw;
+                if (FFAimCoreAssistState() == 3 &&
+                    tAw - sSteerAt > 0.40 && lpF && lpF.address) {
+                    FFAimCoreAssistOn(matchNow, lpF.address);
+                    void (^hAw)(NSString *) =
+                        [[FFGameReader shared] logHandler];
+                    if (hAw) hAw(@"aim(220): assist restored (idle → AllOn, "
+                                 @"ban=0) — game's own catch is back");
+                }
+            }
         }
     }
 }
@@ -281,7 +315,7 @@ static NSData *FFSilentWAVData(void) {
                 sDeadLog = td;
                 void (^hd)(NSString *) = reader.logHandler;
                 if (hd) hd([NSString stringWithFormat:
-                    @"aim(219): local hp=%d — dead, aim gated", lp.hp]);
+                    @"aim(220): local hp=%d — dead, aim gated", lp.hp]);
             }
             return;
         }
@@ -798,6 +832,36 @@ static NSData *FFSilentWAVData(void) {
             // #200 — ask the READER what it can actually see about the
             // body we are locked on. Runs ~15 s per entity, self-throttled.
             [reader ffLockProbe:t.address name:t.name feet:t.worldPos];
+            // #220 — THE VELOCITY EMA RUNS OUTSIDE THE PRINT GATE.
+            // #215 moved it into the 2 s gate believing the gate opened
+            // every tick; it opens every 2 SECONDS, so dt2 was always
+            // ≥ 2 s ≥ 0.35 → reset → `spd=0.0` on every line of the
+            // build-219 log while the enemy ran. Update here (this whole
+            // section is the 60 Hz head refresh), print inside the gate.
+            static uint64_t sHdEnt = 0;
+            static FFVector3 sHdPrev = {0.f, 0.f, 0.f};
+            static CFAbsoluteTime sHdAt = 0;
+            static float sHdVel[3] = {0.f, 0.f, 0.f};
+            if (sHdEnt == t.address && sHdAt > 0) {
+                float dt2 = (float)(nowT - sHdAt);
+                if (dt2 > 0.004f && dt2 < 0.35f) {
+                    float nvx = (t.headPos.x - sHdPrev.x) / dt2;
+                    float nvy = (t.headPos.y - sHdPrev.y) / dt2;
+                    float nvz = (t.headPos.z - sHdPrev.z) / dt2;
+                    float nm = sqrtf(nvx * nvx + nvy * nvy + nvz * nvz);
+                    if (nm < 14.f) {         // > 14 m/s = a bad read
+                        sHdVel[0] += (nvx - sHdVel[0]) * 0.35f;
+                        sHdVel[1] += (nvy - sHdVel[1]) * 0.35f;
+                        sHdVel[2] += (nvz - sHdVel[2]) * 0.35f;
+                    }
+                } else if (dt2 >= 0.35f) {
+                    sHdVel[0] = sHdVel[1] = sHdVel[2] = 0.f;
+                }
+            } else {
+                sHdVel[0] = sHdVel[1] = sHdVel[2] = 0.f;
+            }
+            sHdEnt = t.address;
+            sHdPrev = t.headPos; sHdAt = nowT;
             // 1 line / 2 s answers "is the aim locking the real head".
             if (nowT - sHeadLogAt > 2.0) {
                 sHeadLogAt = nowT;
@@ -818,36 +882,8 @@ static NSData *FFSilentWAVData(void) {
                 // OWN lateral offset and its measured speed. `off=` is
                 // head − feet (so a non-zero x/z proves the point is not
                 // just a height); `spd=`/`v=` is the 60 Hz feet velocity
-                // the lead is driven by. If `spd` stays 0.0 while the
-                // enemy runs, the velocity source is broken again.
-                // #215 — `spd` was measured over the interval between LOG
-                // lines (2 s), and the guard `dt2 < 1.2` rejected exactly
-                // that, so it printed 0.0m/s while the enemy ran 2 m/s.
-                // It is now a short-window EMA updated on EVERY head tick.
-                static uint64_t sHdEnt = 0;
-                static FFVector3 sHdPrev = {0.f, 0.f, 0.f};
-                static CFAbsoluteTime sHdAt = 0;
-                static float sHdVel[3] = {0.f, 0.f, 0.f};
-                if (sHdEnt == t.address && sHdAt > 0) {
-                    float dt2 = (float)(nowT - sHdAt);
-                    if (dt2 > 0.004f && dt2 < 0.35f) {
-                        float nvx = (t.headPos.x - sHdPrev.x) / dt2;
-                        float nvy = (t.headPos.y - sHdPrev.y) / dt2;
-                        float nvz = (t.headPos.z - sHdPrev.z) / dt2;
-                        float nm = sqrtf(nvx * nvx + nvy * nvy + nvz * nvz);
-                        if (nm < 14.f) {         // > 14 m/s = a bad read
-                            sHdVel[0] += (nvx - sHdVel[0]) * 0.35f;
-                            sHdVel[1] += (nvy - sHdVel[1]) * 0.35f;
-                            sHdVel[2] += (nvz - sHdVel[2]) * 0.35f;
-                        }
-                    } else if (dt2 >= 0.35f) {
-                        sHdVel[0] = sHdVel[1] = sHdVel[2] = 0.f;
-                    }
-                } else {
-                    sHdVel[0] = sHdVel[1] = sHdVel[2] = 0.f;
-                }
-                sHdEnt = t.address;
-                sHdPrev = t.headPos; sHdAt = nowT;
+                // the lead is driven by (EMA updated EVERY head tick
+                // above, outside this gate — #220).
                 float vx = sHdVel[0], vy2 = sHdVel[1], vz = sHdVel[2];
                 float spd = sqrtf(vx * vx + vy2 * vy2 + vz * vz);
                 if (hh) hh([NSString stringWithFormat:
@@ -1116,6 +1152,37 @@ static NSData *FFSilentWAVData(void) {
         float cn = sqrtf(cur[0]*cur[0] + cur[1]*cur[1] + cur[2]*cur[2] + cur[3]*cur[3]);
         if (!(cn > 0.5f && cn < 2.f)) { cur[0] = 0.f; cur[1] = 0.f; cur[2] = 0.f; cur[3] = 1.f; }
         else { for (int i = 0; i < 4; i++) cur[i] /= cn; }
+
+        // ============================================================
+        // #220 — ANCHOR `cur` TO THE LIVE VIEW (kill the quat wind-up).
+        // Build-219 log, 09:26:45→46: the lock line's aim quat walks
+        //   q pitch −0.2° → −64.6° → −131.7° in two seconds while
+        //   aimChk's camera stays within 0.2–2° of the target.
+        // Cause: `cur` is read from memory BEFORE FFAimCoreAimAt runs,
+        // then FFAimStepScreen integrates the STUCK view residual
+        // (assist/recoil equilibrium ≈1.1°, kView 0.26–0.66) against
+        // that stale anchor with nothing re-syncing it —
+        // m_CurrentAimRotation spirals while the separate camera stays
+        // put, and the game reads this quat for the shot, so bullets
+        // fly off even with the crosshair parked on the head.
+        // Fix: the camera IS the truth (#184 proved the mapping: yaw
+        // same sign, pitch sign flipped — camP + wPit ≈ 0 when the aim
+        // follows the view). Rebuild `cur` from the camera every tick;
+        // the step then integrates only OUR correction on top of the
+        // view. Memory stays as the fallback when the camera read fails.
+        // The eye-pivot gate below has already rejected a junk camera
+        // by the time this value is used, so a spectate/dead camera
+        // cannot leak into a write.
+        // ============================================================
+        {
+            float cyA = 0.f, cpA = 0.f;
+            if ([reader camYawPitchYaw:&cyA pitch:&cpA]) {
+                float qv[4];
+                FFAimCoreQuatFromYawPitch(cyA * 57.2957795f,
+                                          -cpA * 57.2957795f, qv);
+                for (int i = 0; i < 4; i++) cur[i] = qv[i];
+            }
+        }
 
         // ---- smoothing / rate limit ------------------------------------
         static CFAbsoluteTime sAimLast = 0;
@@ -1500,7 +1567,7 @@ static NSData *FFSilentWAVData(void) {
                     sPivotLog = nowT;
                     void (^hp2)(NSString *) = reader.logHandler;
                     if (hp2) hp2([NSString stringWithFormat:
-                        @"aim(219): camera %.1fm from local body for %.2fs "
+                        @"aim(220): camera %.1fm from local body for %.2fs "
                         @"(cam %.1f,%.1f,%.1f body %.1f,%.1f,%.1f camMoves=%d) "
                         @"— spectating / dead / bad camera read, aim gated",
                         dcb, (double)(nowT - sFarSince),
@@ -1519,7 +1586,7 @@ static NSData *FFSilentWAVData(void) {
                     sPivotOkLog = nowT;
                     void (^hp3)(NSString *) = reader.logHandler;
                     if (hp3) hp3([NSString stringWithFormat:
-                        @"aimPivot(219): src=%s d=%.1fm (%.1f,%.1f,%.1f) "
+                        @"aimPivot(220): src=%s d=%.1fm (%.1f,%.1f,%.1f) "
                         @"body=%.1f,%.1f,%.1f bodyFrozen=%d",
                         pivotFromProj ? "proj" : "cam",
                         dcb, cx[0], cx[1], cx[2], bx, by, bz,
@@ -1568,10 +1635,36 @@ static NSData *FFSilentWAVData(void) {
             // drives the residual onto the head, and the higher gain
             // below makes our step dominate the assist's bias instead of
             // settling metres short on the torso.
-            if (cfg.aimKillGameAssist)
+            // #220 — THE ASSIST YIELDS WHILE WE STEER. Build-219 kept the
+            // assist fully ON during the steer and the closed loop merely
+            // "compensated" its body pull — but the pull is exactly what
+            // pins the crosshair on the torso ("aim bot bị bắt tâm ghì
+            // lại"). So while the aimbot is actively driving (locked,
+            // eye resolved, step about to run) the player's EAimAssist
+            // goes AllOff and BanAimAssist=1 for the duration (state 3).
+            // This is NOT the #219 kill: the game's own catch returns
+            // within ~0.4 s of the last steer tick (watchdog on the ESP
+            // tick, and on stop), so "game bắt tâm được khi bật aim bot"
+            // still holds — the assist just does not fight the climb.
+            // aimKillGameAssist=YES keeps the permanent kill path.
+            if (cfg.aimKillGameAssist) {
                 FFAimCoreAssistOff(matchG, lp.address, YES);
-            else
-                FFAimCoreAssistOn(matchG, lp.address);   // restore / keep ON
+            } else if (haveScreen && haveFocal) {
+                // only hold the assist down while the closed loop can
+                // actually steer this tick (no projection → no step →
+                // nothing to protect, and the watchdog would keep the
+                // assist yielded for a channel that is not running).
+                int aw = FFAimCoreAssistSteer(matchG, lp.address);
+                sSteerAt = nowT;
+                if (aw > 0) {
+                    void (^hAs)(NSString *) = reader.logHandler;
+                    if (hAs) hAs([NSString stringWithFormat:
+                        @"aim(220): assist YIELDS while steering (state=%d, "
+                        @"ban=1, AllOff) — restored on release/lock loss", aw]);
+                }
+            } else {
+                FFAimCoreAssistOn(matchG, lp.address);
+            }
             if (cfg.aimManagedWrite || cfg.aimSilent) {
                 float eye[3] = { aimSrc.x, aimSrc.y, aimSrc.z };
                 float tg3[3] = { tgt.x, tgt.y, tgt.z };
@@ -1646,9 +1739,15 @@ static NSData *FFSilentWAVData(void) {
                     BOOL camOK = [reader camYawPitchYaw:&camY pitch:&camP];
                     camY *= 57.29578f; camP *= 57.29578f;
                     void (^hAC)(NSString *) = reader.logHandler;
-                    if (hAC) hAC([NSString stringWithFormat:@"%@ | %@ | %@ | %@ | ok=%d",
+                    // #220 — FFBoneTRSStatus appended: the native-TRS
+                    // composer (real animated bone chain) has been
+                    // invisible in this line while the direct sweep says
+                    // "0 candidates"; the next log must show whether the
+                    // TRS sweep is latched, still running, or exhausted.
+                    if (hAC) hAC([NSString stringWithFormat:@"%@ | %@ | %@ | %@ | %@ | ok=%d",
                                   FFAimCoreStatus(), FFMgrStatusString(),
                                   FFBoneStatusString(), FFBoneSrcStatus(),
+                                  FFBoneTRSStatus(),
                                   ok ? 1 : 0]);
                     if (hAC) hAC([NSString stringWithFormat:
                         @"aimChk: wrote=(%.1f,%.1f) readback=(%.1f,%.1f) "
@@ -1676,7 +1775,7 @@ static NSData *FFSilentWAVData(void) {
                         float turnAvg = sVpTurnN ? (sVpTurnSum / (float)sVpTurnN) : 0.f;
                         void (^hVR)(NSString *) = reader.logHandler;
                         if (hVR) hVR([NSString stringWithFormat:
-                            @"aimView(219): viewErr=%.1fdeg (view vs the POINT) "
+                            @"aimView(220): viewErr=%.1fdeg (view vs the POINT) "
                             @"turn=%.2fdeg/tick kView=%.2f moved=%d still=%d of %d",
                             (double)dReal, (double)turnAvg, (double)sViewK,
                             sVpMoved, sVpStill, sVpTurnN]);
@@ -1777,7 +1876,7 @@ static NSData *FFSilentWAVData(void) {
                 sFocLog = nowT;
                 void (^hf)(NSString *) = reader.logHandler;
                 if (hf) hf([NSString stringWithFormat:
-                    @"aimFoc(219): focK=%.2f pxErr=%.0fpx→%.1fdeg viewErr=%.1fdeg "
+                    @"aimFoc(220): focK=%.2f pxErr=%.0fpx→%.1fdeg viewErr=%.1fdeg "
                     @"(focal %.0f → %.0f)",
                     (double)sFocK, (double)pxErr, (double)angPxDeg,
                     (double)vErrDeg, (double)focalY, (double)focalUseY]);
@@ -2024,7 +2123,7 @@ static NSData *FFSilentWAVData(void) {
             BOOL st = sAimStuck;
             BOOL co = [reader camEyeBoneSource];
             h([NSString stringWithFormat:
-                @"aim(219) lock: %@ addr=0x%llX tgt=[%.1f,%.1f,%.1f] aimT=[%.1f,%.1f,%.1f] eye=[%.1f,%.1f,%.1f] headBest=[%.1f,%.1f,%.1f] scr=(%.0f,%.0f) dist=%.0fm err=%.1fdeg q=(%.3f,%.3f,%.3f,%.3f) ps=%d f=%d a=%d wrote=%d stuck=%d offScr=%d scoped=%d zoom=%.2f vpOK=%d stale=%d alive=%d self=%d mate=%d far=%d off=%d cone=%d tgtMate=%d tgtKn=%d tgtHeadH=%.2f hH=%.2f hOK=%d src=%@ path=%@ foc=%.0f lead=(%.1f,%.1f,%.1f) trk=%d tLag=%.2f hSrc=%s",
+                @"aim(220) lock: %@ addr=0x%llX tgt=[%.1f,%.1f,%.1f] aimT=[%.1f,%.1f,%.1f] eye=[%.1f,%.1f,%.1f] headBest=[%.1f,%.1f,%.1f] scr=(%.0f,%.0f) dist=%.0fm err=%.1fdeg q=(%.3f,%.3f,%.3f,%.3f) ps=%d f=%d a=%d wrote=%d stuck=%d offScr=%d scoped=%d zoom=%.2f vpOK=%d stale=%d alive=%d self=%d mate=%d far=%d off=%d cone=%d tgtMate=%d tgtKn=%d tgtHeadH=%.2f hH=%.2f hOK=%d src=%@ path=%@ foc=%.0f lead=(%.1f,%.1f,%.1f) trk=%d tLag=%.2f hSrc=%s",
                 targetName, best ? best.address : 0ULL,
                 best ? best.worldPos.x : 0.f, best ? best.worldPos.y : 0.f, best ? best.worldPos.z : 0.f,
                 tgt.x, tgt.y, tgt.z,
@@ -2060,7 +2159,7 @@ static NSData *FFSilentWAVData(void) {
             if (nowT - sCandLogAt > 6.0) {
                 sCandLogAt = nowT;
                 h([NSString stringWithFormat:
-                    @"aim(219) gates: players=%lu alive-rej=%d self-rej=%d mate-rej=%d far-rej=%d off-rej=%d cone-rej=%d candidates=%d fovPx=%.0f center=(%.0f,%.0f) eye=%.2f bone=%d adsEdges=%d trueSwaps=%d noSwaps=%d",
+                    @"aim(220) gates: players=%lu alive-rej=%d self-rej=%d mate-rej=%d far-rej=%d off-rej=%d cone-rej=%d candidates=%d fovPx=%.0f center=(%.0f,%.0f) eye=%.2f bone=%d adsEdges=%d trueSwaps=%d noSwaps=%d",
                     (unsigned long)players.count, rAlive, rSelf, rMate, rFar, rOff, rCone, rOK,
                     fovPx, screenCenter.x, screenCenter.y,
                     [reader camEyeY], co ? 1 : 0,

@@ -167,6 +167,7 @@ float FFBoneHeadHeightForPose(int pose) {
     if (learned > 0.20f) return learned;
     switch (pose) {
         case POSE_CROUCHING: return HH_CROUCHING;
+        case POSE_DASHING:   return HH_DASHING;   // #220: sprint, not stand
         case POSE_CREEPING:  return HH_CREEPING;
         case POSE_SITTING:   return HH_SITTING;
         case POSE_KNOCKDOWN: return HH_KNOCKDOWN;

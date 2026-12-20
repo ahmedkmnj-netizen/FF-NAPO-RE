@@ -4853,6 +4853,99 @@ static FFHeadTrk *ffTrkFor(uint64_t e) {
     return carry;
 }
 
+// ============================================================
+// #220 — SHARED TRACKER PLUMBING
+// ============================================================
+
+// THE ONE PLACE a measured head offset enters the latch. Shared by
+// ffHeadTrackTick (chain reads, ring-matched) and ffHeadObserve (same-
+// tick pairs from the ESP pump). Maths unchanged from #219: EMA 0.40
+// per tick for small deltas, snap on a stance-sized step (>0.60 m),
+// lag/pose recorded so the carry path can prefer fresh reads and swap
+// heights when the stance changes.
+static void ffTrkLatch(FFHeadTrk *s, const FFVector3 *acc, float lagS,
+                       int pose, CFAbsoluteTime now) {
+    if (!s || !acc) return;
+    if (s->offOK) {
+        float dx = acc->x - s->off.x, dy2 = acc->y - s->off.y,
+              dz = acc->z - s->off.z;
+        float d = sqrtf(dx * dx + dy2 * dy2 + dz * dz);
+        float k = (d < 0.60f) ? 0.40f : 1.0f;
+        s->off.x += (acc->x - s->off.x) * k;
+        s->off.y += (acc->y - s->off.y) * k;
+        s->off.z += (acc->z - s->off.z) * k;
+    } else {
+        s->off = *acc;
+    }
+    s->offOK = YES;
+    s->offAt = now;
+    s->offPose = pose;              // #219: stance this offset belongs to
+    s->lastLagS = lagS;
+    s->okN++;
+}
+
+// Shared feet-ring append (ffHeadTrackTick + ffPosePos). The ring used
+// to fill only for the aim's CURRENT candidate, so a newly locked body
+// had no history and every late read was rejected as "wrong object" →
+// hSrc=table (build-219: latRej=11889 of 15082 entity ticks). The pump
+// now warms the ring for every body it touches at 30 Hz; the 2 ms dedup
+// keeps the double append (pump + aim on the same body) out, and the
+// >25 m jump guard drops a latched offset that belongs to a previous
+// life (respawn / address reuse).
+static void ffTrkAppendFeet(FFHeadTrk *s, const FFVector3 *feet,
+                            CFAbsoluteTime now) {
+    if (!s || !feet) return;
+    int last = (s->head + FF_TRK_RING - 1) % FF_TRK_RING;
+    if (!(s->n == 0 || now - s->at[last] > 0.002)) return;
+    if (s->n > 0 && (now - s->at[last]) < 2.0) {
+        float tx = feet->x - s->feet[last].x;
+        float tz = feet->z - s->feet[last].z;
+        if (tx * tx + tz * tz > 25.0f * 25.0f) {
+            s->offOK = 0;
+            s->lastSrc = 0;
+            s->missN++;
+        }
+    }
+    s->feet[s->head] = *feet;
+    s->at[s->head]   = now;
+    s->head = (s->head + 1) % FF_TRK_RING;
+    if (s->n < FF_TRK_RING) s->n++;
+}
+
+// Ring-match a LATE position read against this entity's own feet
+// history: the chain answered with a spot the body VISITED within the
+// last ~3.9 s (LOD / pooled pose update), which is "late but correct"
+// — the #205 evidence, now applied on the PUMP side too. A pooled
+// read belonging to ANOTHER body (the build-219 latRej lines with lat
+// 16–79 m) matches no sample of this entity's ring and still fails.
+// On success the head is planted on the CURRENT feet — X/Z follow the
+// body at pump rate, only the measured offset comes from history.
+static BOOL ffTrkLateMatch(FFHeadTrk *s, const float v[3],
+                           const FFVector3 *feetNow, CFAbsoluteTime now,
+                           FFVector3 *outHead, FFVector3 *outOff) {
+    if (!s || s->n <= 0) return NO;
+    int bi = -1;
+    float bd2 = 1e9f;
+    for (int i = 0; i < s->n; i++) {
+        int idx = (s->head + FF_TRK_RING - 1 - i) % FF_TRK_RING;
+        float rx = v[0] - s->feet[idx].x, rz = v[2] - s->feet[idx].z;
+        float d2 = rx * rx + rz * rz;
+        if (d2 < bd2) { bd2 = d2; bi = idx; }
+    }
+    if (bi < 0 || bd2 > 0.28f * 0.28f) return NO;
+    float rdy = v[1] - s->feet[bi].y;
+    float rlag = (float)(now - s->at[bi]);
+    if (!(rdy > 0.30f && rdy < 2.25f)) return NO;
+    if (rlag < 0.f || rlag > 3.90f) return NO;
+    FFVector3 off = (FFVector3){ v[0] - s->feet[bi].x, rdy,
+                                 v[2] - s->feet[bi].z };
+    if (outOff) *outOff = off;
+    if (outHead) *outHead = (FFVector3){ feetNow->x + off.x,
+                                         feetNow->y + off.y,
+                                         feetNow->z + off.z };
+    return YES;
+}
+
 - (BOOL)ffHeadTrackTick:(FFPlayer *)p outHead:(FFVector3 *)head
                  outVel:(FFVector3 *)vel outLagS:(float *)lagS {
     if (!p || !p.address) return NO;
@@ -4867,29 +4960,11 @@ static FFHeadTrk *ffTrkFor(uint64_t e) {
 
     // ---- (1) feet sample, EVERY tick -------------------------------
     // The ring is the whole point: without 60 Hz feet there is no way to
-    // tell a lagged head from a wrong one.
-    int last = (s->head + FF_TRK_RING - 1) % FF_TRK_RING;
-    if (s->n == 0 || now - s->at[last] > 0.002) {
-        // #219 — TELEPORT / RESPAWN GUARD (hand-off v35 rule): a body
-        // that jumps >25 m between two samples is a NEW life — the
-        // latched head offset belongs to the old one and must be dropped,
-        // or the aim keeps planting a corpse's stance height on the new
-        // body ("aim vào 1 vị trí cố định"). Within-match respawns and
-        // address reuse both show up exactly like this.
-        if (s->n > 0 && (now - s->at[last]) < 2.0) {
-            float tx = feet.x - s->feet[last].x;
-            float tz = feet.z - s->feet[last].z;
-            if (tx * tx + tz * tz > 25.0f * 25.0f) {
-                s->offOK = 0;
-                s->lastSrc = 0;
-                s->missN++;
-            }
-        }
-        s->feet[s->head] = feet;
-        s->at[s->head]   = now;
-        s->head = (s->head + 1) % FF_TRK_RING;
-        if (s->n < FF_TRK_RING) s->n++;
-    }
+    // tell a lagged head from a wrong one. (#220: the append — with the
+    // >25 m teleport/respawn guard of #219 — now lives in the shared
+    // ffTrkAppendFeet, because ffPosePos warms the same ring from the
+    // pump side.)
+    ffTrkAppendFeet(s, &feet, now);
 
     // ---- (2) feet velocity, measured over the last 5 ticks ----------
     FFVector3 fv = (FFVector3){0.f, 0.f, 0.f};
@@ -4954,23 +5029,10 @@ static FFHeadTrk *ffTrkFor(uint64_t e) {
     }
 
     if (haveAcc) {
-        if (s->offOK) {
-            float dx = acc.x - s->off.x, dy2 = acc.y - s->off.y, dz = acc.z - s->off.z;
-            float d = sqrtf(dx * dx + dy2 * dy2 + dz * dz);
-            // a stance change (stand→crouch/prone) is a real step: snap,
-            // do not average a 1.6 m and a 0.9 m head into one point.
-            float k = (d < 0.60f) ? 0.40f : 1.0f;
-            s->off.x += (acc.x - s->off.x) * k;
-            s->off.y += (acc.y - s->off.y) * k;
-            s->off.z += (acc.z - s->off.z) * k;
-        } else {
-            s->off = acc;
-        }
-        s->offOK = YES;
-        s->offAt = now;
-        s->offPose = p.pose;         // #219: stance this offset belongs to
-        s->lastLagS = accLag;
-        s->okN++;
+        // #220: the latch maths moved into the shared ffTrkLatch (same
+        // EMA/snap/pose rules) so ffHeadObserve feeds the identical
+        // state machine from the ESP pump side.
+        ffTrkLatch(s, &acc, accLag, p.pose, now);
     } else if (s->offOK && now - s->offAt < 15.00) {
         // #219 — THE CALIBRATED OFFSET IS KEPT FOR 15 s, NOT 3 s.
         // This is H2 from the hand-off: a measured (head − feet) offset
@@ -5016,6 +5078,38 @@ static FFHeadTrk *ffTrkFor(uint64_t e) {
     if (vel)  *vel  = fv;
     if (lagS) *lagS = s->lastLagS;
     return YES;
+}
+
+// ============================================================
+// #220 — THE ESP PUMP FEEDS THE LATCH (ffHeadObserve)
+// ============================================================
+// refreshHeadFor() resolves a measured head for a body at 30 Hz — far
+// more often than the aim's own chain polls, which only ever run for
+// the CURRENT candidate and restart every time the lock switches
+// (#211: "fresh=0% on every line"). The clean pump reads never reached
+// this table (build-219: posePos fresh=3193 while hSrc stayed
+// table/none), so the 15 s carry never got to start and every lock
+// began from the stance height. Head and feet here are a same-tick
+// pair from ONE read, so the offset needs no ring matching; the same
+// envelope and the shared ffTrkLatch (EMA/snap/pose) apply, and the
+// publish below keeps the ESP dot on the freshest head too.
+// ============================================================
+- (void)ffHeadObserve:(uint64_t)ent head:(FFVector3)h feet:(FFVector3)f
+                 pose:(int)pose {
+    if (!ent || ent < 0x100000000ULL || ent > 0x800000000ULL) return;
+    if (!isfinite(h.x) || !isfinite(h.y) || !isfinite(h.z)) return;
+    if (!isfinite(f.x) || !isfinite(f.y) || !isfinite(f.z)) return;
+    float dx = h.x - f.x, dy = h.y - f.y, dz = h.z - f.z;
+    if (!(dy > 0.30f && dy < 2.25f)) return;        // latch band
+    if (dx * dx + dz * dz > 0.50f * 0.50f) return;  // on the body's column
+    FFHeadTrk *s = ffTrkFor(ent);
+    if (!s) return;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    FFVector3 acc = (FFVector3){ dx, dy, dz };
+    ffTrkLatch(s, &acc, 0.f, pose, now);
+    s->lastHead = (FFVector3){ f.x + dx, f.y + dy, f.z + dz };
+    s->lastAt   = now;
+    s->lastSrc  = 1;
 }
 
 // ============================================================
@@ -5127,6 +5221,11 @@ static uint64_t sAimLockAddr = 0;
             // guess; a body that stops resolving keeps the height this
             // stance was really measured at, not 1.34/1.10/0.45.
             FFBoneLearnHeadHeight(p.pose, dy);
+            // #220 — and feed the TRACKER LATCH with the same-tick pair:
+            // this is the read that must start (and keep alive) the 15 s
+            // carry, so a lock that lands a second later already has a
+            // measured head instead of the stance table.
+            [self ffHeadObserve:p.address head:pp feet:wp pose:p.pose];
             {
                 FFBoneCache bc = p.bones;
                 bc.pos[0] = p.headPos;
@@ -5201,6 +5300,10 @@ static uint64_t sAimLockAddr = 0;
                 p.headHeight  = dy;
                 p.headBoneOK  = YES;
                 p.headNode    = bh.headNode;
+                // #220 — the animated skull is the best measurement there
+                // is: hand it to the latch too (same rules as posePos).
+                [self ffHeadObserve:p.address head:p.headPos feet:wp
+                               pose:p.pose];
                 if (bh.hasChest) p.chestPos = (FFVector3){ bh.chest[0], bh.chest[1], bh.chest[2] };
                 else             p.chestPos = (FFVector3){ wp.x, wp.y + dy * 0.72f, wp.z };
                 if (dy > 0.15f && dy < 2.40f) p.stanceDown = (dy < 1.35f);
@@ -5258,6 +5361,11 @@ static uint64_t sAimLockAddr = 0;
                 p.headPos = bp;
                 p.headHeight = bp.y - wp.y;
                 p.headBoneOK = YES;
+                // #220 — a resolved head node position is measured: feed
+                // the latch so the carry survives even when the pose
+                // chains go stale (the pooled-buffer case).
+                [self ffHeadObserve:p.address head:p.headPos feet:wp
+                               pose:p.pose];
                 {
                     FFBoneCache bc = p.bones;
                     bc.pos[0] = bp;
@@ -5811,6 +5919,15 @@ static int sPoseFreshN = 0, sPoseCarriedN = 0, sPoseLatN = 0;
         kN = 8;
     }
     CFAbsoluteTime tNow = CFAbsoluteTimeGetCurrent();
+    // #220 — warm this body's feet ring from the PUMP side. The ring
+    // used to fill only inside ffHeadTrackTick (the aim's current
+    // candidate), so late reads for any other body — and for a body
+    // locked <1 s ago — had nothing to match against and were thrown
+    // away as "wrong object" (build-219: latRej=11889 of 15082).
+    // Same ring the aim reads, so a latch built here is visible to the
+    // tracker immediately; the 2 ms dedup absorbs pump+aim double ticks.
+    FFHeadTrk *trk = ffTrkFor(entity);
+    ffTrkAppendFeet(trk, &feet, tNow);
     int slot = -1;
     for (int i = 0; i < 16; i++)
         if (sMemo[i].e == entity) { slot = i; break; }
@@ -5851,7 +5968,24 @@ static int sPoseFreshN = 0, sPoseCarriedN = 0, sPoseLatN = 0;
         // PRONE head (~0.3 m) but not a corpse field on the floor.
         missDy = dy;
         missLat = sqrtf(dx * dx + dz * dz);
-        if (dy < 0.30f || dy > 2.25f) { if (!missWhy) missWhy = 2; continue; }
+        // #220 — LATE, NOT WRONG: before rejecting a read that failed
+        // the same-tick gates, try it against this body's own feet
+        // RING (the pump now keeps that ring warm — see the append at
+        // entry). A match means the pose buffer answered with a spot
+        // the body visited in the last ~3.9 s (LOD/pooled update): the
+        // head is replanted on the CURRENT feet and returned as a real
+        // measurement. A pooled read belonging to ANOTHER body (the
+        // build-219 latRej lines, lat 16–79 m) matches nothing here
+        // and is still rejected — the #199 gates are untouched.
+        if (dy < 0.30f || dy > 2.25f) {
+            FFVector3 lh = {0,0,0}, lo = {0,0,0};
+            if (ffTrkLateMatch(trk, v, &feet, tNow, &lh, &lo)) {
+                got = lh; ok = YES;
+            } else {
+                if (!missWhy) missWhy = 2;
+                continue;
+            }
+        }
         // #199 — 1.20 m was three times too generous and it is the reason
         // the crosshair parked somewhere that was not the head. A real head
         // sits ON the body's column: every verified hit in the device logs
@@ -5860,10 +5994,17 @@ static int sPoseFreshN = 0, sPoseCarriedN = 0, sPoseLatN = 0;
         // — a teammate standing 1 m to the side — and the aim pointed there
         // while the real head moved away, which reads exactly as "aim cứ
         // aim về chỗ đầu lúc địch đứng im".
-        if (dx * dx + dz * dz > 0.45f * 0.45f) {
-            sPoseLatN++;                        // #199: off-column head
-            if (!missWhy) missWhy = 3; continue;
+        if (!ok && dx * dx + dz * dz > 0.45f * 0.45f) {
+            FFVector3 lh = {0,0,0}, lo = {0,0,0};
+            if (ffTrkLateMatch(trk, v, &feet, tNow, &lh, &lo)) {
+                got = lh; ok = YES;
+            } else {
+                sPoseLatN++;                    // #199: off-column head
+                if (!missWhy) missWhy = 3;
+                continue;
+            }
         }
+        if (ok) break;
         got = (FFVector3){ v[0], v[1], v[2] };
         ok = YES;
     }

@@ -137,6 +137,14 @@
 #define OFF_SHADOW_POS                  0x24    // FNIOKOCMLBN.NKJJDGNCAMB
 #define POSE_STANDING                   0
 #define POSE_CROUCHING                  1
+// #220 — EPHYSXPOSE_DASHING = 2 (dump.cs: STANDING 0 / CROUCHING 1 /
+// DASHING 2 / CREEPING 3 …). The build-219 log ran DASHING bodies all
+// match (`boneMapDiag … pose=2`) and the table answered with the
+// STANDING 1.34 — the hand-off measures running heads at dy 1.28–1.30,
+// so a sprinting enemy got a 4–6 cm high point on top of everything
+// else that was wrong. Measured values (FFBoneLearnHeadHeight) still
+// override this as soon as one clean read arrives.
+#define POSE_DASHING                    2
 #define POSE_CREEPING                   3
 #define POSE_KNOCKDOWN                  8
 #define POSE_SITTING                    14
@@ -297,6 +305,7 @@
 // matches what the game actually does instead of aiming over helmets.
 #define HH_STANDING                     1.34f
 #define HH_CROUCHING                    1.10f
+#define HH_DASHING                      1.30f   // #220: measured run dy 1.28–1.30 (hand-off v35)
 #define HH_CREEPING                     0.75f
 #define HH_SITTING                      0.95f
 // #200 — 0.45 was a guess about a body lying flat. On this build a
