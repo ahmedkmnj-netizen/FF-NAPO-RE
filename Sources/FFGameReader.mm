@@ -4863,9 +4863,37 @@ static FFHeadTrk *ffTrkFor(uint64_t e) {
 // per tick for small deltas, snap on a stance-sized step (>0.60 m),
 // lag/pose recorded so the carry path can prefer fresh reads and swap
 // heights when the stance changes.
-static void ffTrkLatch(FFHeadTrk *s, const FFVector3 *acc, float lagS,
+// #221 — returns NO when the read was REJECTED by the plausibility
+// gate below, so ffHeadObserve can hold lastHead at the last
+// plausible read instead of publishing a phantom to aim + dot.
+static BOOL ffTrkLatch(FFHeadTrk *s, const FFVector3 *acc, float lagS,
                        int pose, CFAbsoluteTime now) {
-    if (!s || !acc) return;
+    if (!s || !acc) return NO;
+
+    // ============================================================
+    // #221 — THE LATCH MUST NOT STEP ON A PHANTOM HEAD.
+    // acc is the measured (head - feet) offset. A single out-of-
+    // family read (the build-220 log caught dy=1.71 while every
+    // other STAND read is 1.28-1.44) steps the aim point 37 cm in
+    // one tick — and the lead then throws that step at a STANDING
+    // enemy for 0.3 s. Reject a read only when it is far from BOTH
+    // the current latch AND the height this pose should measure
+    // (rigid table or the #201 learned value, which only exists
+    // when its samples agree to 25 cm). A real stance change flips
+    // the pose, so its expected height moves with it and the read
+    // stays in family; a bad first read recovers as soon as a
+    // plausible one arrives (it is close to the expected height).
+    // ============================================================
+    if (s->offOK) {
+        float step = acc->y - s->off.y;
+        if (fabsf(step) > 0.25f) {
+            float expH = FFBoneHeadHeightForPose(pose);
+            if (expH <= 0.2f || fabsf(acc->y - expH) > 0.25f) {
+                return NO; // neither close to the latch nor to the pose's
+                           // own head height — keep the current latch
+            }
+        }
+    }
     if (s->offOK) {
         float dx = acc->x - s->off.x, dy2 = acc->y - s->off.y,
               dz = acc->z - s->off.z;
@@ -4882,6 +4910,7 @@ static void ffTrkLatch(FFHeadTrk *s, const FFVector3 *acc, float lagS,
     s->offPose = pose;              // #219: stance this offset belongs to
     s->lastLagS = lagS;
     s->okN++;
+    return YES;
 }
 
 // Shared feet-ring append (ffHeadTrackTick + ffPosePos). The ring used
@@ -5106,8 +5135,14 @@ static BOOL ffTrkLateMatch(FFHeadTrk *s, const float v[3],
     if (!s) return;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     FFVector3 acc = (FFVector3){ dx, dy, dz };
-    ffTrkLatch(s, &acc, 0.f, pose, now);
-    s->lastHead = (FFVector3){ f.x + dx, f.y + dy, f.z + dz };
+    // #221 — only a PASSED read moves the published head: a rejected
+    // out-of-family dy keeps lastHead at the last plausible position
+    // (ffAimLockHead feeds BOTH the aim and the overlay dot from it),
+    // while lastAt/lastSrc still refresh — the body is fresh, only
+    // the head position is held.
+    if (ffTrkLatch(s, &acc, 0.f, pose, now)) {
+        s->lastHead = (FFVector3){ f.x + dx, f.y + dy, f.z + dz };
+    }
     s->lastAt   = now;
     s->lastSrc  = 1;
 }

@@ -239,7 +239,7 @@ static CFAbsoluteTime sSteerAt = 0;
                     FFAimCoreAssistOn(matchNow, lpF.address);
                     void (^hAw)(NSString *) =
                         [[FFGameReader shared] logHandler];
-                    if (hAw) hAw(@"aim(220): assist restored (idle → AllOn, "
+                    if (hAw) hAw(@"aim(221): assist restored (idle → AllOn, "
                                  @"ban=0) — game's own catch is back");
                 }
             }
@@ -315,7 +315,7 @@ static CFAbsoluteTime sSteerAt = 0;
                 sDeadLog = td;
                 void (^hd)(NSString *) = reader.logHandler;
                 if (hd) hd([NSString stringWithFormat:
-                    @"aim(220): local hp=%d — dead, aim gated", lp.hp]);
+                    @"aim(221): local hp=%d — dead, aim gated", lp.hp]);
             }
             return;
         }
@@ -1046,6 +1046,18 @@ static CFAbsoluteTime sSteerAt = 0;
                     sLeadVel[1] = sTrkVel[1];
                     sLeadVel[2] = sTrkVel[2];
                     sLeadVelAt = nowT;
+                } else if (tm <= 0.60f) {
+                    // #221 — the feet ring says the enemy is NOT moving
+                    // (tm <= 0.60): any vertical velocity left in
+                    // sLeadVel came from the aim-POINT delta, which
+                    // steps when the latch height updates (a fresh dy
+                    // read moved it 1.31 -> 1.71 in one tick on the
+                    // build-220 log, and lead printed (0,1.63,0) with
+                    // spd=0.0). Leading a standing enemy by that is
+                    // exactly "the head point jumps while the enemy
+                    // stands still" — zero vy; vx/vz stay (the tgt EMA
+                    // still covers a slow walk the ring has not filled).
+                    sLeadVel[1] = 0.f;
                 }
             }
             // #208 — advance the reference point ONLY when the sample is
@@ -1567,7 +1579,7 @@ static CFAbsoluteTime sSteerAt = 0;
                     sPivotLog = nowT;
                     void (^hp2)(NSString *) = reader.logHandler;
                     if (hp2) hp2([NSString stringWithFormat:
-                        @"aim(220): camera %.1fm from local body for %.2fs "
+                        @"aim(221): camera %.1fm from local body for %.2fs "
                         @"(cam %.1f,%.1f,%.1f body %.1f,%.1f,%.1f camMoves=%d) "
                         @"— spectating / dead / bad camera read, aim gated",
                         dcb, (double)(nowT - sFarSince),
@@ -1586,7 +1598,7 @@ static CFAbsoluteTime sSteerAt = 0;
                     sPivotOkLog = nowT;
                     void (^hp3)(NSString *) = reader.logHandler;
                     if (hp3) hp3([NSString stringWithFormat:
-                        @"aimPivot(220): src=%s d=%.1fm (%.1f,%.1f,%.1f) "
+                        @"aimPivot(221): src=%s d=%.1fm (%.1f,%.1f,%.1f) "
                         @"body=%.1f,%.1f,%.1f bodyFrozen=%d",
                         pivotFromProj ? "proj" : "cam",
                         dcb, cx[0], cx[1], cx[2], bx, by, bz,
@@ -1659,7 +1671,7 @@ static CFAbsoluteTime sSteerAt = 0;
                 if (aw > 0) {
                     void (^hAs)(NSString *) = reader.logHandler;
                     if (hAs) hAs([NSString stringWithFormat:
-                        @"aim(220): assist YIELDS while steering (state=%d, "
+                        @"aim(221): assist YIELDS while steering (state=%d, "
                         @"ban=1, AllOff) — restored on release/lock loss", aw]);
                 }
             } else {
@@ -1775,7 +1787,7 @@ static CFAbsoluteTime sSteerAt = 0;
                         float turnAvg = sVpTurnN ? (sVpTurnSum / (float)sVpTurnN) : 0.f;
                         void (^hVR)(NSString *) = reader.logHandler;
                         if (hVR) hVR([NSString stringWithFormat:
-                            @"aimView(220): viewErr=%.1fdeg (view vs the POINT) "
+                            @"aimView(221): viewErr=%.1fdeg (view vs the POINT) "
                             @"turn=%.2fdeg/tick kView=%.2f moved=%d still=%d of %d",
                             (double)dReal, (double)turnAvg, (double)sViewK,
                             sVpMoved, sVpStill, sVpTurnN]);
@@ -1876,7 +1888,7 @@ static CFAbsoluteTime sSteerAt = 0;
                 sFocLog = nowT;
                 void (^hf)(NSString *) = reader.logHandler;
                 if (hf) hf([NSString stringWithFormat:
-                    @"aimFoc(220): focK=%.2f pxErr=%.0fpx→%.1fdeg viewErr=%.1fdeg "
+                    @"aimFoc(221): focK=%.2f pxErr=%.0fpx→%.1fdeg viewErr=%.1fdeg "
                     @"(focal %.0f → %.0f)",
                     (double)sFocK, (double)pxErr, (double)angPxDeg,
                     (double)vErrDeg, (double)focalY, (double)focalUseY]);
@@ -2123,7 +2135,7 @@ static CFAbsoluteTime sSteerAt = 0;
             BOOL st = sAimStuck;
             BOOL co = [reader camEyeBoneSource];
             h([NSString stringWithFormat:
-                @"aim(220) lock: %@ addr=0x%llX tgt=[%.1f,%.1f,%.1f] aimT=[%.1f,%.1f,%.1f] eye=[%.1f,%.1f,%.1f] headBest=[%.1f,%.1f,%.1f] scr=(%.0f,%.0f) dist=%.0fm err=%.1fdeg q=(%.3f,%.3f,%.3f,%.3f) ps=%d f=%d a=%d wrote=%d stuck=%d offScr=%d scoped=%d zoom=%.2f vpOK=%d stale=%d alive=%d self=%d mate=%d far=%d off=%d cone=%d tgtMate=%d tgtKn=%d tgtHeadH=%.2f hH=%.2f hOK=%d src=%@ path=%@ foc=%.0f lead=(%.1f,%.1f,%.1f) trk=%d tLag=%.2f hSrc=%s",
+                @"aim(221) lock: %@ addr=0x%llX tgt=[%.1f,%.1f,%.1f] aimT=[%.1f,%.1f,%.1f] eye=[%.1f,%.1f,%.1f] headBest=[%.1f,%.1f,%.1f] scr=(%.0f,%.0f) dist=%.0fm err=%.1fdeg q=(%.3f,%.3f,%.3f,%.3f) ps=%d f=%d a=%d wrote=%d stuck=%d offScr=%d scoped=%d zoom=%.2f vpOK=%d stale=%d alive=%d self=%d mate=%d far=%d off=%d cone=%d tgtMate=%d tgtKn=%d tgtHeadH=%.2f hH=%.2f hOK=%d src=%@ path=%@ foc=%.0f lead=(%.1f,%.1f,%.1f) trk=%d tLag=%.2f hSrc=%s",
                 targetName, best ? best.address : 0ULL,
                 best ? best.worldPos.x : 0.f, best ? best.worldPos.y : 0.f, best ? best.worldPos.z : 0.f,
                 tgt.x, tgt.y, tgt.z,
@@ -2159,7 +2171,7 @@ static CFAbsoluteTime sSteerAt = 0;
             if (nowT - sCandLogAt > 6.0) {
                 sCandLogAt = nowT;
                 h([NSString stringWithFormat:
-                    @"aim(220) gates: players=%lu alive-rej=%d self-rej=%d mate-rej=%d far-rej=%d off-rej=%d cone-rej=%d candidates=%d fovPx=%.0f center=(%.0f,%.0f) eye=%.2f bone=%d adsEdges=%d trueSwaps=%d noSwaps=%d",
+                    @"aim(221) gates: players=%lu alive-rej=%d self-rej=%d mate-rej=%d far-rej=%d off-rej=%d cone-rej=%d candidates=%d fovPx=%.0f center=(%.0f,%.0f) eye=%.2f bone=%d adsEdges=%d trueSwaps=%d noSwaps=%d",
                     (unsigned long)players.count, rAlive, rSelf, rMate, rFar, rOff, rCone, rOK,
                     fovPx, screenCenter.x, screenCenter.y,
                     [reader camEyeY], co ? 1 : 0,

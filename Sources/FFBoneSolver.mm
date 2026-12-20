@@ -982,6 +982,48 @@ static void ffbs_composeSweep(uint64_t node, uint64_t ent,
     uint64_t nat = ffbs_nodeNative(node);
     if (!nat) return;
 
+    // ============================================================
+    // #221 — TRY THE LEARNED LAYOUT FIRST.
+    // The build-220 log shows the two composers never meeting:
+    //   `trs: pos=0xD0 rot=0xDC scale=0xF0 parent=0x90`
+    //   `bones[1] node-only bone_Head | src: sweep done, 0 candidates`
+    //   `chase#2: tr=0x0`
+    // ffbs_learnTRS already IDENTITY-VERIFIED the native Transform
+    // layout (root localPos == rootWorld < 0.05 m on the local
+    // avatar), but the grid below sweeps
+    //   pos {0x40,0x38,0x48,0x50,0x58,0x60,0x30,0x90} x
+    //   rot {0x00,0x30,0x38,0x40,0x48,0x50,0x20,0x60} x
+    //   par {0x28,0x20,0x30,0x18,0x38,0x48,0x50}
+    // which does NOT contain 0xD0/0xDC/0x90 — so the sweep could
+    // never latch, ffbs_trsPos stayed dead, and every pooled-chain
+    // enemy (latRej 5-80 m, 58% of body ticks) fell through to the
+    // fixed stance table `off=(0.00,1.34,0.00)` — the "head point
+    // marked at one spot while the enemy stands still" the user
+    // reports. The OTHER composer (FFBoneComposeWorld) consumes the
+    // learned offsets but is gated on Entity+0x58 != 0, which reads
+    // 0 for every remote body. Seed THIS feet-anchored composer
+    // with the learned layout: it needs no root transform.
+    // ============================================================
+    if (sTrsPosOff && sTrsRotOff && sTrsParentOff) {
+        float v[3] = { 0, 0, 0 };
+        if (ffbs_composeTRS(nat, sTrsPosOff, sTrsRotOff, sTrsParentOff,
+                            feet, v) && ffbs_headBandWide(v, feet)) {
+            sTrs.latched = 1;
+            sTrs.posOff = sTrsPosOff;
+            sTrs.rotOff = sTrsRotOff;
+            sTrs.parOff = sTrsParentOff;
+            snprintf(sTrsStatus, sizeof(sTrsStatus),
+                     "trs: LATCHED learned pos=0x%X rot=0x%X parent=0x%X",
+                     sTrs.posOff, sTrs.rotOff, sTrs.parOff);
+            FFDiagLog(@"bones: NATIVE TRS LATCHED from the LEARNED layout "
+                      @"pos=0x%X rot=0x%X parent=0x%X — head composed from "
+                      @"the real bone chain (%.2f m above feet)",
+                      sTrs.posOff, sTrs.rotOff, sTrs.parOff,
+                      v[1] - feet[1]);
+            return;
+        }
+    }
+
     // (1) a combination recorded on another entity gets tested on THIS one
     for (int i = 0; i < sTrs.nCand; i++) {
         FFTrsCand *c = &sTrs.cand[i];
@@ -1184,5 +1226,12 @@ BOOL FFBoneComposeWorld(uint64_t boneTr, uint64_t rootTr,
 }
 
 NSString *FFBoneTRSStatus(void) {
-    return [NSString stringWithUTF8String:sTrsStatus];
+    // #221 — one line must answer BOTH machines: the learned native
+    // layout (sTrsStatus) and the feet-anchored grid sweep (sTrs), so
+    // "sw=LATCH/done/running" says whether the composer is latched
+    // (heads resolve) or still sweeping / exhausted (stance table).
+    const char *sw = sTrs.latched ? "LATCH" :
+                     (sTrs.exhausted ? "done" : "running");
+    return [NSString stringWithFormat:@"%s | sw=%s idx=%d n=%d",
+            sTrsStatus, sw, sTrs.cursor, sTrs.nCand];
 }
