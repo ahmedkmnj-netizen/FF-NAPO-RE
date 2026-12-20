@@ -5240,12 +5240,53 @@ static uint64_t sAimLockAddr = 0;
     // engine-wide offset is latched once, on the first collider whose
     // window reads like a real AABB standing over these feet.
     static int sAabbOff = 0;
+    static int sAabbMM = 0;   // #231: 1 = the layout is min/max corners
     float bestDy = -999.f;
     FFVector3 bestP = {0.f, 0.f, 0.f};
-    int bestSrc = 0;                    // 1 single, 2 list, 3 @0xBB8, 4 @0xF18
+    int bestSrc = 0;   // 1 single, 2 list, 3/4 JNH in-class, 10..19 chain kP[kI]
     float bestExtY = 0.f, bestLat = 0.f;
     float rawDy[4] = {999.f, 999.f, 999.f, 999.f};
     int rawN = 0;
+
+    // ============================================================
+    // PATH A — the PROVEN wrapper chains (#231).
+    // Build-230's aimProbe on a live remote read
+    //   +0xBB8>+0x18C dy=1.05 lat=0.12 | +0xBB8>+0x1B4 dy=1.34 lat=0.20
+    // — the same table ffPoseHeadLoose walks, but the LOOSE rung only
+    // ever ran for the LOCKED target inside the aim ladder, while the
+    // SCAN's refreshHeadFor (strict posePos) rejects bodies on latRej
+    // / family gates and never stamps them (meas-rej=11 of 13 in the
+    // build-230 log). Reading the chains HERE, in the scan, with the
+    // headBox gate (dy 0.55-2.35, lat <= 0.60, tallest wins), stamps
+    // exactly the bodies the strict path threw away — all measured,
+    // never a table.
+    // ============================================================
+    static const uint64_t kP[10] = {0x710, 0x710, 0xBB8, 0xBB8, 0xF18,
+                                    0xF20, 0xF18, 0xF18, 0x710, 0xF20};
+    static const uint32_t kI[10] = {0x104, 0x114, 0x18C, 0x1B4, 0x04C,
+                                    0x04C, 0x18C, 0x1B4, 0x0C4, 0x0EC};
+    for (int c = 0; c < 10; c++) {
+        uint64_t obj = 0;
+        if (![mem read:entity + kP[c] to:&obj size:8]) continue;
+        if (obj < 0x100000000ULL || obj > 0x800000000ULL) continue;
+        float v[3];
+        if (![mem read:obj + kI[c] to:v size:12]) continue;
+        if (!(isfinite(v[0]) && isfinite(v[1]) && isfinite(v[2]))) continue;
+        if (fabsf(v[0]) > 2000.f || fabsf(v[2]) > 2000.f) continue;
+        if (v[1] < -100.f || v[1] > 2000.f) continue;
+        if (v[0] == 0.f && v[1] == 0.f && v[2] == 0.f) continue;
+        float dy = v[1] - feet.y;
+        float lat = sqrtf((v[0] - feet.x) * (v[0] - feet.x) +
+                          (v[2] - feet.z) * (v[2] - feet.z));
+        if (rawN < 4) rawDy[rawN++] = dy;
+        if (dy < 0.55f || dy > 2.35f) continue;
+        if (lat > 0.60f) continue;
+        if (dy > bestDy) {
+            bestDy = dy; bestLat = lat; bestExtY = 0.f;
+            bestP = (FFVector3){v[0], v[1], v[2]};
+            bestSrc = 10 + c;              // 10..19 = chain-table index
+        }
+    }
 
     uint64_t cands[10]; int cn = 0;
     uint64_t m1 = 0;
@@ -5274,39 +5315,64 @@ static uint64_t sAimLockAddr = 0;
         if (![mem read:cands[ci] + OFF_MANAGED_CACHED_PTR to:&nat size:8]) continue;
         if (nat < 0x100000000ULL || nat > 0x800000000ULL) continue;
         if (!sAabbOff) {
-            for (int off = 0x18; off <= 0x150; off += 4) {
+            // #231 — window widened to +0x260 and a SECOND pattern is
+            // accepted: some builds store Aabb as min/max corners, not
+            // centre/extent (build-230's `aabb=+0x0` proved the
+            // centre/extent-only gates matched nothing at all).
+            for (int off = 0x18; off <= 0x260; off += 4) {
                 float cf[6];
                 if (![mem read:nat + (uint64_t)off to:cf size:24]) continue;
                 BOOL fin = YES;
                 for (int f = 0; f < 6; f++) if (!isfinite(cf[f])) { fin = NO; break; }
                 if (!fin) continue;
-                // extent = positive, body-sized (a collider AABB, not junk)
-                if (cf[3] <= 0.02f || cf[4] <= 0.02f || cf[5] <= 0.02f) continue;
-                if (cf[3] > 1.5f || cf[4] > 1.5f || cf[5] > 1.5f) continue;
-                float cdy = cf[1] - feet.y;
                 float clat = sqrtf((cf[0] - feet.x) * (cf[0] - feet.x) +
                                    (cf[2] - feet.z) * (cf[2] - feet.z));
-                if (cdy < 0.20f || cdy > 2.60f || clat > 1.0f) continue;
+                // pattern 1: centre + extent (positive, body-sized)
+                BOOL p1 = cf[3] > 0.02f && cf[4] > 0.02f && cf[5] > 0.02f &&
+                          cf[3] <= 1.5f && cf[4] <= 1.5f && cf[5] <= 1.5f &&
+                          (cf[1] - feet.y) >= 0.20f && (cf[1] - feet.y) <= 2.60f &&
+                          clat <= 1.0f;
+                // pattern 2: min + max corners — min near the feet
+                // column, max inside the body's height range, span
+                // body-sized (a head box's min.y is high; that is fine,
+                // the read-side head gate decides).
+                BOOL p2 = !p1 && cf[3] > cf[0] && cf[4] > cf[1] && cf[5] > cf[2] &&
+                          (cf[1] - feet.y) >= -0.50f && (cf[1] - feet.y) <= 2.00f &&
+                          (cf[4] - feet.y) >= 0.30f && (cf[4] - feet.y) <= 2.60f &&
+                          (cf[4] - cf[1]) <= 2.60f && clat <= 1.0f;
+                if (!(p1 || p2)) continue;
                 sAabbOff = off;
+                sAabbMM = p2 ? 1 : 0;
                 [self log:[NSString stringWithFormat:
-                    @"headBox: Aabb latched at native+0x%X (dy=%.2f extY=%.2f)",
-                    off, cdy, cf[4]]];
+                    @"headBox: Aabb latched at native+0x%X %s (dy=%.2f)",
+                    off, p2 ? "minmax" : "ctrExt",
+                    p2 ? (cf[1] + cf[4]) * 0.5f - feet.y : cf[1] - feet.y]];
                 break;
             }
             if (!sAabbOff) continue;
         }
         float cf[6];
         if (![mem read:nat + (uint64_t)sAabbOff to:cf size:24]) continue;
-        float dy = cf[1] - feet.y;
-        float lat = sqrtf((cf[0] - feet.x) * (cf[0] - feet.x) +
-                          (cf[2] - feet.z) * (cf[2] - feet.z));
+        float cX, cY, cZ, eX, eY, eZ;
+        if (sAabbMM) {
+            cX = (cf[0] + cf[3]) * 0.5f; cY = (cf[1] + cf[4]) * 0.5f;
+            cZ = (cf[2] + cf[5]) * 0.5f;
+            eX = (cf[3] - cf[0]) * 0.5f; eY = (cf[4] - cf[1]) * 0.5f;
+            eZ = (cf[5] - cf[2]) * 0.5f;
+        } else {
+            cX = cf[0]; cY = cf[1]; cZ = cf[2];
+            eX = cf[3]; eY = cf[4]; eZ = cf[5];
+        }
+        float dy = cY - feet.y;
+        float lat = sqrtf((cX - feet.x) * (cX - feet.x) +
+                          (cZ - feet.z) * (cZ - feet.z));
         if (rawN < 4) rawDy[rawN++] = dy;
         if (dy < 0.55f || dy > 2.35f) continue;    // head band (knock→stand)
         if (lat > 0.60f) continue;                 // own body's column
-        if (cf[4] > 0.55f || cf[3] > 0.45f || cf[5] > 0.45f) continue;  // small capsule, not torso
+        if (eY > 0.55f || eX > 0.45f || eZ > 0.45f) continue;  // small capsule, not torso
         if (dy > bestDy) {                          // head = highest small capsule
-            bestDy = dy; bestLat = lat; bestExtY = cf[4];
-            bestP = (FFVector3){cf[0], cf[1], cf[2]};
+            bestDy = dy; bestLat = lat; bestExtY = eY;
+            bestP = (FFVector3){cX, cY, cZ};
             bestSrc = (ci == 0) ? 1 : 2;
         }
     }
@@ -5340,12 +5406,36 @@ static uint64_t sAimLockAddr = 0;
         CFAbsoluteTime tHb = CFAbsoluteTimeGetCurrent();
         if (tHb - sHbLogAt > 10.0) {
             sHbLogAt = tHb;
+            // #231 — WHY the Aabb latch failed (build-230 printed only
+            // aabb=+0x0): the first collider's native pointer and a
+            // y-sample across its window. nat0=0 → no native collider
+            // at all (path dead); a y≈ feet+1.5 somewhere in ys[] →
+            // that offset IS the head/Aabb field.
+            uint64_t nat0 = 0;
+            float ys[8] = {999.f, 999.f, 999.f, 999.f,
+                           999.f, 999.f, 999.f, 999.f};
+            if (cn > 0) {
+                [mem read:cands[0] + OFF_MANAGED_CACHED_PTR to:&nat0 size:8];
+                if (!sAabbOff && nat0 > 0x100000000ULL && nat0 < 0x800000000ULL) {
+                    static const int yo[8] = {0x20, 0x40, 0x60, 0x80,
+                                              0xA0, 0xC0, 0xE0, 0x100};
+                    for (int i = 0; i < 8; i++) {
+                        float t3[3];
+                        if ([mem read:nat0 + yo[i] to:t3 size:12] && isfinite(t3[1]))
+                            ys[i] = t3[1];
+                    }
+                }
+            }
             void (^hb)(NSString *) = self.logHandler;
             if (hb) hb([NSString stringWithFormat:
-                @"headBox: e=0x%llX feet=(%.1f,%.1f,%.1f) cands=%d aabb=+0x%X "
-                @"dy=[%.2f %.2f %.2f %.2f] → src=%d dy=%.2f lat=%.2f extY=%.2f",
-                (unsigned long long)entity, feet.x, feet.y, feet.z, cn, sAabbOff,
+                @"headBox: e=0x%llX feet=(%.1f,%.1f,%.1f) cands=%d nat0=0x%llX "
+                @"aabb=+0x%X%s dy=[%.2f %.2f %.2f %.2f] ys=[%.1f %.1f %.1f %.1f "
+                @"%.1f %.1f %.1f %.1f] → src=%d dy=%.2f lat=%.2f extY=%.2f",
+                (unsigned long long)entity, feet.x, feet.y, feet.z, cn,
+                (unsigned long long)nat0, sAabbOff, sAabbMM ? "mm" : "",
                 (double)rawDy[0], (double)rawDy[1], (double)rawDy[2], (double)rawDy[3],
+                (double)ys[0], (double)ys[1], (double)ys[2], (double)ys[3],
+                (double)ys[4], (double)ys[5], (double)ys[6], (double)ys[7],
                 bestSrc, (double)bestDy, (double)bestLat, (double)bestExtY]);
         }
     }

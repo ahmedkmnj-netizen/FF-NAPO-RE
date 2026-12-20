@@ -938,9 +938,9 @@ static char sFaState[64] = "never";
 // a live world vector) and the matrix learn found no offset (m=0,
 // mt=(0,0,0) always). After 50 consecutive band-fails with dy<0.1 the
 // native thread CLOSES: composeSweep returns immediately and the aim
-// runs on pose/track/chainY/table only — which is what every
-// build-225..227 lock line already shows working (err 0-2°,
-// pose-aware heights, trk=1 fresh 80%+).
+// runs on pose/track/chainY/box only — which is what every
+// build-230 lock line already shows working (hSrc=track, measured
+// dy, err 5-8°).
 static int sFaClosed = 0;
 static int sFaZeroN = 0;   // consecutive band-fails with |dy|<0.1
 // #226 — skip accounting for the compose walk + top-node dw/ok so the
@@ -1289,7 +1289,7 @@ static void ffbs_composeSweep(uint64_t node, uint64_t ent,
         // head height). 50 consecutive such band-fails (any entity)
         // = the native thread has no data worth retrying: CLOSE it
         // (see sFaClosed) and let the aim ladder run on pose/track/
-        // chainY/table only. A single dy>0.1 result (real height data
+        // chainY/box only. A single dy>0.1 result (real height data
         // anywhere) resets the counter and keeps the thread alive.
         if (faComp && fabsf(dyl) < 0.10f) {
             if (++sFaZeroN >= 50 && !sFaClosed) {
@@ -1299,7 +1299,7 @@ static void ffbs_composeSweep(uint64_t node, uint64_t ent,
                 FFDiagLog(@"bones: native compose CLOSED after %d band "
                           @"fails with dy<0.1 — raw dump showed dead "
                           @"localPos + no matrix offset; aim = pose/"
-                          @"track/table only from here", sFaZeroN);
+                          @"track/box only from here", sFaZeroN);
                 return;
             }
         } else if (faComp) {
