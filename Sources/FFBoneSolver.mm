@@ -920,6 +920,16 @@ static void ffbs_trsDecode(int idx, int *p, int *r, int *pa) {
 static const char *sCmpWhy = "never";
 static int sCmpN = 0;
 static int sCmpAnchor = -1;
+// #225 — first/top localPos the walk actually read: one glance answers
+// "local-ish (0,1.34,0) / world-ish (43.8,8.6,12.9) / garbage" and pins
+// whether 0xD0 behaves as m_LocalPosition on this build.
+static float sCmpLp0[3] = { 0.f, 0.f, 0.f };
+static float sCmpLpTop[3] = { 0.f, 0.f, 0.f };
+// #225 — LIVE F-A state, appended to every aimCore status line: the
+// quota-based detail lines burned their 4–8 shots before the user's
+// paste window started (twice in a row), so the state must ride the
+// line that always prints.
+static char sFaState[64] = "never";
 
 // Walk the chain and compose. `rotOff == 0` means "ignore rotations" — a
 // deliberate candidate: an avatar's bone offsets are dominated by the
@@ -930,13 +940,15 @@ static BOOL ffbs_composeTRS(uint64_t boneNat, int posOff, int rotOff,
     if (!ffbs_ptr(boneNat) || !feet || !out || !posOff || !parOff) {
         sCmpWhy = "entry"; return NO;
     }
-    uint64_t chain[28];
-    float   lps[28][3];
-    char    lpOk[28];
+    // #225 — sized to 40 like learnTRS's ffbs_chain(maxN=40): the two
+    // caps must agree, or a chain learn accepts gets rejected here.
+    uint64_t chain[40];
+    float   lps[40][3];
+    char    lpOk[40];
     int n = 0;
     int anchor = -1;
     uint64_t cur = boneNat;
-    for (int i = 0; i < 28; i++) {
+    for (int i = 0; i < 40; i++) {
         if (!ffbs_ptr(cur)) break;
         chain[n] = cur;
         lpOk[n] = 0;
@@ -978,10 +990,25 @@ static BOOL ffbs_composeTRS(uint64_t boneNat, int posOff, int rotOff,
     }
     sCmpN = n;
     sCmpAnchor = anchor;
+    if (n > 0) {
+        memcpy(sCmpLp0, lps[0], sizeof(sCmpLp0));
+        memcpy(sCmpLpTop, lps[n - 1], sizeof(sCmpLpTop));
+    }
     if (n < 2) { sCmpWhy = "n<2"; return NO; }   // a single node says nothing
-    // A chain longer than ~20 links is not an avatar bone chain: the parent
-    // offset is wrong and is reading some other pointer field.
-    if (n > 20) { sCmpWhy = "n>20"; return NO; }
+    // ============================================================
+    // #225 — TRUST A CHAIN THAT REACHED THE WORLD ANCHOR.
+    // learnTRS validates the parent offset by ending on the avatar
+    // root and accepts up to 39 hops; this old `n > 20` heuristic
+    // rejected ANY chain over 20 BEFORE the anchor logic could
+    // matter. A modern rig has 21+ transforms below the character
+    // root (per-bone wrapper nodes, twist joints), so every compose
+    // died `n>20` first — the universal failure under
+    // `sw=done idx=720 n=0` in build-224 (and why the #223/#224
+    // mag/anchor fixes never got a chance to run). An anchor REACHED
+    // is proof the offset is right → allow the full array. Keep the
+    // heuristic only for anchor-less walks nothing validated.
+    // ============================================================
+    if (anchor < 0 && n > 20) { sCmpWhy = "n>20"; return NO; }
 
     float pos[3] = { feet[0], feet[1], feet[2] };
     float rot[4] = { 0.f, 0.f, 0.f, 1.f };
@@ -1091,6 +1118,7 @@ static void ffbs_composeSweep(uint64_t node, uint64_t ent,
             snprintf(sTrsStatus, sizeof(sTrsStatus),
                      "trs: LATCHED learned pos=0x%X rot=0x%X parent=0x%X",
                      sTrs.posOff, sTrs.rotOff, sTrs.parOff);
+            snprintf(sFaState, sizeof(sFaState), "LATCH");
             FFDiagLog(@"bones: NATIVE TRS LATCHED from the LEARNED layout "
                       @"pos=0x%X rot=0x%X parent=0x%X — head composed from "
                       @"the real bone chain (%.2f m above feet)",
@@ -1098,25 +1126,44 @@ static void ffbs_composeSweep(uint64_t node, uint64_t ent,
                       v[1] - feet[1]);
             return;
         }
-        // #223/#224 — one-shot visibility into WHY the learned layout
-        // did not latch: compose hard-fail (with the exact reason from
-        // ffbs_composeTRS) vs composed-but-out-of-band. Without this
-        // the next log is again just `sw=done … n=0`.
-        static int sFaDiag = 0;
-        if (sFaDiag < 8) {
-            sFaDiag++;
+        // #225 — LIVE state for FFBoneTRSStatus: rides every aimCore
+        // line, so the next log answers compose-vs-band even when the
+        // paste window starts long after the app did.
+        float dyl = v[1] - feet[1];
+        float lat = sqrtf((v[0] - feet[0]) * (v[0] - feet[0]) +
+                          (v[2] - feet[2]) * (v[2] - feet[2]));
+        if (faComp) {
+            snprintf(sFaState, sizeof(sFaState), "band dy=%+.2f lat=%.2f",
+                     dyl, lat);
+        } else {
+            snprintf(sFaState, sizeof(sFaState), "c:%s n=%d a=%d",
+                     sCmpWhy, sCmpN, sCmpAnchor);
+        }
+        // #225 — detail re-emit every 8 s (the old 4/8-shot quota was
+        // always spent before the user's paste window opened). lp0/
+        // lpTop show what the walk really read at posOff: local-ish
+        // (0,1.34,0) vs world-ish (43.8,8.6,12.9) vs garbage.
+        static CFAbsoluteTime sFaAt = 0;
+        CFAbsoluteTime nowFa = CFAbsoluteTimeGetCurrent();
+        if (nowFa - sFaAt > 8.0) {
+            sFaAt = nowFa;
             if (faComp) {
-                float dyl = v[1] - feet[1];
-                float lat = sqrtf((v[0] - feet[0]) * (v[0] - feet[0]) +
-                                  (v[2] - feet[2]) * (v[2] - feet[2]));
                 FFDiagLog(@"bones: F-A band FAIL dy=%.2f lat=%.2f "
-                          @"(want dy 1.10-2.25, lat<=1.20) nat=0x%llX",
-                          dyl, lat, nat);
+                          @"(want dy 1.10-2.25, lat<=1.20) nat=0x%llX "
+                          @"lp0=(%.2f,%.2f,%.2f) lpTop=(%.2f,%.2f,%.2f) "
+                          @"feet=(%.1f,%.1f,%.1f)",
+                          dyl, lat, nat,
+                          sCmpLp0[0], sCmpLp0[1], sCmpLp0[2],
+                          sCmpLpTop[0], sCmpLpTop[1], sCmpLpTop[2],
+                          feet[0], feet[1], feet[2]);
             } else {
-                FFDiagLog(@"bones: F-A compose FAIL why=%s n=%d anchor=%d "
-                          @"nat=0x%llX feet=(%.1f,%.1f,%.1f) pos=0x%X "
-                          @"rot=0x%X par=0x%X",
+                FFDiagLog(@"bones: F-A compose FAIL why=%s n=%d a=%d "
+                          @"nat=0x%llX lp0=(%.2f,%.2f,%.2f) "
+                          @"lpTop=(%.2f,%.2f,%.2f) feet=(%.1f,%.1f,%.1f) "
+                          @"pos=0x%X rot=0x%X par=0x%X",
                           sCmpWhy, sCmpN, sCmpAnchor, nat,
+                          sCmpLp0[0], sCmpLp0[1], sCmpLp0[2],
+                          sCmpLpTop[0], sCmpLpTop[1], sCmpLpTop[2],
                           feet[0], feet[1], feet[2],
                           sTrsPosOff, sTrsRotOff, sTrsParentOff);
             }
@@ -1335,6 +1382,6 @@ NSString *FFBoneTRSStatus(void) {
     // (heads resolve) or still sweeping / exhausted (stance table).
     const char *sw = sTrs.latched ? "LATCH" :
                      (sTrs.exhausted ? "done" : "running");
-    return [NSString stringWithFormat:@"%s | sw=%s idx=%d n=%d",
-            sTrsStatus, sw, sTrs.cursor, sTrs.nCand];
+    return [NSString stringWithFormat:@"%s | sw=%s idx=%d n=%d | fa=%s",
+            sTrsStatus, sw, sTrs.cursor, sTrs.nCand, sFaState];
 }
