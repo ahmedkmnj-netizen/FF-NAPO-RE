@@ -385,6 +385,8 @@ static void ffbs_scanBatch(uint64_t node, uint64_t ent, const float feet[3], int
 typedef struct { int idx; uint64_t ent; } FFTrsCand;
 typedef struct {
     int   latched;
+    int   matMode;    // #227 — 1 = latched via world matrix (ffbs_trsPos
+                      // reads the matrix translation instead of composing)
     int   posOff, rotOff, parOff;
     int   cursor;
     int   exhausted;
@@ -938,6 +940,18 @@ static int sCmpSkip = 0;    // nodes skipped (bad read / non-finite / huge)
 static int sCmpSkipI = -1;  // first skipped chain index
 static float sCmpDwTop = -1.f; // |lps[n-1]-feet| at walk end (nan if lp NaN)
 static int sCmpOkTop = 0;   // lpOk[n-1] at walk end
+// #227 — the walk's chain (saved for the world-matrix ladder) + the
+// learned m_LocalToWorldMatrix layout. Build-226 proved the compose
+// data dead: every bone's localPos reads (0,0,nan)/(0,0,0), so the
+// skip-fixed compose lands on feet (fa=band dy=+0.00) on every entity.
+// If the matrix is alive its TRANSLATION is the world position in a
+// single read — no chain arithmetic. sMatOff==0 && sMatTried → the
+// learn ran and found nothing (never rescan).
+static uint64_t sCmpChain[40] = { 0 };
+static int sMatOff = 0;     // localToWorld offset (0 = not learned yet)
+static int sMatSlot = 0;    // 0 → translation at floats 3/7/11 (Unity),
+                            // 1 → floats 12/13/14 (GL column-major)
+static int sMatTried = 0;
 
 // Walk the chain and compose. `rotOff == 0` means "ignore rotations" — a
 // deliberate candidate: an avatar's bone offsets are dominated by the
@@ -945,6 +959,10 @@ static int sCmpOkTop = 0;   // lpOk[n-1] at walk end
 // that keeps the resolver honest when the rotation slot cannot be read.
 static BOOL ffbs_composeTRS(uint64_t boneNat, int posOff, int rotOff,
                             int parOff, const float feet[3], float out[3]) {
+    // #227 — invalidate the saved chain FIRST: an entry failure must not
+    // leave the PREVIOUS entity's chain visible to the matrix ladder.
+    sCmpN = 0;
+    sCmpAnchor = -1;
     if (!ffbs_ptr(boneNat) || !feet || !out || !posOff || !parOff) {
         sCmpWhy = "entry"; return NO;
     }
@@ -1000,6 +1018,7 @@ static BOOL ffbs_composeTRS(uint64_t boneNat, int posOff, int rotOff,
     sCmpAnchor = anchor;
     sCmpSkip = 0;
     sCmpSkipI = -1;
+    memcpy(sCmpChain, chain, sizeof(uint64_t) * (size_t)n);  // #227
     if (n > 0) {
         memcpy(sCmpLp0, lps[0], sizeof(sCmpLp0));
         memcpy(sCmpLpTop, lps[n - 1], sizeof(sCmpLpTop));
@@ -1099,7 +1118,22 @@ static BOOL ffbs_trsPos(uint64_t node, const float feet[3], float out[3]) {
     uint64_t nat = ffbs_nodeNative(node);
     if (!nat) return NO;
     float p[3] = { 0, 0, 0 };
-    if (!ffbs_composeTRS(nat, sTrs.posOff, sTrs.rotOff, sTrs.parOff, feet, p)) return NO;
+    if (sTrs.matMode) {
+        // #227 — matrix latch: ONE read of m_LocalToWorldMatrix gives
+        // the bone's world position. The band re-checks it against the
+        // LIVE feet every resolve, so a stale matrix degrades to the
+        // next ladder rung instead of aiming at an old position.
+        if (!sMatOff) return NO;
+        float m[16];
+        if (![[FFMemory shared] read:nat + (uint64_t)sMatOff to:m size:64])
+            return NO;
+        float *t = sMatSlot ? m + 12 : m + 3;
+        if (!isfinite(t[0]) || !isfinite(t[1]) || !isfinite(t[2])) return NO;
+        p[0] = t[0]; p[1] = t[1]; p[2] = t[2];
+    } else if (!ffbs_composeTRS(nat, sTrs.posOff, sTrs.rotOff, sTrs.parOff,
+                               feet, p)) {
+        return NO;
+    }
     if (!ffbs_headBandWide(p, feet)) return NO;
     out[0] = p[0]; out[1] = p[1]; out[2] = p[2];
     return YES;
@@ -1153,6 +1187,78 @@ static void ffbs_composeSweep(uint64_t node, uint64_t ent,
                       v[1] - feet[1]);
             return;
         }
+        // ============================================================
+        // #227 — DIRECT WORLD-MATRIX RUNG.
+        // Build-226 pinned the compose data as dead: bone nodes read
+        // localPos=(0,0,nan)/(0,0,0), so the skip-fixed compose lands
+        // on FEET (fa=band dy=+0.00 sk=...@...) on every entity — bone
+        // localPosition is simply not maintained by this game. But the
+        // renderer still needs each bone's world matrix: if
+        // m_LocalToWorldMatrix is alive its TRANSLATION is the world
+        // position in ONE read, no chain arithmetic. Learn the offset
+        // on the feet-validated anchor root (translation == feet — the
+        // same identity learn as posOff, plus matrix structure checks
+        // so the localPos field cannot alias as a "translation"), then
+        // ladder the saved chain HEAD-FIRST; the band against the LIVE
+        // feet is the oracle (a stale matrix fails |lat|/dy).
+        // ============================================================
+        if (sCmpN > 0) {
+            if (!sMatOff && !sMatTried && sCmpAnchor >= 0) {
+                uint64_t rootNat = sCmpChain[sCmpAnchor];
+                for (int o = 0x20; o <= 0x180 && !sMatOff; o += 4) {
+                    float m[16];
+                    if (![[FFMemory shared] read:rootNat + (uint64_t)o
+                                            to:m size:64]) continue;
+                    if (!isfinite(m[15]) || fabsf(m[15] - 1.f) > 0.01f)
+                        continue;                       // affine last cell
+                    if (!isfinite(m[0]) || !isfinite(m[1]) || !isfinite(m[2]))
+                        continue;
+                    float r0 = m[0] * m[0] + m[1] * m[1] + m[2] * m[2];
+                    if (r0 < 0.4f || r0 > 1.6f) continue;  // rotation row
+                    float *t0 = m + 3, *t1 = m + 12;
+                    BOOL z12 = fabsf(m[12]) < 0.01f && fabsf(m[13]) < 0.01f &&
+                               fabsf(m[14]) < 0.01f;    // last row 0,0,0,1
+                    BOOL z3 = fabsf(m[3]) < 0.01f && fabsf(m[7]) < 0.01f &&
+                              fabsf(m[11]) < 0.01f;
+                    if (z12 && fabsf(t0[0] - feet[0]) < 0.05f &&
+                        fabsf(t0[1] - feet[1]) < 0.05f &&
+                        fabsf(t0[2] - feet[2]) < 0.05f) {
+                        sMatOff = o; sMatSlot = 0; break;   // Unity layout
+                    }
+                    if (z3 && fabsf(t1[0] - feet[0]) < 0.05f &&
+                        fabsf(t1[1] - feet[1]) < 0.05f &&
+                        fabsf(t1[2] - feet[2]) < 0.05f) {
+                        sMatOff = o; sMatSlot = 1; break;   // GL layout
+                    }
+                }
+                sMatTried = 1;
+            }
+            if (sMatOff) {
+                for (int i = 0; i < sCmpN; i++) {   // head first
+                    float m[16];
+                    if (![[FFMemory shared] read:sCmpChain[i] +
+                                                  (uint64_t)sMatOff
+                                            to:m size:64]) continue;
+                    float *t = sMatSlot ? m + 12 : m + 3;
+                    if (!isfinite(t[0]) || !isfinite(t[1]) ||
+                        !isfinite(t[2])) continue;
+                    float mv[3] = { t[0], t[1], t[2] };
+                    if (!ffbs_headBandWide(mv, feet)) continue;
+                    sTrs.latched = 1;
+                    sTrs.matMode = 1;
+                    snprintf(sTrsStatus, sizeof(sTrsStatus),
+                             "trs: LATCHED matrix off=0x%X slot=%d",
+                             sMatOff, sMatSlot);
+                    snprintf(sFaState, sizeof(sFaState), "LATCH");
+                    FFDiagLog(@"bones: NATIVE TRS LATCHED via WORLD MATRIX "
+                              @"off=0x%X slot=%d node[%d] of %d — head world "
+                              @"in one read (%.2f m above feet)",
+                              sMatOff, sMatSlot, i, sCmpN,
+                              mv[1] - feet[1]);
+                    return;
+                }
+            }
+        }
         // #225 — LIVE state for FFBoneTRSStatus: rides every aimCore
         // line, so the next log answers compose-vs-band even when the
         // paste window starts long after the app did.
@@ -1162,11 +1268,12 @@ static void ffbs_composeSweep(uint64_t node, uint64_t ent,
         if (faComp) {
             if (sCmpSkip > 0)
                 snprintf(sFaState, sizeof(sFaState),
-                         "band dy=%+.2f lat=%.2f sk=%d@%d",
-                         dyl, lat, sCmpSkip, sCmpSkipI);
+                         "band dy=%+.2f lat=%.2f sk=%d@%d m=%d",
+                         dyl, lat, sCmpSkip, sCmpSkipI, sMatOff);
             else
-                snprintf(sFaState, sizeof(sFaState), "band dy=%+.2f lat=%.2f",
-                         dyl, lat);
+                snprintf(sFaState, sizeof(sFaState),
+                         "band dy=%+.2f lat=%.2f m=%d",
+                         dyl, lat, sMatOff);
         } else {
             snprintf(sFaState, sizeof(sFaState), "c:%s n=%d a=%d",
                      sCmpWhy, sCmpN, sCmpAnchor);
@@ -1180,13 +1287,50 @@ static void ffbs_composeSweep(uint64_t node, uint64_t ent,
         if (nowFa - sFaAt > 8.0) {
             sFaAt = nowFa;
             if (faComp) {
-                FFDiagLog(@"bones: F-A band FAIL dy=%.2f lat=%.2f "
-                          @"(want dy 1.10-2.25, lat<=1.20) nat=0x%llX "
+                // #227 — decisive witnesses for the next log: both
+                // native vtables (same class → the (0,0,nan) localPos
+                // is REAL data, not a wrong-object read), the head's
+                // matrix translation if learned, and the raw16 floats
+                // at +0xC0 (covers localPos@0xD0, rot@0xE0, scale@0xF0).
+                uint64_t kls = 0, rkl = 0;
+                float raw[16];
+                memset(raw, 0, sizeof(raw));
+                [[FFMemory shared] read:nat to:&kls size:8];
+                if (sCmpN > 0) {
+                    uint64_t rootN = (sCmpAnchor >= 0)
+                        ? sCmpChain[sCmpAnchor] : sCmpChain[sCmpN - 1];
+                    [[FFMemory shared] read:rootN to:&rkl size:8];
+                }
+                [[FFMemory shared] read:nat + 0xC0 to:raw size:64];
+                float mt[3] = { 0, 0, 0 };
+                int mtOK = 0;
+                if (sMatOff && sCmpN > 0) {
+                    float m[16];
+                    if ([[FFMemory shared] read:sCmpChain[0] +
+                                              (uint64_t)sMatOff
+                                            to:m size:64]) {
+                        float *t = sMatSlot ? m + 12 : m + 3;
+                        mt[0] = t[0]; mt[1] = t[1]; mt[2] = t[2];
+                        mtOK = 1;
+                    }
+                }
+                FFDiagLog(@"bones: F-A band FAIL dy=%.2f lat=%.2f nat=0x%llX "
                           @"lp0=(%.2f,%.2f,%.2f) lpTop=(%.2f,%.2f,%.2f) "
+                          @"dwTop=%.2f okTop=%d sk=%d@%d mat=0x%X/%d "
+                          @"kls=0x%llX rkl=0x%llX mt=(%.2f,%.2f,%.2f)%d "
+                          @"raw=(%.3g,%.3g,%.3g,%.3g,%.3g,%.3g,%.3g,%.3g,"
+                          @"%.3g,%.3g,%.3g,%.3g,%.3g,%.3g,%.3g,%.3g) "
                           @"feet=(%.1f,%.1f,%.1f)",
                           dyl, lat, nat,
                           sCmpLp0[0], sCmpLp0[1], sCmpLp0[2],
                           sCmpLpTop[0], sCmpLpTop[1], sCmpLpTop[2],
+                          sCmpDwTop, sCmpOkTop, sCmpSkip, sCmpSkipI,
+                          sMatOff, sMatSlot, kls, rkl,
+                          mt[0], mt[1], mt[2], mtOK,
+                          raw[0], raw[1], raw[2], raw[3],
+                          raw[4], raw[5], raw[6], raw[7],
+                          raw[8], raw[9], raw[10], raw[11],
+                          raw[12], raw[13], raw[14], raw[15],
                           feet[0], feet[1], feet[2]);
             } else {
                 FFDiagLog(@"bones: F-A compose FAIL why=%s n=%d a=%d "
