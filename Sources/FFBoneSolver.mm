@@ -1598,8 +1598,12 @@ NSString *FFBoneTRSStatus(void) {
     // layout (sTrsStatus) and the feet-anchored grid sweep (sTrs), so
     // "sw=LATCH/done/running" says whether the composer is latched
     // (heads resolve) or still sweeping / exhausted (stance table).
+    // #229 — after the #228 closure composeSweep returns at the top,
+    // so the grid cursor freezes mid-sweep and "running idx=294"
+    // printed forever was a lie: say "closed".
     const char *sw = sTrs.latched ? "LATCH" :
-                     (sTrs.exhausted ? "done" : "running");
+                     (sFaClosed ? "closed" :
+                      (sTrs.exhausted ? "done" : "running"));
     return [NSString stringWithFormat:@"%s | sw=%s idx=%d n=%d | fa=%s",
             sTrsStatus, sw, sTrs.cursor, sTrs.nCand, sFaState];
 }

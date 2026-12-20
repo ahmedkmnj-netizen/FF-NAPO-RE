@@ -239,7 +239,7 @@ static CFAbsoluteTime sSteerAt = 0;
                     FFAimCoreAssistOn(matchNow, lpF.address);
                     void (^hAw)(NSString *) =
                         [[FFGameReader shared] logHandler];
-                    if (hAw) hAw(@"aim(228): assist restored (idle → AllOn, "
+                    if (hAw) hAw(@"aim(229): assist restored (idle → AllOn, "
                                  @"ban=0) — game's own catch is back");
                 }
             }
@@ -315,7 +315,7 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
         // `aimHead:` line, which sits above it, now prints the lead.
         static float sLeadLastA[3] = {0.f, 0.f, 0.f};
         static uint64_t sPrimeAddr = 0;   // #204: body whose head ring stays warm
-        int sTrkSrc = 0;                  // #207: 1 tracker, 2 pose chain, 3 table, 0 none
+        static int sTrkSrc = 0;           // #207: 1 tracker, 2 pose chain, 3 table — persists across the 60 Hz refresh gate so the lock print never shows a phantom hSrc=none (#229)
         static int sVpMoved = 0, sVpStill = 0, sVpTurnN = 0;
         static float sVpTurnSum = 0.f;
         // #209 — closed-loop VIEW gain: how much of the commanded quaternion
@@ -337,7 +337,7 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                 sDeadLog = td;
                 void (^hd)(NSString *) = reader.logHandler;
                 if (hd) hd([NSString stringWithFormat:
-                    @"aim(228): local hp=%d — dead, aim gated", lp.hp]);
+                    @"aim(229): local hp=%d — dead, aim gated", lp.hp]);
             }
             return;
         }
@@ -495,6 +495,12 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
         float bestWorld = 1e9f;
         // #132 sticky near-first lock (applied after the loop)
         static uint64_t sAimLockAd = 0;
+        // #229 — CONE-GRACE clock: the last time the CURRENT lock was
+        // inside the 93 px ring. While it is younger than 0.75 s the
+        // lock survives an out-of-ring tick (see the grace branch in
+        // the loop) instead of being handed to whichever neighbour is
+        // on screen mid-slew.
+        static CFAbsoluteTime sLockInConeAt = 0;
         FFPlayer *lockP = nil;
         float lockDist = 1e9f, lockWorld = 1e9f;
 
@@ -536,8 +542,33 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
             float dx = (float)hs.x - (float)screenCenter.x;
             float dy = (float)hs.y - (float)screenCenter.y;
             float dist = sqrtf(dx * dx + dy * dy);
-            if (dist > fovPx) { rCone++; continue; }
+            if (dist > fovPx) {
+                // #229 — CONE GRACE for the current lock. Build-228
+                // shows the flap mechanism: the camera slews toward the
+                // locked head, the 93 px ring moves FASTER than the
+                // camera, the target slips out for a few ticks, lockP
+                // was only ever set inside the ring → dwell/sticky had
+                // nothing to hold → a neighbour (GINGA=) at 84 m, one
+                // tick on screen) took the lock → the camera swung away
+                // → the original target re-entered → switch back. Every
+                // hand-over costs a full re-solve + an 8–15° slew, which
+                // is exactly when the user fires. Keep the lock while it
+                // has been in the ring within the last 0.75 s (we are
+                // actively slewing TO it); beyond that it is gone for
+                // real. All other gates (dead/self/mate/far/bad
+                // projection) still release immediately.
+                if (p.address == sAimLockAd && sLockInConeAt > 0 &&
+                    (nowT - sLockInConeAt) < 0.75) {
+                    lockP = p; lockDist = dist; lockWorld = pDist;
+                }
+                rCone++;
+                continue;
+            }
             rOK++;
+            if (p.address == sAimLockAd) {
+                lockP = p; lockDist = dist; lockWorld = pDist;
+                sLockInConeAt = nowT;     // #229 refresh while in-ring
+            }
             // #132 NEAR-FIRST (world distance decides; screen distance
             // only breaks ties) — screen-nearest flickered between close
             // enemies under recoil.
@@ -547,9 +578,6 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
             if (!best || pDist < bestWorld ||
                 (pDist == bestWorld && dist < bestDist)) {
                 best = p; bestWorld = pDist; bestDist = dist;
-            }
-            if (p.address == sAimLockAd) {
-                lockP = p; lockDist = dist; lockWorld = pDist;
             }
         }
         // #132 sticky: keep the previous target while it stays within
@@ -603,7 +631,16 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                 sDwellAt = nowT;
             }
         }
-        sAimLockAd = best ? best.address : 0;
+        {
+            uint64_t prevLock = sAimLockAd;
+            sAimLockAd = best ? best.address : 0;
+            // #229 — bookkeeping for the cone-grace clock: a NEW lock
+            // was picked inside the ring this very tick (start its
+            // clock now); losing the lock resets it so the next pick
+            // cannot inherit a stale grace window.
+            if (!sAimLockAd) sLockInConeAt = 0;
+            else if (sAimLockAd != prevLock) sLockInConeAt = nowT;
+        }
         // #155: head-position refresh — the aim tick re-reads the CHOSEN
         // target's world position at ~30 Hz on the aim queue (the same
         // queue the aim write rides), decoupled from the ESP pump's 30 Hz
@@ -1612,7 +1649,7 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                     sPivotLog = nowT;
                     void (^hp2)(NSString *) = reader.logHandler;
                     if (hp2) hp2([NSString stringWithFormat:
-                        @"aim(228): camera %.1fm from local body for %.2fs "
+                        @"aim(229): camera %.1fm from local body for %.2fs "
                         @"(cam %.1f,%.1f,%.1f body %.1f,%.1f,%.1f camMoves=%d) "
                         @"— spectating / dead / bad camera read, aim gated",
                         dcb, (double)(nowT - sFarSince),
@@ -1631,7 +1668,7 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                     sPivotOkLog = nowT;
                     void (^hp3)(NSString *) = reader.logHandler;
                     if (hp3) hp3([NSString stringWithFormat:
-                        @"aimPivot(228): src=%s d=%.1fm (%.1f,%.1f,%.1f) "
+                        @"aimPivot(229): src=%s d=%.1fm (%.1f,%.1f,%.1f) "
                         @"body=%.1f,%.1f,%.1f bodyFrozen=%d",
                         pivotFromProj ? "proj" : "cam",
                         dcb, cx[0], cx[1], cx[2], bx, by, bz,
@@ -1704,7 +1741,7 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                 if (aw > 0) {
                     void (^hAs)(NSString *) = reader.logHandler;
                     if (hAs) hAs([NSString stringWithFormat:
-                        @"aim(228): assist YIELDS while steering (state=%d, "
+                        @"aim(229): assist YIELDS while steering (state=%d, "
                         @"ban=1, AllOff) — restored on release/lock loss", aw]);
                 }
             } else {
@@ -1820,7 +1857,7 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                         float turnAvg = sVpTurnN ? (sVpTurnSum / (float)sVpTurnN) : 0.f;
                         void (^hVR)(NSString *) = reader.logHandler;
                         if (hVR) hVR([NSString stringWithFormat:
-                            @"aimView(228): viewErr=%.1fdeg (view vs the POINT) "
+                            @"aimView(229): viewErr=%.1fdeg (view vs the POINT) "
                             @"turn=%.2fdeg/tick kView=%.2f moved=%d still=%d of %d",
                             (double)dReal, (double)turnAvg, (double)sViewK,
                             sVpMoved, sVpStill, sVpTurnN]);
@@ -1921,7 +1958,7 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                 sFocLog = nowT;
                 void (^hf)(NSString *) = reader.logHandler;
                 if (hf) hf([NSString stringWithFormat:
-                    @"aimFoc(228): focK=%.2f pxErr=%.0fpx→%.1fdeg viewErr=%.1fdeg "
+                    @"aimFoc(229): focK=%.2f pxErr=%.0fpx→%.1fdeg viewErr=%.1fdeg "
                     @"(focal %.0f → %.0f)",
                     (double)sFocK, (double)pxErr, (double)angPxDeg,
                     (double)vErrDeg, (double)focalY, (double)focalUseY]);
@@ -2168,7 +2205,7 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
             BOOL st = sAimStuck;
             BOOL co = [reader camEyeBoneSource];
             h([NSString stringWithFormat:
-                @"aim(228) lock: %@ addr=0x%llX tgt=[%.1f,%.1f,%.1f] aimT=[%.1f,%.1f,%.1f] eye=[%.1f,%.1f,%.1f] headBest=[%.1f,%.1f,%.1f] scr=(%.0f,%.0f) dist=%.0fm err=%.1fdeg q=(%.3f,%.3f,%.3f,%.3f) ps=%d f=%d a=%d wrote=%d stuck=%d offScr=%d scoped=%d zoom=%.2f vpOK=%d stale=%d alive=%d self=%d mate=%d far=%d off=%d cone=%d tgtMate=%d tgtKn=%d tgtHeadH=%.2f hH=%.2f hOK=%d src=%@ path=%@ foc=%.0f lead=(%.1f,%.1f,%.1f) trk=%d tLag=%.2f hSrc=%s",
+                @"aim(229) lock: %@ addr=0x%llX tgt=[%.1f,%.1f,%.1f] aimT=[%.1f,%.1f,%.1f] eye=[%.1f,%.1f,%.1f] headBest=[%.1f,%.1f,%.1f] scr=(%.0f,%.0f) dist=%.0fm err=%.1fdeg q=(%.3f,%.3f,%.3f,%.3f) ps=%d f=%d a=%d wrote=%d stuck=%d offScr=%d scoped=%d zoom=%.2f vpOK=%d stale=%d alive=%d self=%d mate=%d far=%d off=%d cone=%d tgtMate=%d tgtKn=%d tgtHeadH=%.2f hH=%.2f hOK=%d src=%@ path=%@ foc=%.0f lead=(%.1f,%.1f,%.1f) trk=%d tLag=%.2f hSrc=%s",
                 targetName, best ? best.address : 0ULL,
                 best ? best.worldPos.x : 0.f, best ? best.worldPos.y : 0.f, best ? best.worldPos.z : 0.f,
                 tgt.x, tgt.y, tgt.z,
@@ -2204,7 +2241,7 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
             if (nowT - sCandLogAt > 6.0) {
                 sCandLogAt = nowT;
                 h([NSString stringWithFormat:
-                    @"aim(228) gates: players=%lu alive-rej=%d self-rej=%d mate-rej=%d far-rej=%d off-rej=%d cone-rej=%d candidates=%d fovPx=%.0f center=(%.0f,%.0f) eye=%.2f bone=%d adsEdges=%d trueSwaps=%d noSwaps=%d",
+                    @"aim(229) gates: players=%lu alive-rej=%d self-rej=%d mate-rej=%d far-rej=%d off-rej=%d cone-rej=%d candidates=%d fovPx=%.0f center=(%.0f,%.0f) eye=%.2f bone=%d adsEdges=%d trueSwaps=%d noSwaps=%d",
                     (unsigned long)players.count, rAlive, rSelf, rMate, rFar, rOff, rCone, rOK,
                     fovPx, screenCenter.x, screenCenter.y,
                     [reader camEyeY], co ? 1 : 0,
