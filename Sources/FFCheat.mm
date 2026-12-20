@@ -281,7 +281,7 @@ static NSData *FFSilentWAVData(void) {
                 sDeadLog = td;
                 void (^hd)(NSString *) = reader.logHandler;
                 if (hd) hd([NSString stringWithFormat:
-                    @"aim(218): local hp=%d — dead, aim gated", lp.hp]);
+                    @"aim(219): local hp=%d — dead, aim gated", lp.hp]);
             }
             return;
         }
@@ -1126,16 +1126,27 @@ static NSData *FFSilentWAVData(void) {
 
         // "smooth" = how many ticks the whole turn is spread over; the
         // closed loop re-measures anyway, so the gain only shapes the
-        // feel. It never drops below 0.25 or the loop could stall.
+        // feel. #219 — the floor was 0.25 (with the default smooth=3 the
+        // base gain was 0.33): a third of the residual per tick while the
+        // game's aim assist keeps re-pulling toward the body is exactly
+        // "aim vẫn còn quá lỏng lẻo". Half the residual per tick is
+        // still never an overshoot (gain <= 1 closes AT MOST the live
+        // residual — the #209 disaster was gain > 1), and it makes our
+        // step consistently larger than the assist's per-frame bias.
         float gain = 1.f / MAX(cfg.aimSmooth, 1.f);
-        if (gain < 0.25f) gain = 0.25f;
+        if (gain < 0.5f) gain = 0.5f;
         if (gain > 1.f) gain = 1.f;
-        if (cfg.aimSnapDeg > 0.f) {
+        // #219 — snap deadband: at least 1°, so once the crosshair is
+        // inside a head-sized window the loop lands on it in ONE tick
+        // instead of easing the last few pixels (the "cà giật" tail).
+        float snapDeg = cfg.aimSnapDeg;
+        if (snapDeg < 1.0f) snapDeg = 1.0f;
+        if (snapDeg > 0.f) {
             // deadband: once the target is inside the snap radius we
             // land on it in one tick (stops the aim orbiting a head)
             if (haveScreen) {
                 float snapPx = (focalY > 1.f)
-                    ? focalY * tanf(cfg.aimSnapDeg * 3.14159265f / 180.f)
+                    ? focalY * tanf(snapDeg * 3.14159265f / 180.f)
                     : 3.f;
                 float dxs = (float)tScr.x - (float)screenCenter.x;
                 float dys = (float)tScr.y - (float)screenCenter.y;
@@ -1154,9 +1165,13 @@ static NSData *FFSilentWAVData(void) {
             float ddy = (float)tScr.y - (float)screenCenter.y;
             float e0 = sqrtf(ddx * ddx + ddy * ddy);
             float band = MAX((focalY > 1.f ? focalY * 0.05f : 16.f), 16.f);
+            // #219 — band gains raised (0.65→0.80, 0.45→0.60): mid-range
+            // residuals now close in 2–3 ticks instead of 4–6, which is
+            // the "aim chặt hơn" the ask is about. Still capped at 1.0 —
+            // never overdrive (see #210).
             if (e0 > band * 4.f)      gain = 1.f;
-            else if (e0 > band)       gain = MAX(gain, 0.65f);
-            else if (e0 > band * 0.4f) gain = MAX(gain, 0.45f);
+            else if (e0 > band)       gain = MAX(gain, 0.80f);
+            else if (e0 > band * 0.4f) gain = MAX(gain, 0.60f);
         }
         float maxStepRad = cfg.aimMaxTurnRate * 3.14159265f / 180.f * dt;
         if (maxStepRad < 0.05f) maxStepRad = 0.05f;   // ≥2.9° per tick (~170°/s)
@@ -1485,7 +1500,7 @@ static NSData *FFSilentWAVData(void) {
                     sPivotLog = nowT;
                     void (^hp2)(NSString *) = reader.logHandler;
                     if (hp2) hp2([NSString stringWithFormat:
-                        @"aim(218): camera %.1fm from local body for %.2fs "
+                        @"aim(219): camera %.1fm from local body for %.2fs "
                         @"(cam %.1f,%.1f,%.1f body %.1f,%.1f,%.1f camMoves=%d) "
                         @"— spectating / dead / bad camera read, aim gated",
                         dcb, (double)(nowT - sFarSince),
@@ -1504,7 +1519,7 @@ static NSData *FFSilentWAVData(void) {
                     sPivotOkLog = nowT;
                     void (^hp3)(NSString *) = reader.logHandler;
                     if (hp3) hp3([NSString stringWithFormat:
-                        @"aimPivot(218): src=%s d=%.1fm (%.1f,%.1f,%.1f) "
+                        @"aimPivot(219): src=%s d=%.1fm (%.1f,%.1f,%.1f) "
                         @"body=%.1f,%.1f,%.1f bodyFrozen=%d",
                         pivotFromProj ? "proj" : "cam",
                         dcb, cx[0], cx[1], cx[2], bx, by, bz,
@@ -1542,8 +1557,21 @@ static NSData *FFSilentWAVData(void) {
         //     below stays the driving channel; nothing breaks.
         {
             uint64_t matchG = [FFGame shared].matchInstance;
+            // #219 — THE DEFAULT IS NOW "DO NOT KILL THE ASSIST".
+            // The operator wants the game's own aim catch available while
+            // the aimbot is on ("để game bắt tâm được khi bật aim bot"),
+            // but the aim must not be pinned by it ("aim ko bị bắt tâm
+            // của game ghì chặt lại"). Both are satisfied by keeping the
+            // assist live and letting the closed screen loop (which
+            // re-measures the REAL view every tick) compensate the
+            // assist's body pull — the assist holds the target, the loop
+            // drives the residual onto the head, and the higher gain
+            // below makes our step dominate the assist's bias instead of
+            // settling metres short on the torso.
             if (cfg.aimKillGameAssist)
                 FFAimCoreAssistOff(matchG, lp.address, YES);
+            else
+                FFAimCoreAssistOn(matchG, lp.address);   // restore / keep ON
             if (cfg.aimManagedWrite || cfg.aimSilent) {
                 float eye[3] = { aimSrc.x, aimSrc.y, aimSrc.z };
                 float tg3[3] = { tgt.x, tgt.y, tgt.z };
@@ -1648,7 +1676,7 @@ static NSData *FFSilentWAVData(void) {
                         float turnAvg = sVpTurnN ? (sVpTurnSum / (float)sVpTurnN) : 0.f;
                         void (^hVR)(NSString *) = reader.logHandler;
                         if (hVR) hVR([NSString stringWithFormat:
-                            @"aimView(218): viewErr=%.1fdeg (view vs the POINT) "
+                            @"aimView(219): viewErr=%.1fdeg (view vs the POINT) "
                             @"turn=%.2fdeg/tick kView=%.2f moved=%d still=%d of %d",
                             (double)dReal, (double)turnAvg, (double)sViewK,
                             sVpMoved, sVpStill, sVpTurnN]);
@@ -1749,7 +1777,7 @@ static NSData *FFSilentWAVData(void) {
                 sFocLog = nowT;
                 void (^hf)(NSString *) = reader.logHandler;
                 if (hf) hf([NSString stringWithFormat:
-                    @"aimFoc(218): focK=%.2f pxErr=%.0fpx→%.1fdeg viewErr=%.1fdeg "
+                    @"aimFoc(219): focK=%.2f pxErr=%.0fpx→%.1fdeg viewErr=%.1fdeg "
                     @"(focal %.0f → %.0f)",
                     (double)sFocK, (double)pxErr, (double)angPxDeg,
                     (double)vErrDeg, (double)focalY, (double)focalUseY]);
@@ -1996,7 +2024,7 @@ static NSData *FFSilentWAVData(void) {
             BOOL st = sAimStuck;
             BOOL co = [reader camEyeBoneSource];
             h([NSString stringWithFormat:
-                @"aim(218) lock: %@ addr=0x%llX tgt=[%.1f,%.1f,%.1f] aimT=[%.1f,%.1f,%.1f] eye=[%.1f,%.1f,%.1f] headBest=[%.1f,%.1f,%.1f] scr=(%.0f,%.0f) dist=%.0fm err=%.1fdeg q=(%.3f,%.3f,%.3f,%.3f) ps=%d f=%d a=%d wrote=%d stuck=%d offScr=%d scoped=%d zoom=%.2f vpOK=%d stale=%d alive=%d self=%d mate=%d far=%d off=%d cone=%d tgtMate=%d tgtKn=%d tgtHeadH=%.2f hH=%.2f hOK=%d src=%@ path=%@ foc=%.0f lead=(%.1f,%.1f,%.1f) trk=%d tLag=%.2f hSrc=%s",
+                @"aim(219) lock: %@ addr=0x%llX tgt=[%.1f,%.1f,%.1f] aimT=[%.1f,%.1f,%.1f] eye=[%.1f,%.1f,%.1f] headBest=[%.1f,%.1f,%.1f] scr=(%.0f,%.0f) dist=%.0fm err=%.1fdeg q=(%.3f,%.3f,%.3f,%.3f) ps=%d f=%d a=%d wrote=%d stuck=%d offScr=%d scoped=%d zoom=%.2f vpOK=%d stale=%d alive=%d self=%d mate=%d far=%d off=%d cone=%d tgtMate=%d tgtKn=%d tgtHeadH=%.2f hH=%.2f hOK=%d src=%@ path=%@ foc=%.0f lead=(%.1f,%.1f,%.1f) trk=%d tLag=%.2f hSrc=%s",
                 targetName, best ? best.address : 0ULL,
                 best ? best.worldPos.x : 0.f, best ? best.worldPos.y : 0.f, best ? best.worldPos.z : 0.f,
                 tgt.x, tgt.y, tgt.z,
@@ -2032,7 +2060,7 @@ static NSData *FFSilentWAVData(void) {
             if (nowT - sCandLogAt > 6.0) {
                 sCandLogAt = nowT;
                 h([NSString stringWithFormat:
-                    @"aim(218) gates: players=%lu alive-rej=%d self-rej=%d mate-rej=%d far-rej=%d off-rej=%d cone-rej=%d candidates=%d fovPx=%.0f center=(%.0f,%.0f) eye=%.2f bone=%d adsEdges=%d trueSwaps=%d noSwaps=%d",
+                    @"aim(219) gates: players=%lu alive-rej=%d self-rej=%d mate-rej=%d far-rej=%d off-rej=%d cone-rej=%d candidates=%d fovPx=%.0f center=(%.0f,%.0f) eye=%.2f bone=%d adsEdges=%d trueSwaps=%d noSwaps=%d",
                     (unsigned long)players.count, rAlive, rSelf, rMate, rFar, rOff, rCone, rOK,
                     fovPx, screenCenter.x, screenCenter.y,
                     [reader camEyeY], co ? 1 : 0,

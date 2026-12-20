@@ -51,7 +51,10 @@
     _aimPitchSign = 0;   // 0 = tự dò, ±1 = ép cố định
     _aimManagedWrite = YES;   // aim qua API của game (FFAimCore)
     _aimSilent = NO;          // silent aim mặc định TẮT (bullet đi theo đầu, tâm không xoay)
-    _aimKillGameAssist = YES; // tắt aim assist body-lock của game
+    _aimKillGameAssist = NO;  // #219 — MẶC ĐỊNH GIỮ aim assist của game
+                              // (BanAimAssist=0, EAimAssist.AllOn): game
+                              // vẫn bắt tâm được khi bật aim bot; aimbot
+                              // tự bù lực kéo thân bằng closed loop.
     _aimOnAds = YES;          // #179 ngắm (ADS/scope) là aim luôn
     _aimHoldSecs = 0.15f;     // #179 cầu nối cho súng bán tự động
     
@@ -147,6 +150,15 @@
     if ([ud objectForKey:@"aimManagedWrite"]) _aimManagedWrite = [ud boolForKey:@"aimManagedWrite"];
     if ([ud objectForKey:@"aimSilent"]) _aimSilent = [ud boolForKey:@"aimSilent"];
     if ([ud objectForKey:@"aimKillGameAssist"]) _aimKillGameAssist = [ud boolForKey:@"aimKillGameAssist"];
+    // #219 — ONE-TIME MIGRATION: builds ≤218 defaulted this ON, so every
+    // existing save carries YES and would keep killing the game's aim
+    // assist after the update. Flip it to NO once (version-gated); after
+    // that the toggle persists normally like any other setting.
+    if ([ud integerForKey:@"cfgVer"] < 219) {
+        _aimKillGameAssist = NO;
+        [ud setBool:NO forKey:@"aimKillGameAssist"];
+        [ud setInteger:219 forKey:@"cfgVer"];
+    }
     if ([ud objectForKey:@"aimOnAds"]) _aimOnAds = [ud boolForKey:@"aimOnAds"];
     if ([ud objectForKey:@"aimHoldSecs"]) _aimHoldSecs = [ud floatForKey:@"aimHoldSecs"];
     

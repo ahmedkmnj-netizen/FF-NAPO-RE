@@ -59,20 +59,17 @@ static void ffac_quatFromYawPitch(float yawDeg, float pitchDeg, float q[4]) {
     q[3] = cy * cp;
 }
 
-void FFAimCoreAssistOff(uint64_t matchGame, uint64_t localPlayer, BOOL enable) {
-    if (!enable) {
-        if (sAssistOn) {
-            sAssistOn = 0;
-            snprintf(sStatus, sizeof(sStatus), "aimCore: game assist restored (not re-enabled)");
-        }
-        return;
-    }
+// Shared rate-limited write of BanAimAssist + EAimAssist mode.
+// state: 0 = cleared, 1 = assist KILLED (BanAimAssist=1, AllOff),
+//        2 = assist RESTORED (BanAimAssist=0, AllOn).
+static void ffac_assistWrite(uint64_t matchGame, uint64_t localPlayer,
+                             int state, int banVal, int modeVal) {
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     // Re-assert every 2 s: GameModeSetting is replaced on match start and
     // some modes reload it mid-round; SetEAimAssitMode can be re-applied
-    // by the game's own setting UI.
-    if (sAssistOn && sAssistPlayer == localPlayer && sAssistMatch == matchGame &&
-        now - sAssistAt < 2.0) return;
+    // by the game's own setting UI (and by a previous session's kill).
+    if (sAssistOn == state && sAssistPlayer == localPlayer &&
+        sAssistMatch == matchGame && now - sAssistAt < 2.0) return;
     sAssistAt = now;
     sAssistPlayer = localPlayer;
     sAssistMatch = matchGame;
@@ -85,21 +82,43 @@ void FFAimCoreAssistOff(uint64_t matchGame, uint64_t localPlayer, BOOL enable) {
                              to:&modeSetting size:8];
     if (!modeSetting) modeSetting = FFMgrCurrentGameModeSetting();
     if (modeSetting > 0x100000000ULL && modeSetting < 0x800000000ULL) {
-        uint8_t one = 1;
+        uint8_t v = (uint8_t)banVal;
         if ([[FFMemory shared] write:modeSetting + OFF_GMSET_BAN_AIMASSIST
-                                from:&one size:1]) wrote |= 1;
+                                from:&v size:1]) wrote |= 1;
     }
-    // 2) the player's own assist mode (AllOff = 2) — dump: EAimAssist
+    // 2) the player's own assist mode — EAimAssist (dump: 0 AllOn /
+    //    1 OffOnSighting / 2 AllOff), both through the game's own setter
+    //    (in-process bridge) and the raw field (external reader).
     if (localPlayer) {
-        if (FFMgrCallSetAimAssistMode(localPlayer, 2)) wrote |= 2;
-        int32_t allOff = 2;
+        if (FFMgrCallSetAimAssistMode(localPlayer, modeVal)) wrote |= 2;
+        int32_t mv = modeVal;
         if ([[FFMemory shared] write:localPlayer + OFF_PLAYER_AIMASSIST_MODE
-                                from:&allOff size:4]) wrote |= 4;
+                                from:&mv size:4]) wrote |= 4;
     }
-    sAssistOn = (wrote != 0);
+    sAssistOn = state;
     snprintf(sStatus, sizeof(sStatus),
-             "aimCore: assistOff=%d (mode setting 0x%llX, wrote=0x%X)",
-             sAssistOn, (unsigned long long)modeSetting, wrote);
+             "aimCore: assist state=%d (mode setting 0x%llX, wrote=0x%X)",
+             state, (unsigned long long)modeSetting, wrote);
+}
+
+void FFAimCoreAssistOff(uint64_t matchGame, uint64_t localPlayer, BOOL enable) {
+    if (!enable) {
+        if (sAssistOn) {
+            sAssistOn = 0;
+            snprintf(sStatus, sizeof(sStatus), "aimCore: game assist restored (not re-enabled)");
+        }
+        return;
+    }
+    // state 1 = KILL (BanAimAssist=1, EAimAssist.AllOff=2)
+    ffac_assistWrite(matchGame, localPlayer, 1, 1, 2);
+}
+
+void FFAimCoreAssistOn(uint64_t matchGame, uint64_t localPlayer) {
+    // #219 — state 2 = RESTORE (BanAimAssist=0, EAimAssist.AllOn=0).
+    // The game's own catch stays available while the aimbot steers; the
+    // closed screen loop compensates the assist's body pull every tick,
+    // so the assist holds the target without pinning the aim.
+    ffac_assistWrite(matchGame, localPlayer, 2, 0, 0);
 }
 
 BOOL FFAimCoreAimAt(uint64_t localPlayer, const float eye[3],

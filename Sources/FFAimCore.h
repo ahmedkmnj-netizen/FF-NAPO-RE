@@ -53,6 +53,18 @@ void FFAimCoreBeginMatch(void);   // clear latches (match change)
 // when the state already matches).
 void FFAimCoreAssistOff(uint64_t matchGame, uint64_t localPlayer, BOOL enable);
 
+// #219 — THE OPPOSITE, and the default: KEEP the game's aim assist.
+// The operator wants "game bắt tâm được khi bật aim bot" — Free Fire's
+// own assist stays live so the game can still catch a target while the
+// aimbot steers, and the aimbot must simply not be pinned by it (the
+// screen-space closed loop re-measures the live view every tick, so the
+// assist's body pull is compensated automatically and the residual is
+// driven onto the head). This call UNDOES a previous kill: clears
+// GameModeSetting.BanAimAssist and puts the player's mode back to
+// EAimAssist.AllOn (0). Rate-limited internally (2 s), mirrors
+// FFAimCoreAssistOff.
+void FFAimCoreAssistOn(uint64_t matchGame, uint64_t localPlayer);
+
 // Aim from `eye` toward `tgt`. Returns YES when a channel accepted the
 // write. `silent` = only while firing. `firing` = trigger state.
 // #178 — diagnostics: the exact rotation we last wrote, and the inverse of

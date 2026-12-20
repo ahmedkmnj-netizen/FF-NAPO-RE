@@ -4811,6 +4811,7 @@ typedef struct {
     FFVector3      off;            // measured head − feet (body frame)
     CFAbsoluteTime offAt;
     int            offOK;
+    int            offPose;        // #219: stance id when `off` was latched
     float          lastLagS;
     int            okN, missN, carryN;
     // #205 — the ONE head the aim and the ESP dot both use.
@@ -4869,6 +4870,21 @@ static FFHeadTrk *ffTrkFor(uint64_t e) {
     // tell a lagged head from a wrong one.
     int last = (s->head + FF_TRK_RING - 1) % FF_TRK_RING;
     if (s->n == 0 || now - s->at[last] > 0.002) {
+        // #219 — TELEPORT / RESPAWN GUARD (hand-off v35 rule): a body
+        // that jumps >25 m between two samples is a NEW life — the
+        // latched head offset belongs to the old one and must be dropped,
+        // or the aim keeps planting a corpse's stance height on the new
+        // body ("aim vào 1 vị trí cố định"). Within-match respawns and
+        // address reuse both show up exactly like this.
+        if (s->n > 0 && (now - s->at[last]) < 2.0) {
+            float tx = feet.x - s->feet[last].x;
+            float tz = feet.z - s->feet[last].z;
+            if (tx * tx + tz * tz > 25.0f * 25.0f) {
+                s->offOK = 0;
+                s->lastSrc = 0;
+                s->missN++;
+            }
+        }
         s->feet[s->head] = feet;
         s->at[s->head]   = now;
         s->head = (s->head + 1) % FF_TRK_RING;
@@ -4952,11 +4968,23 @@ static FFHeadTrk *ffTrkFor(uint64_t e) {
         }
         s->offOK = YES;
         s->offAt = now;
+        s->offPose = p.pose;         // #219: stance this offset belongs to
         s->lastLagS = accLag;
         s->okN++;
-    } else if (s->offOK && now - s->offAt < 3.00) {
-        s->carryN++;                 // a read dropped out; keep the body's
-                                     // OWN measured offset for 1.5 s
+    } else if (s->offOK && now - s->offAt < 15.00) {
+        // #219 — THE CALIBRATED OFFSET IS KEPT FOR 15 s, NOT 3 s.
+        // This is H2 from the hand-off: a measured (head − feet) offset
+        // is a property of THAT body (lean, build, stance), and the
+        // remote chains answer with garbage LATERALLY (lat 33–75 m) once
+        // the body is far — so without this latch every distant enemy
+        // fell through to `hSrc=table` (feet + a constant standing
+        // height) within 3 seconds, which is exactly "aim cứ aim ở vị
+        // trí đầu lúc địch đứng yên". The offset is re-attached to the
+        // feet read THIS tick, so x/z/y all follow the body at 60 Hz —
+        // running, strafing, jumping — while the latch only supplies the
+        // body-frame delta. Dropped on teleport (>25 m, guard above) and
+        // refreshed the moment any clean read comes back.
+        s->carryN++;
     } else {
         s->offOK = NO;
         s->missN++;
@@ -4969,8 +4997,17 @@ static FFHeadTrk *ffTrkFor(uint64_t e) {
         // fresh read: use the measured point verbatim
         h = (FFVector3){ feet.x + acc.x, feet.y + acc.y, feet.z + acc.z };
     } else {
-        // lagged read: the OFFSET is measured, the FEET are now
-        h = (FFVector3){ feet.x + s->off.x, feet.y + s->off.y, feet.z + s->off.z };
+        // lagged/carried read: the OFFSET is measured, the FEET are now.
+        // #219 — if the stance changed since the latch (stand → crouch /
+        // knocked while the chains were dead), the latched HEIGHT is the
+        // OLD stance's; the pose id is read live every tick, so take the
+        // height from the CURRENT stance and keep only the latched x/z
+        // (the lean). The aim then tracks the crouch instead of hovering
+        // at the standing head height.
+        float dyUse = s->off.y;
+        if (p.pose >= 0 && s->offPose >= 0 && p.pose != s->offPose)
+            dyUse = FFBoneHeadHeightForPose(p.pose);
+        h = (FFVector3){ feet.x + s->off.x, feet.y + dyUse, feet.z + s->off.z };
     }
     s->lastHead = h;
     s->lastAt   = now;
@@ -5022,7 +5059,11 @@ static uint64_t sAimLockAddr = 0;
         if (sTrk[i].ent != addr) continue;
         if (!sTrk[i].offOK) return NO;
         float a = (float)(CFAbsoluteTimeGetCurrent() - sTrk[i].offAt);
-        if (a < 0.f || a > 2.5f) return NO;
+        // #219 — matches the tracker's 15 s carry (was 2.5 s): a body
+        // whose chains only answer when it is close still gets its own
+        // measured head offset re-attached to the live feet while far,
+        // instead of dropping to the standing-height table.
+        if (a < 0.f || a > 15.0f) return NO;
         if (out) *out = sTrk[i].off;
         if (age) *age = a;
         return YES;
