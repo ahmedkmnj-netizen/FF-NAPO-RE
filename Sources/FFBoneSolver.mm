@@ -891,9 +891,20 @@ static uint64_t ffbs_native(uint64_t managedTr) {
 // seconds in total. Once latched: one chain walk per bone per frame.
 // ============================================================
 
-static const int kTrsPosCand[] = { 0x40, 0x38, 0x48, 0x50, 0x58, 0x60, 0x30, 0x90 };
-static const int kTrsRotCand[] = { 0x00, 0x30, 0x38, 0x40, 0x48, 0x50, 0x20, 0x60 };
-static const int kTrsParCand[] = { 0x28, 0x20, 0x30, 0x18, 0x38, 0x48, 0x50 };
+// #223 — the grid now also carries the layout ffbs_learnTRS actually
+// identifies on this build (pos=0xD0 identity-verified, rot=0xE0 or
+// the 0xDC stride-variant, parent=0x90 chain-verified). Before this
+// the sweep could never produce the real triple (pos lacked 0xD0,
+// rot stopped at 0x60, parent lacked 0x90), so `sw=done … n=0` was
+// guaranteed even after the compose fix — the grid now doubles as the
+// safety net when the learn's first-unit-quat scan picks a wrong
+// rotation (it did pick 0xDC in the build-220 session).
+static const int kTrsPosCand[] = { 0x40, 0x38, 0x48, 0x50, 0x58, 0x60, 0x30, 0x90,
+                                   0xD0 };
+static const int kTrsRotCand[] = { 0x00, 0x30, 0x38, 0x40, 0x48, 0x50, 0x20, 0x60,
+                                   0xE0, 0xDC };
+static const int kTrsParCand[] = { 0x28, 0x20, 0x30, 0x18, 0x38, 0x48, 0x50,
+                                   0x90 };
 #define FFTRS_NPOS ((int)(sizeof(kTrsPosCand) / sizeof(kTrsPosCand[0])))
 #define FFTRS_NROT ((int)(sizeof(kTrsRotCand) / sizeof(kTrsRotCand[0])))
 #define FFTRS_NPAR ((int)(sizeof(kTrsParCand) / sizeof(kTrsParCand[0])))
@@ -934,13 +945,23 @@ static BOOL ffbs_composeTRS(uint64_t boneNat, int posOff, int rotOff,
         if (![[FFMemory shared] read:chain[i] + (uint64_t)posOff to:lp size:12]) return NO;
         if (!isfinite(lp[0]) || !isfinite(lp[1]) || !isfinite(lp[2])) return NO;
         float mag = sqrtf(lp[0] * lp[0] + lp[1] * lp[1] + lp[2] * lp[2]);
-        if (mag > 40.f) return NO;
-        // The top node of a real chain is either the armature root (local
-        // position ≈ 0, the entity is placed by its own transform) or the
-        // avatar root, whose "local" position IS the world position we
-        // already have in `feet`. Adding that would double it, so the top
-        // node is used as the anchor and its own offset is skipped.
+        // ============================================================
+        // #223 — THE ANCHOR SKIP MUST COME BEFORE THE MAGNITUDE GUARD.
+        // The top node of a real chain is the avatar root, whose
+        // "local" position IS the world position we already have in
+        // `feet` (identity-verified by ffbs_learnTRS) — e.g.
+        // (24.8,8.4,68.6) = 73 m. With `mag > 40 → return NO` first,
+        // EVERY entity farther than 40 m from the map origin hard
+        // failed here, so neither the learned layout (the #221 F-A
+        // seed) nor any of the 448 grid combos could ever compose:
+        // the build-222 log shows `sw=done idx=448 n=0`,
+        // `node-only bone_Head` forever, and every lock on the fixed
+        // stance table `off=(0.00,1.34,0.00)`. Skip the anchor first;
+        // the guard then only protects the real bone links (a wild
+        // localPos there means a wrong-offset read).
+        // ============================================================
         if (i == n - 1 && mag > 5.f) continue;
+        if (mag > 40.f) return NO;
         if (rotOff) {
             float lq[4] = { 0, 0, 0, 1 };
             if (![[FFMemory shared] read:chain[i] + (uint64_t)rotOff to:lq size:16]) return NO;
@@ -1006,8 +1027,9 @@ static void ffbs_composeSweep(uint64_t node, uint64_t ent,
     // ============================================================
     if (sTrsPosOff && sTrsRotOff && sTrsParentOff) {
         float v[3] = { 0, 0, 0 };
-        if (ffbs_composeTRS(nat, sTrsPosOff, sTrsRotOff, sTrsParentOff,
-                            feet, v) && ffbs_headBandWide(v, feet)) {
+        BOOL faComp = ffbs_composeTRS(nat, sTrsPosOff, sTrsRotOff,
+                                      sTrsParentOff, feet, v);
+        if (faComp && ffbs_headBandWide(v, feet)) {
             sTrs.latched = 1;
             sTrs.posOff = sTrsPosOff;
             sTrs.rotOff = sTrsRotOff;
@@ -1021,6 +1043,28 @@ static void ffbs_composeSweep(uint64_t node, uint64_t ent,
                       sTrs.posOff, sTrs.rotOff, sTrs.parOff,
                       v[1] - feet[1]);
             return;
+        }
+        // #223 — one-shot visibility into WHY the learned layout did
+        // not latch: compose hard-fail (chain / q_unit / mag guard)
+        // vs composed-but-out-of-band. Without this the next log is
+        // again just `sw=done … n=0`.
+        static int sFaDiag = 0;
+        if (sFaDiag < 4) {
+            sFaDiag++;
+            if (faComp) {
+                float dyl = v[1] - feet[1];
+                float lat = sqrtf((v[0] - feet[0]) * (v[0] - feet[0]) +
+                                  (v[2] - feet[2]) * (v[2] - feet[2]));
+                FFDiagLog(@"bones: F-A band FAIL dy=%.2f lat=%.2f "
+                          @"(want dy 1.10-2.25, lat<=1.20) nat=0x%llX",
+                          dyl, lat, nat);
+            } else {
+                FFDiagLog(@"bones: F-A compose FAIL (chain/q_unit/mag) "
+                          @"nat=0x%llX feet=(%.1f,%.1f,%.1f) pos=0x%X "
+                          @"rot=0x%X par=0x%X",
+                          nat, feet[0], feet[1], feet[2],
+                          sTrsPosOff, sTrsRotOff, sTrsParentOff);
+            }
         }
     }
 

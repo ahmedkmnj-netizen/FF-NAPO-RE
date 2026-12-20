@@ -5255,7 +5255,22 @@ static uint64_t sAimLockAddr = 0;
             // Feed it to the per-pose table so the fallback stops being a
             // guess; a body that stops resolving keeps the height this
             // stance was really measured at, not 1.34/1.10/0.45.
-            FFBoneLearnHeadHeight(p.pose, dy);
+            // #223 — BUT ONLY WHEN IT STAYS IN THE POSE'S FAMILY. The
+            // build-222 log shows `boneMapDiag … pose=1 h=1.55`: three
+            // agreeing posePos phantoms (1.55, the same family the F-D
+            // latch gate rejects at 1.57–1.71) taught the LEARNED table
+            // itself, so even the stance-table fallback aimed 0.45 m
+            // over a crouching head. Mirror the family gate here —
+            // |dy − expected| ≤ 0.30, expected = learned-if-valid else
+            // the rigid constant — so only real measurements teach.
+            {
+                int lp2 = (p.pose >= 0) ? p.pose
+                                        : (p.knocked ? POSE_KNOCKDOWN
+                                                     : POSE_STANDING);
+                float eH2 = FFBoneHeadHeightForPose(lp2);
+                if (eH2 <= 0.2f || fabsf(dy - eH2) <= 0.30f)
+                    FFBoneLearnHeadHeight(p.pose, dy);
+            }
             // #220 — and feed the TRACKER LATCH with the same-tick pair:
             // this is the read that must start (and keep alive) the 15 s
             // carry, so a lock that lands a second later already has a
