@@ -916,56 +916,109 @@ static void ffbs_trsDecode(int idx, int *p, int *r, int *pa) {
     if (pa) *pa = kTrsParCand[idx % FFTRS_NPAR];
 }
 
+// #224 — why the last ffbs_composeTRS call returned NO (for the F-A diag).
+static const char *sCmpWhy = "never";
+static int sCmpN = 0;
+static int sCmpAnchor = -1;
+
 // Walk the chain and compose. `rotOff == 0` means "ignore rotations" — a
 // deliberate candidate: an avatar's bone offsets are dominated by the
 // vertical spine, so even an unrotated sum lands inside the head band, and
 // that keeps the resolver honest when the rotation slot cannot be read.
 static BOOL ffbs_composeTRS(uint64_t boneNat, int posOff, int rotOff,
                             int parOff, const float feet[3], float out[3]) {
-    if (!ffbs_ptr(boneNat) || !feet || !out || !posOff || !parOff) return NO;
+    if (!ffbs_ptr(boneNat) || !feet || !out || !posOff || !parOff) {
+        sCmpWhy = "entry"; return NO;
+    }
     uint64_t chain[28];
+    float   lps[28][3];
+    char    lpOk[28];
     int n = 0;
+    int anchor = -1;
     uint64_t cur = boneNat;
     for (int i = 0; i < 28; i++) {
         if (!ffbs_ptr(cur)) break;
-        chain[n++] = cur;
+        chain[n] = cur;
+        lpOk[n] = 0;
+        lps[n][0] = lps[n][1] = lps[n][2] = 0.f;
+        if ([[FFMemory shared] read:cur + (uint64_t)posOff to:lps[n] size:12])
+            lpOk[n] = 1;
+        n++;
+        // ============================================================
+        // #224 — ANCHOR-STOP WALK.
+        // learnTRS verified "the chain ends on the avatar root" on the
+        // LOCAL avatar — whose root has no scene parent. A REMOTE root
+        // can parent to a pool/manager node, so the walk CONTINUES past
+        // it into scene plumbing. The avatar root's "local" position IS
+        // the world position (identity-verified: (24.8,8.4,68.6) …),
+        // and with the walk running past it the old loop read that
+        // world-sized vector as a bone link → `mag > 40 → return NO`
+        // on every entity of this map — build-223
+        // `sw=done idx=720 n=0`, `node-only bone_Head`, table locks,
+        // with the CORRECT offsets (F-A) and all 720 grid combos dead
+        // at the same line. Stop the walk AT the world anchor
+        // (|lp − feet| ≤ 2 m — exact, rootWorld == feet — or |lp| > 40
+        // for a manager-relative root) and compose only the bones
+        // below it; everything above is scene plumbing whose offset
+        // `feet` already covers.
+        // ============================================================
+        if (lpOk[n - 1]) {
+            float dx = lps[n-1][0] - feet[0];
+            float dy = lps[n-1][1] - feet[1];
+            float dz = lps[n-1][2] - feet[2];
+            float dw = sqrtf(dx * dx + dy * dy + dz * dz);
+            float mg = sqrtf(lps[n-1][0] * lps[n-1][0] +
+                             lps[n-1][1] * lps[n-1][1] +
+                             lps[n-1][2] * lps[n-1][2]);
+            if (dw <= 2.0f || mg > 40.f) { anchor = n - 1; break; }
+        }
         uint64_t par = ffbs_r64(cur + (uint64_t)parOff);
         if (!ffbs_ptr(par) || par == cur) break;
         cur = par;
     }
-    if (n < 2) return NO;                     // a single node says nothing
+    sCmpN = n;
+    sCmpAnchor = anchor;
+    if (n < 2) { sCmpWhy = "n<2"; return NO; }   // a single node says nothing
     // A chain longer than ~20 links is not an avatar bone chain: the parent
     // offset is wrong and is reading some other pointer field.
-    if (n > 20) return NO;
+    if (n > 20) { sCmpWhy = "n>20"; return NO; }
 
     float pos[3] = { feet[0], feet[1], feet[2] };
     float rot[4] = { 0.f, 0.f, 0.f, 1.f };
-    for (int i = n - 1; i >= 0; i--) {
-        float lp[3] = { 0, 0, 0 };
-        if (![[FFMemory shared] read:chain[i] + (uint64_t)posOff to:lp size:12]) return NO;
-        if (!isfinite(lp[0]) || !isfinite(lp[1]) || !isfinite(lp[2])) return NO;
-        float mag = sqrtf(lp[0] * lp[0] + lp[1] * lp[1] + lp[2] * lp[2]);
-        // ============================================================
-        // #223 — THE ANCHOR SKIP MUST COME BEFORE THE MAGNITUDE GUARD.
-        // The top node of a real chain is the avatar root, whose
-        // "local" position IS the world position we already have in
-        // `feet` (identity-verified by ffbs_learnTRS) — e.g.
-        // (24.8,8.4,68.6) = 73 m. With `mag > 40 → return NO` first,
-        // EVERY entity farther than 40 m from the map origin hard
-        // failed here, so neither the learned layout (the #221 F-A
-        // seed) nor any of the 448 grid combos could ever compose:
-        // the build-222 log shows `sw=done idx=448 n=0`,
-        // `node-only bone_Head` forever, and every lock on the fixed
-        // stance table `off=(0.00,1.34,0.00)`. Skip the anchor first;
-        // the guard then only protects the real bone links (a wild
-        // localPos there means a wrong-offset read).
-        // ============================================================
-        if (i == n - 1 && mag > 5.f) continue;
-        if (mag > 40.f) return NO;
+    // #224 — start the rotation frame at the ANCHOR's own rotation (the
+    // avatar root's world facing). Its POSITION is skipped — `feet`
+    // already anchors it — but its rotation is the frame the bone
+    // localPoss below are expressed in. FFBoneComposeWorld has always
+    // applied rootQ; the old loop dropped the facing and composed any
+    // spine lean in the wrong frame.
+    if (anchor >= 0 && rotOff) {
+        float aq[4] = { 0, 0, 0, 1 };
+        if ([[FFMemory shared] read:chain[anchor] + (uint64_t)rotOff
+                                  to:aq size:16] && ffbs_q_unit(aq)) {
+            memcpy(rot, aq, sizeof(rot));
+        }
+    }
+    int start = (anchor >= 0) ? anchor - 1 : n - 1;
+    for (int i = start; i >= 0; i--) {
+        if (!lpOk[i]) { sCmpWhy = "lp-read"; return NO; }
+        float *lp = lps[i];
+        if (!isfinite(lp[0]) || !isfinite(lp[1]) || !isfinite(lp[2])) {
+            sCmpWhy = "finite"; return NO;
+        }
+        // below the anchor only bone-sized localPos vectors are real
+        if (fabsf(lp[0]) > 50.f || fabsf(lp[1]) > 50.f ||
+            fabsf(lp[2]) > 50.f) { sCmpWhy = "mag50"; return NO; }
         if (rotOff) {
             float lq[4] = { 0, 0, 0, 1 };
-            if (![[FFMemory shared] read:chain[i] + (uint64_t)rotOff to:lq size:16]) return NO;
-            if (!ffbs_q_unit(lq)) return NO;
+            if (![[FFMemory shared] read:chain[i] + (uint64_t)rotOff
+                                      to:lq size:16] || !ffbs_q_unit(lq)) {
+                // #224 — soften exactly like FFBoneComposeWorld: a
+                // non-unit read becomes identity and the BAND (the
+                // real oracle) judges the result, instead of one bad
+                // quat on one node killing every compose — the old
+                // `return NO` here was the second hard-fail mode.
+                lq[0] = lq[1] = lq[2] = 0.f; lq[3] = 1.f;
+            }
             float rl[3];
             ffbs_qrot(rot, lp, rl);
             pos[0] += rl[0]; pos[1] += rl[1]; pos[2] += rl[2];
@@ -976,6 +1029,7 @@ static BOOL ffbs_composeTRS(uint64_t boneNat, int posOff, int rotOff,
             pos[0] += lp[0]; pos[1] += lp[1]; pos[2] += lp[2];
         }
     }
+    sCmpWhy = "ok";
     out[0] = pos[0]; out[1] = pos[1]; out[2] = pos[2];
     return YES;
 }
@@ -1044,12 +1098,12 @@ static void ffbs_composeSweep(uint64_t node, uint64_t ent,
                       v[1] - feet[1]);
             return;
         }
-        // #223 — one-shot visibility into WHY the learned layout did
-        // not latch: compose hard-fail (chain / q_unit / mag guard)
-        // vs composed-but-out-of-band. Without this the next log is
-        // again just `sw=done … n=0`.
+        // #223/#224 — one-shot visibility into WHY the learned layout
+        // did not latch: compose hard-fail (with the exact reason from
+        // ffbs_composeTRS) vs composed-but-out-of-band. Without this
+        // the next log is again just `sw=done … n=0`.
         static int sFaDiag = 0;
-        if (sFaDiag < 4) {
+        if (sFaDiag < 8) {
             sFaDiag++;
             if (faComp) {
                 float dyl = v[1] - feet[1];
@@ -1059,10 +1113,11 @@ static void ffbs_composeSweep(uint64_t node, uint64_t ent,
                           @"(want dy 1.10-2.25, lat<=1.20) nat=0x%llX",
                           dyl, lat, nat);
             } else {
-                FFDiagLog(@"bones: F-A compose FAIL (chain/q_unit/mag) "
+                FFDiagLog(@"bones: F-A compose FAIL why=%s n=%d anchor=%d "
                           @"nat=0x%llX feet=(%.1f,%.1f,%.1f) pos=0x%X "
                           @"rot=0x%X par=0x%X",
-                          nat, feet[0], feet[1], feet[2],
+                          sCmpWhy, sCmpN, sCmpAnchor, nat,
+                          feet[0], feet[1], feet[2],
                           sTrsPosOff, sTrsRotOff, sTrsParentOff);
             }
         }
@@ -1089,11 +1144,15 @@ static void ffbs_composeSweep(uint64_t node, uint64_t ent,
     int tries = 0;
     while (tries < budget && sTrs.cursor < FFTRS_LEN) {
         int idx = sTrs.cursor++;
+        // #224 — count ATTEMPTS, not successes: with the compose
+        // rewrite a dead entity must not churn the whole grid
+        // (720 combos × ~30 reads) inside a single solve call — the
+        // build-223 perf spikes (17–30 ms) came from exactly that.
+        tries++;
         int p = 0, r = 0, pa = 0;
         ffbs_trsDecode(idx, &p, &r, &pa);
         float v[3] = { 0, 0, 0 };
         if (!ffbs_composeTRS(nat, p, r, pa, feet, v)) continue;
-        tries++;
         if (!ffbs_headBandWide(v, feet)) continue;
         BOOL dup = NO;
         for (int i = 0; i < sTrs.nCand; i++)
