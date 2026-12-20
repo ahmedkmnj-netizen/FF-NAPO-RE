@@ -128,6 +128,10 @@ float FFPlayerChestHeight(FFPlayer *p);
 // this build (`bone=0`, `k2=[…] h2=0x…` with every float 0). Exposed so the
 // aim can use the measurement that exists instead of the stance table.
 - (BOOL)ffPosePos:(uint64_t)entity feet:(FFVector3)feet out:(FFVector3 *)out;
+// #230 — live HEAD coordinate from the game's own hitbox colliders
+// (dump: Player CapsuleCollider @0xBD8 / List @0xC00 / JNHPMNJDKEN
+// @0xBB8+0xF18 bounds). Band-gated over the feet; NO = no measurement.
+- (BOOL)ffHitBoxHead:(uint64_t)entity feet:(FFVector3)feet out:(FFVector3 *)out;
 // #216 — the SAME chains, without the 0.45 m "head must sit on the body
 // column" filter. The 00:06 log shows why that filter has to have a second
 // path: `trùm quận 12` answered `+0x710 head=(1.82,9.73,78.15) dy=1.34`

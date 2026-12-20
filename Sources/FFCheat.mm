@@ -236,11 +236,30 @@ static CFAbsoluteTime sSteerAt = 0;
                 sAssistWatch = tAw;
                 if (FFAimCoreAssistState() == 3 &&
                     tAw - sSteerAt > 0.40 && lpF && lpF.address) {
-                    FFAimCoreAssistOn(matchNow, lpF.address);
-                    void (^hAw)(NSString *) =
-                        [[FFGameReader shared] logHandler];
-                    if (hAw) hAw(@"aim(229): assist restored (idle → AllOn, "
-                                 @"ban=0) — game's own catch is back");
+                    // #230 — HYSTERESIS. While a target is LOCKED the
+                    // steer pauses (measurement gaps, trigger lifts)
+                    // and restoring on every gap flipped the assist
+                    // on/off constantly — the flip itself shakes the
+                    // view ("cảm ứng can thiệp làm aim rung"). Restore
+                    // only when there is NO lock: one yield per lock,
+                    // one restore per release, not per gap.
+                    if ([[FFGameReader shared] ffAimLockAddr] != 0) {
+                        static CFAbsoluteTime sHeldAw = 0;
+                        if (tAw - sHeldAw > 4.0) {
+                            sHeldAw = tAw;
+                            void (^hAw2)(NSString *) =
+                                [[FFGameReader shared] logHandler];
+                            if (hAw2) hAw2(@"aim(230): assist held yielded "
+                                           @"(lock active, steer paused) — "
+                                           @"no flip, no shake");
+                        }
+                    } else {
+                        FFAimCoreAssistOn(matchNow, lpF.address);
+                        void (^hAw)(NSString *) =
+                            [[FFGameReader shared] logHandler];
+                        if (hAw) hAw(@"aim(230): assist restored (lock lost → "
+                                     @"AllOn, ban=0) — game's own catch is back");
+                    }
                 }
             }
         }
@@ -315,7 +334,13 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
         // `aimHead:` line, which sits above it, now prints the lead.
         static float sLeadLastA[3] = {0.f, 0.f, 0.f};
         static uint64_t sPrimeAddr = 0;   // #204: body whose head ring stays warm
-        static int sTrkSrc = 0;           // #207: 1 tracker, 2 pose chain, 3 table — persists across the 60 Hz refresh gate so the lock print never shows a phantom hSrc=none (#229)
+        static int sTrkSrc = 0;           // #230: 1 tracker, 2 refreshHeadFor (pose/dict/nodes/hitbox), 5 chain, 6 chainY, 8 held — reset to 0 at every refresh; 0 = no measured head = aim holds (no table, no seed)
+        // #230 — the aim's OWN last measured head. refreshFrame rewrites
+        // p.headPos with the stance TABLE on every failed scan cycle, so
+        // the grace window must hold THIS cache, not the object's field.
+        static FFVector3 sAmHead = {0.f, 0.f, 0.f};
+        static CFAbsoluteTime sAmAt = 0;
+        static uint64_t sAmEnt = 0;
         static int sVpMoved = 0, sVpStill = 0, sVpTurnN = 0;
         static float sVpTurnSum = 0.f;
         // #209 — closed-loop VIEW gain: how much of the commanded quaternion
@@ -337,7 +362,7 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                 sDeadLog = td;
                 void (^hd)(NSString *) = reader.logHandler;
                 if (hd) hd([NSString stringWithFormat:
-                    @"aim(229): local hp=%d — dead, aim gated", lp.hp]);
+                    @"aim(230): local hp=%d — dead, aim gated", lp.hp]);
             }
             return;
         }
@@ -507,6 +532,7 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
         // #150: per-gate rejection counters — the aimbot's "where is the
         // aim steered" answer lives in these. Logged ~1 Hz.
         int rAlive = 0, rSelf = 0, rMate = 0, rFar = 0, rOff = 0, rCone = 0, rOK = 0;
+        int rNoMeas = 0;   // #230: head older than 0.8 s — not lockable
 
         for (FFPlayer *p in players) {
             if (!p.alive) { rAlive++; continue; }
@@ -520,6 +546,19 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
             float wdz = p.worldPos.z - lp.headPos.z;
             float pDist = sqrtf(wdx * wdx + wdy * wdy + wdz * wdz);
             if (cfg.espMaxDistance > 0 && pDist > cfg.espMaxDistance) { rFar++; continue; }
+            // ============================================================
+            // #230 — MEASURED-ONLY CANDIDATES. The stance table and the
+            // stale seeded offset are gone: a candidate is only lockable
+            // while it has a TRUE head measurement (headMeasAt, stamped
+            // by the measured rungs in refreshHeadFor / the tracker)
+            // younger than 0.8 s. No measurement ⇒ no lock ⇒ no aim —
+            // the user's explicit rule ("lấy được toạ độ thì aim, không
+            // được thì thôi"), never a fixed-height guess.
+            // ============================================================
+            if (!(p.headMeasAt > 0) || (nowT - p.headMeasAt) > 0.80) {
+                rNoMeas++;
+                continue;
+            }
             // #155: project the REAL head target — knocked-aware (0.55 m
             // prone / 1.6 m standing) — so the cone gate, the quat and the
             // ESP box all agree on the same point. #152's 0.8 m box-center
@@ -681,7 +720,17 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                 if (best && q.address == best.address) continue;  // already polled
                 FFVector3 h2 = {0.f, 0.f, 0.f}, v2 = {0.f, 0.f, 0.f};
                 float lg2 = 0.f;
-                [reader ffHeadTrackTick:q outHead:&h2 outVel:&v2 outLagS:&lg2];
+                BOOL tk2 = [reader ffHeadTrackTick:q outHead:&h2 outVel:&v2 outLagS:&lg2];
+                if (tk2) {
+                    // #230: a real measurement — publish it on the object
+                    // too, so the pick's cone projects THIS head instead
+                    // of the scan-time table value that may still sit in
+                    // headPos when refreshHeadFor missed this cycle.
+                    q.headMeasAt = nowT;
+                    q.headPos    = h2;
+                    q.headHeight = h2.y - q.worldPos.y;
+                    q.headBoneOK = YES;
+                }
                 sSeedI = idx + 1;
                 break;
             }
@@ -757,11 +806,23 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                 {
                     FFVector3 th = {0.f, 0.f, 0.f}, tv = {0.f, 0.f, 0.f};
                     float tlag = 0.f;
-                    FFVector3 seedOff = {0.f, 0.f, 0.f};   // #211
-                    float seedAge = 0.f;
                     FFVector3 chainHead = {0.f, 0.f, 0.f}; // #215
                     FFVector3 looseHead = {0.f, 0.f, 0.f}; // #216
                     float looseLat = 0.f;
+                    // #230 — LADDER REWRITE: measured sources only.
+                    // The stance table (rung 3), the stale seeded offset
+                    // (rung 4) and the off-column loose synthesis are
+                    // DELETED — they are the "aim cố định vào đâu đó"
+                    // the user banned. Default every tick to "no head":
+                    // if no rung answers, the gate below holds the aim.
+                    // prevHead: refreshHeadFor's entry write puts the
+                    // TABLE into headPos before its own rungs run, so a
+                    // failed ladder must restore the last measured point
+                    // instead of leaking that table into the aim.
+                    FFVector3 prevHead = t.headPos, prevChest = t.chestPos;
+                    BOOL prevOK = t.headBoneOK;
+                    CFAbsoluteTime measBefore = t.headMeasAt;   // #230: rung-2 fresh-stamp test (double — a float cannot hold an absolute time)
+                    sTrkSrc = 0;
                     if ([reader ffHeadTrackTick:t outHead:&th outVel:&tv outLagS:&tlag]) {
                         t.headPos    = th;
                         t.headHeight = th.y - wp.y;
@@ -774,6 +835,8 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                         sTrkVel[0] = tv.x; sTrkVel[1] = tv.y; sTrkVel[2] = tv.z;
                         sTrkHave = YES; sTrkLag = tlag;
                         sTrkSrc = 1;
+                        t.headMeasAt = nowT;   // #230
+                        sAmHead = th; sAmAt = nowT; sAmEnt = t.address;
                         sPrimeAddr = t.address;
                     } else if ([reader ffPosePos:t.address feet:wp
                                               out:&chainHead] &&
@@ -805,13 +868,23 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                             wp.y + (chainHead.y - wp.y) * 0.72f,
                             wp.z + (chainHead.z - wp.z) * 0.72f };
                         sTrkSrc = 5;
+                        t.headMeasAt = nowT;   // #230
+                        sAmHead = chainHead; sAmAt = nowT; sAmEnt = t.address;
                     } else if ([reader ffPoseHeadLoose:t.address feet:wp
                                                     out:&looseHead lat:&looseLat] &&
                                // #223 — the phantom family: a loose dy of
                                // 1.99 on a crouch (expected ~1.10) aimed
                                // 0.9 m over the head. Reject → ladder
                                // continues to the bone chain / table.
-                               FFHeadHeightInFamily(looseHead.y - wp.y, t)) {
+                               FFHeadHeightInFamily(looseHead.y - wp.y, t) &&
+                               // #230 — ON-COLUMN ONLY: lat <= 0.45 m is
+                               // a real 3-D head over its own feet. The
+                               // old off-column branch SYNTHESISED x/z
+                               // from the feet column (a semi-fixed aim
+                               // point) — deleted; off-column now falls
+                               // through to the bone chain, and if that
+                               // answers too, to NO AIM.
+                               looseLat <= 0.45f) {
                         // ============================================================
                         // #216 — A LAGGED POSE STILL GIVES THE STANCE.
                         // 00:06 log, the locked body while it runs:
@@ -833,17 +906,23 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                         float dyL = looseHead.y - wp.y;
                         if (dyL < 0.25f) dyL = 0.25f;
                         if (dyL > 2.30f) dyL = 2.30f;
-                        if (looseLat <= 0.45f) {
-                            t.headPos = looseHead;          // on-column: real head
-                        } else {
-                            t.headPos = (FFVector3){wp.x, wp.y + dyL, wp.z};
-                        }
+                        // #230 — on-column only (gated above): a real
+                        // head point; the feet-column synthesis is gone.
+                        t.headPos = looseHead;
                         t.headHeight = dyL;
                         t.headBoneOK = YES;
+                        t.headMeasAt = nowT;   // #230
                         t.stanceDown = (dyL < 1.15f) ? YES : NO;
                         t.chestPos   = (FFVector3){wp.x, wp.y + dyL * 0.72f, wp.z};
-                        sTrkSrc = (looseLat <= 0.45f) ? 5 : 6;
-                    } else if ([reader refreshHeadFor:t] && t.headBoneOK) {
+                        sTrkSrc = 6;
+                        sAmHead = looseHead; sAmAt = nowT; sAmEnt = t.address;
+                    } else if ([reader refreshHeadFor:t] && t.headBoneOK &&
+                               // #230 — FRESHNESS: a TRUE rung must have
+                               // stamped headMeasAt DURING this call.
+                               // refreshHeadFor's #192 CARRY also returns
+                               // YES but never stamps, so an old bone-cache
+                               // point cannot pass as a measurement.
+                               t.headMeasAt > measBefore + 0.001) {
                         // ============================================================
                         // #206 — LEVEL 2: THE BODY'S OWN POSE CHAIN.
                         // `posePos` succeeds on ~35 % of ticks with
@@ -854,48 +933,70 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                         // still a MEASURED point, not a table row.
                         // ============================================================
                         sTrkSrc = 2;
-                    } else if ([reader ffHeadOffFor:t.address off:&seedOff ageS:&seedAge]) {
-                        // ============================================================
-                        // #211 — LEVEL 3: THIS BODY'S OWN MEASURED OFFSET,
-                        // taken from an earlier successful rig read (the
-                        // seeding sweep above), re-attached to the FRESH feet
-                        // that are read at 60 Hz every tick. This is the head
-                        // the body actually had, not a table row, and it moves
-                        // with the body because only the OFFSET is old.
-                        // ============================================================
-                        t.headPos    = (FFVector3){wp.x + seedOff.x,
-                                                   wp.y + seedOff.y,
-                                                   wp.z + seedOff.z};
-                        t.headHeight = seedOff.y;
+                        sAmHead = t.headPos; sAmAt = nowT; sAmEnt = t.address;
+                    } else if (sAmEnt == t.address && (nowT - sAmAt) < 0.45) {
+                        // #230 — HELD: no rung answered this tick, but the
+                        // aim's OWN measured point is younger than 0.45 s.
+                        // Hold THAT point — never the table that
+                        // refreshFrame may have just written into
+                        // headPos. This is what turns source flapping
+                        // into a steady hold instead of a twitch.
+                        t.headPos    = sAmHead;
+                        t.headHeight = sAmHead.y - wp.y;
                         t.headBoneOK = YES;
-                        t.stanceDown = (seedOff.y < 1.15f) ? YES : NO;
-                        t.chestPos   = (FFVector3){wp.x + seedOff.x * 0.72f,
-                                                   wp.y + seedOff.y * 0.72f,
-                                                   wp.z + seedOff.z * 0.72f};
-                        sTrkSrc = 4;
+                        t.chestPos   = (FFVector3){
+                            wp.x + (sAmHead.x - wp.x) * 0.72f,
+                            wp.y + (sAmHead.y - wp.y) * 0.72f,
+                            wp.z + (sAmHead.z - wp.z) * 0.72f};
+                        sTrkSrc = 8;
                     } else {
                         // ============================================================
-                        // #207 — LEVEL 4: THE STANCE TABLE, LABELLED.
-                        // #205 released the aim here ("never the table
-                        // height") and the 21:34 log shows what that costs:
-                        // almost every remote body reports
-                        //   posePos: MISS e=0x12B474000 why=1   (no pointer)
-                        // so `hSrc=none` fired for most locks and the aim
-                        // was released over and over — "aimbot lỗi nặng".
-                        // The rule "the aim point must be measured" is kept
-                        // wherever a measurement EXISTS (levels 1–3 win
-                        // every time). When the game exposes no chain at
-                        // all there is nothing to measure, and refusing to
-                        // aim is strictly worse than aiming at the stance
-                        // height — so the table is back, and it is now
-                        // visible in the log as `hSrc=table`.
+                        // #230 — NO MEASURED HEAD: NO AIM. The stance
+                        // table and the stale seeded offset are DELETED
+                        // (user rule: real coordinates only, otherwise
+                        // "thôi"). Restore the last point and leave
+                        // sTrkSrc=0: the aim gate below holds the camera
+                        // instead of steering at a fixed-height guess.
                         // ============================================================
-                        float hh = FFPlayerHeadHeight(t);
-                        t.headPos    = (FFVector3){wp.x, wp.y + hh, wp.z};
-                        t.chestPos   = (FFVector3){wp.x, wp.y + FFPlayerChestHeight(t), wp.z};
-                        t.headHeight = hh;
+                        t.headPos    = prevHead;
+                        t.chestPos   = prevChest;
+                        t.headBoneOK = prevOK;
+                        sTrkSrc = 0;
+                    }
+                }
+                // ============================================================
+                // #230 — HEAD JUMP GUARD (mirror of the feet guard above).
+                // A measured head that moves > 0.80 m in 80 ms is a bad
+                // read, not a sprint (6.5 m/s = 0.52 m per 80 ms): keep
+                // the previous point and count this tick as a miss so the
+                // aim point never teleports ("cà giật" on running targets).
+                // ============================================================
+                static uint64_t sHjEnt = 0;
+                static FFVector3 sHjPrev = {0.f, 0.f, 0.f};
+                static CFAbsoluteTime sHjAt = 0;
+                if (sTrkSrc > 0) {
+                    BOOL hjJump = NO;
+                    if (sHjEnt == t.address && (nowT - sHjAt) < 0.08f) {
+                        float jhx = t.headPos.x - sHjPrev.x;
+                        float jhy = t.headPos.y - sHjPrev.y;
+                        float jhz = t.headPos.z - sHjPrev.z;
+                        if (sqrtf(jhx * jhx + jhy * jhy + jhz * jhz) > 0.80f)
+                            hjJump = YES;
+                    }
+                    if (hjJump) {
+                        t.headPos    = sHjPrev;
                         t.headBoneOK = NO;
-                        sTrkSrc = 3;
+                        sTrkSrc = 0;
+                        sAmHead = sHjPrev;   // keep the cache on the last GOOD point
+                        static CFAbsoluteTime sHjLog = 0;
+                        if (nowT - sHjLog > 4.0) {
+                            sHjLog = nowT;
+                            void (^hj2)(NSString *) = reader.logHandler;
+                            if (hj2) hj2(@"aim(230): head jump >0.80m/80ms rejected "
+                                         @"(bad read, not motion) — holding last point");
+                        }
+                    } else {
+                        sHjPrev = t.headPos; sHjAt = nowT; sHjEnt = t.address;
                     }
                 }
             }
@@ -986,6 +1087,38 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                     1, trigAim]);
             }
             return;
+        }
+
+        // ============================================================
+        // #230 — MEASURED-OR-HOLD: THE AIM ONLY RUNS ON A REAL HEAD.
+        // sTrkSrc > 0 = THIS tick's ladder produced a measured point
+        // (1/2/5/6) or held the aim's OWN last measurement for less
+        // than 0.45 s (8). Otherwise: HOLD. No write, no steering, no
+        // table — "không lấy được toạ độ đầu thì thôi". The 0.45 s
+        // grace turns source flapping into a steady hold instead of
+        // an aim twitch.
+        // ============================================================
+        {
+            static CFAbsoluteTime sMeasOkAt = 0;
+            // sTrkSrc > 0 = a fresh measurement THIS tick (1/2/5/6) or
+            // the 0.45 s hold of the aim's own last measurement (8).
+            // best.headMeasAt is deliberately NOT consulted here:
+            // refreshFrame can leave a fresh stamp next to a
+            // table-rewritten headPos (its else-branch does not stamp,
+            // but a later failure does not clear an earlier stamp).
+            if (sTrkSrc > 0) sMeasOkAt = nowT;
+            if (nowT - sMeasOkAt > 0.45) {
+                static CFAbsoluteTime sNoMLog = 0;
+                if (nowT - sNoMLog > 1.5) {
+                    sNoMLog = nowT;
+                    void (^hnm)(NSString *) = reader.logHandler;
+                    if (hnm) hnm([NSString stringWithFormat:
+                        @"aim(230): NO measured head (hSrc=none meas-rej=%d) — "
+                        @"aim holds, nothing written (no fixed-height fallback)",
+                        rNoMeas]);
+                }
+                return;
+            }
         }
 
         // ============================================================
@@ -1649,7 +1782,7 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                     sPivotLog = nowT;
                     void (^hp2)(NSString *) = reader.logHandler;
                     if (hp2) hp2([NSString stringWithFormat:
-                        @"aim(229): camera %.1fm from local body for %.2fs "
+                        @"aim(230): camera %.1fm from local body for %.2fs "
                         @"(cam %.1f,%.1f,%.1f body %.1f,%.1f,%.1f camMoves=%d) "
                         @"— spectating / dead / bad camera read, aim gated",
                         dcb, (double)(nowT - sFarSince),
@@ -1668,7 +1801,7 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                     sPivotOkLog = nowT;
                     void (^hp3)(NSString *) = reader.logHandler;
                     if (hp3) hp3([NSString stringWithFormat:
-                        @"aimPivot(229): src=%s d=%.1fm (%.1f,%.1f,%.1f) "
+                        @"aimPivot(230): src=%s d=%.1fm (%.1f,%.1f,%.1f) "
                         @"body=%.1f,%.1f,%.1f bodyFrozen=%d",
                         pivotFromProj ? "proj" : "cam",
                         dcb, cx[0], cx[1], cx[2], bx, by, bz,
@@ -1741,10 +1874,13 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                 if (aw > 0) {
                     void (^hAs)(NSString *) = reader.logHandler;
                     if (hAs) hAs([NSString stringWithFormat:
-                        @"aim(229): assist YIELDS while steering (state=%d, "
+                        @"aim(230): assist YIELDS while steering (state=%d, "
                         @"ban=1, AllOff) — restored on release/lock loss", aw]);
                 }
-            } else {
+            } else if (![reader ffAimLockAddr]) {
+                // #230 — no screen/focal AND no lock: hand the catch
+                // back. With a lock we HOLD the yield (hysteresis, see
+                // the watchdog) — no mid-lock flip-flop, no shake.
                 FFAimCoreAssistOn(matchG, lp.address);
             }
             if (cfg.aimManagedWrite || cfg.aimSilent) {
@@ -1857,7 +1993,7 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                         float turnAvg = sVpTurnN ? (sVpTurnSum / (float)sVpTurnN) : 0.f;
                         void (^hVR)(NSString *) = reader.logHandler;
                         if (hVR) hVR([NSString stringWithFormat:
-                            @"aimView(229): viewErr=%.1fdeg (view vs the POINT) "
+                            @"aimView(230): viewErr=%.1fdeg (view vs the POINT) "
                             @"turn=%.2fdeg/tick kView=%.2f moved=%d still=%d of %d",
                             (double)dReal, (double)turnAvg, (double)sViewK,
                             sVpMoved, sVpStill, sVpTurnN]);
@@ -1958,7 +2094,7 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                 sFocLog = nowT;
                 void (^hf)(NSString *) = reader.logHandler;
                 if (hf) hf([NSString stringWithFormat:
-                    @"aimFoc(229): focK=%.2f pxErr=%.0fpx→%.1fdeg viewErr=%.1fdeg "
+                    @"aimFoc(230): focK=%.2f pxErr=%.0fpx→%.1fdeg viewErr=%.1fdeg "
                     @"(focal %.0f → %.0f)",
                     (double)sFocK, (double)pxErr, (double)angPxDeg,
                     (double)vErrDeg, (double)focalY, (double)focalUseY]);
@@ -2013,6 +2149,17 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                 fabsf(rbSkip[2] - q[2]) < 5e-3f &&
                 fabsf(rbSkip[3] - q[3]) < 5e-3f;
             if (!canSkip) sAimStuck = NO;
+        }
+        // #230 — CENTER HOLD: converged (< 2.5 px), still target (lead
+        // < 0.5 m/s) and the last write survived read-back → do NOT
+        // rewrite this tick. Re-writing a near-identical quat against a
+        // live camera every tick is the micro-dither at the center of
+        // the head ("cà giật"); the loop re-engages the moment recoil
+        // or the target's own motion re-opens the residual.
+        if (!canSkip && haveScreen && sAimStuck &&
+            errPx >= 0.f && errPx < 2.5f) {
+            float slx = sLeadLastA[0], sly = sLeadLastA[1], slz = sLeadLastA[2];
+            if (sqrtf(slx * slx + sly * sly + slz * slz) < 0.5f) canSkip = YES;
         }
         if (!canSkip) {
             if (![mem write:aimAddr from:q size:16]) {
@@ -2205,7 +2352,7 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
             BOOL st = sAimStuck;
             BOOL co = [reader camEyeBoneSource];
             h([NSString stringWithFormat:
-                @"aim(229) lock: %@ addr=0x%llX tgt=[%.1f,%.1f,%.1f] aimT=[%.1f,%.1f,%.1f] eye=[%.1f,%.1f,%.1f] headBest=[%.1f,%.1f,%.1f] scr=(%.0f,%.0f) dist=%.0fm err=%.1fdeg q=(%.3f,%.3f,%.3f,%.3f) ps=%d f=%d a=%d wrote=%d stuck=%d offScr=%d scoped=%d zoom=%.2f vpOK=%d stale=%d alive=%d self=%d mate=%d far=%d off=%d cone=%d tgtMate=%d tgtKn=%d tgtHeadH=%.2f hH=%.2f hOK=%d src=%@ path=%@ foc=%.0f lead=(%.1f,%.1f,%.1f) trk=%d tLag=%.2f hSrc=%s",
+                @"aim(230) lock: %@ addr=0x%llX tgt=[%.1f,%.1f,%.1f] aimT=[%.1f,%.1f,%.1f] eye=[%.1f,%.1f,%.1f] headBest=[%.1f,%.1f,%.1f] scr=(%.0f,%.0f) dist=%.0fm err=%.1fdeg q=(%.3f,%.3f,%.3f,%.3f) ps=%d f=%d a=%d wrote=%d stuck=%d offScr=%d scoped=%d zoom=%.2f vpOK=%d stale=%d alive=%d self=%d mate=%d far=%d off=%d cone=%d tgtMate=%d tgtKn=%d tgtHeadH=%.2f hH=%.2f hOK=%d src=%@ path=%@ foc=%.0f lead=(%.1f,%.1f,%.1f) trk=%d tLag=%.2f hSrc=%s",
                 targetName, best ? best.address : 0ULL,
                 best ? best.worldPos.x : 0.f, best ? best.worldPos.y : 0.f, best ? best.worldPos.z : 0.f,
                 tgt.x, tgt.y, tgt.z,
@@ -2231,18 +2378,23 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                 (double)focalY,
                 sLeadLastA[0], sLeadLastA[1], sLeadLastA[2],
                 sTrkHave ? 1 : 0, (double)sTrkLag,
+                // #230: 0 = no measured head (hold), 3/4 (table/seed)
+                // are deleted; the hitbox rung reports as "pose" through
+                // refreshHeadFor and shows its own `headBox HIT:` line.
+                (sTrkSrc == 0) ? "none" :
                 (sTrkSrc == 1) ? "track" :
-                ((sTrkSrc == 2) ? "pose" : ((sTrkSrc == 3) ? "table" :
-                 ((sTrkSrc == 4) ? "seed" :
+                ((sTrkSrc == 2) ? "pose" :
                  ((sTrkSrc == 5) ? "chain" :
-                  ((sTrkSrc == 6) ? "chainY" : [reader ffHeadSrcName])))))]);
+                  ((sTrkSrc == 6) ? "chainY" :
+                   ((sTrkSrc == 7) ? "box" :
+                    ((sTrkSrc == 8) ? "held" : [reader ffHeadSrcName])))))]);
             // #150: candidate-gate summary, once per 6 log ticks — the
             // single number that answers "why is the aim not locking".
             if (nowT - sCandLogAt > 6.0) {
                 sCandLogAt = nowT;
                 h([NSString stringWithFormat:
-                    @"aim(229) gates: players=%lu alive-rej=%d self-rej=%d mate-rej=%d far-rej=%d off-rej=%d cone-rej=%d candidates=%d fovPx=%.0f center=(%.0f,%.0f) eye=%.2f bone=%d adsEdges=%d trueSwaps=%d noSwaps=%d",
-                    (unsigned long)players.count, rAlive, rSelf, rMate, rFar, rOff, rCone, rOK,
+                    @"aim(230) gates: players=%lu alive-rej=%d self-rej=%d mate-rej=%d far-rej=%d meas-rej=%d off-rej=%d cone-rej=%d candidates=%d fovPx=%.0f center=(%.0f,%.0f) eye=%.2f bone=%d adsEdges=%d trueSwaps=%d noSwaps=%d",
+                    (unsigned long)players.count, rAlive, rSelf, rMate, rFar, rNoMeas, rOff, rCone, rOK,
                     fovPx, screenCenter.x, screenCenter.y,
                     [reader camEyeY], co ? 1 : 0,
                     [reader adsEdgesThisSession], [reader scopeSwapsThisSession],

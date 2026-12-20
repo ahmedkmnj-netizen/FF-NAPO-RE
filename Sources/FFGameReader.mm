@@ -5215,6 +5215,145 @@ static uint64_t sAimLockAddr = 0;
     return "none";
 }
 
+// ================================================================
+// #230 — HITBOX HEAD: the live coordinate the bone chains can't give.
+// ================================================================
+// dump.cs (class Player :1336190) collider field table:
+//   CapsuleCollider      BNEBOGAOHLN @0xBD8   (single capsule)
+//   List<CapsuleCollider>BMEAMHAFOJP @0xC00   (per-bone hitbox list)
+//   JNHPMNJDKEN          @0xBB8 / @0xF18      (wrapper: Collider @0x20,
+//       in-class Vector3 cluster @0x28/@0x34/@0x40/@0x4C, dump 1490124)
+// The bone dict answers with static bind pose on this build (#166-#173)
+// and the +0x710 pose chain drops out for remotes — but a shooter's
+// HITBOXES must be live: the engine refreshes their world AABBs from
+// the animated skeleton every physics step, so the world centre of the
+// head capsule IS the real head coordinate, in real time.
+// Every candidate is band-gated over the feet (dy 0.55-2.35, lat
+// <= 0.60 m, small extent on the capsule paths so the TORSO capsule
+// can never pass). Nothing passes ⇒ NO — #230 rule: no measurement,
+// no aim, never a stance-table height.
+- (BOOL)ffHitBoxHead:(uint64_t)entity feet:(FFVector3)feet out:(FFVector3 *)out {
+    if (!entity || !out) return NO;
+    FFMemory *mem = [FFMemory shared];
+
+    // Unity native Collider::mAabb (centre f3 + extent f3) — the
+    // engine-wide offset is latched once, on the first collider whose
+    // window reads like a real AABB standing over these feet.
+    static int sAabbOff = 0;
+    float bestDy = -999.f;
+    FFVector3 bestP = {0.f, 0.f, 0.f};
+    int bestSrc = 0;                    // 1 single, 2 list, 3 @0xBB8, 4 @0xF18
+    float bestExtY = 0.f, bestLat = 0.f;
+    float rawDy[4] = {999.f, 999.f, 999.f, 999.f};
+    int rawN = 0;
+
+    uint64_t cands[10]; int cn = 0;
+    uint64_t m1 = 0;
+    if ([mem read:entity + OFF_PLAYER_HITBOX_SINGLE to:&m1 size:8] &&
+        m1 > 0x100000000ULL && m1 < 0x800000000ULL) cands[cn++] = m1;
+    uint64_t lst = 0;
+    if ([mem read:entity + OFF_PLAYER_HITBOX_LIST to:&lst size:8] &&
+        lst > 0x100000000ULL && lst < 0x800000000ULL) {
+        // List layout: _items@0x10, _size@0x18 (same as the entity list);
+        // IL2CPP array data starts at +0x20 of the array object.
+        uint64_t items = 0; int32_t sz = 0;
+        if ([mem read:lst + 0x10 to:&items size:8] &&
+            [mem read:lst + 0x18 to:&sz size:4] &&
+            items > 0x100000000ULL && items < 0x800000000ULL &&
+            sz > 0 && sz <= 32) {
+            for (int i = 0; i < sz && cn < 8; i++) {
+                uint64_t e = 0;
+                if ([mem read:items + 0x20 + (uint64_t)i * 8 to:&e size:8] &&
+                    e > 0x100000000ULL && e < 0x800000000ULL)
+                    cands[cn++] = e;
+            }
+        }
+    }
+    for (int ci = 0; ci < cn; ci++) {
+        uint64_t nat = 0;
+        if (![mem read:cands[ci] + OFF_MANAGED_CACHED_PTR to:&nat size:8]) continue;
+        if (nat < 0x100000000ULL || nat > 0x800000000ULL) continue;
+        if (!sAabbOff) {
+            for (int off = 0x18; off <= 0x150; off += 4) {
+                float cf[6];
+                if (![mem read:nat + (uint64_t)off to:cf size:24]) continue;
+                BOOL fin = YES;
+                for (int f = 0; f < 6; f++) if (!isfinite(cf[f])) { fin = NO; break; }
+                if (!fin) continue;
+                // extent = positive, body-sized (a collider AABB, not junk)
+                if (cf[3] <= 0.02f || cf[4] <= 0.02f || cf[5] <= 0.02f) continue;
+                if (cf[3] > 1.5f || cf[4] > 1.5f || cf[5] > 1.5f) continue;
+                float cdy = cf[1] - feet.y;
+                float clat = sqrtf((cf[0] - feet.x) * (cf[0] - feet.x) +
+                                   (cf[2] - feet.z) * (cf[2] - feet.z));
+                if (cdy < 0.20f || cdy > 2.60f || clat > 1.0f) continue;
+                sAabbOff = off;
+                [self log:[NSString stringWithFormat:
+                    @"headBox: Aabb latched at native+0x%X (dy=%.2f extY=%.2f)",
+                    off, cdy, cf[4]]];
+                break;
+            }
+            if (!sAabbOff) continue;
+        }
+        float cf[6];
+        if (![mem read:nat + (uint64_t)sAabbOff to:cf size:24]) continue;
+        float dy = cf[1] - feet.y;
+        float lat = sqrtf((cf[0] - feet.x) * (cf[0] - feet.x) +
+                          (cf[2] - feet.z) * (cf[2] - feet.z));
+        if (rawN < 4) rawDy[rawN++] = dy;
+        if (dy < 0.55f || dy > 2.35f) continue;    // head band (knock→stand)
+        if (lat > 0.60f) continue;                 // own body's column
+        if (cf[4] > 0.55f || cf[3] > 0.45f || cf[5] > 0.45f) continue;  // small capsule, not torso
+        if (dy > bestDy) {                          // head = highest small capsule
+            bestDy = dy; bestLat = lat; bestExtY = cf[4];
+            bestP = (FFVector3){cf[0], cf[1], cf[2]};
+            bestSrc = (ci == 0) ? 1 : 2;
+        }
+    }
+    // Direct in-class Vector3s of the JNHPMNJDKEN wrappers — only when
+    // no capsule already answered (tighter dy band: unknown semantics).
+    for (int k = 0; k < 2 && bestSrc == 0; k++) {
+        uint64_t jo = 0;
+        uint64_t joff = k ? OFF_PLAYER_COLLIDER_B : OFF_PLAYER_COLLIDER_A;
+        if (![mem read:entity + joff to:&jo size:8]) continue;
+        if (jo < 0x100000000ULL || jo > 0x800000000ULL) continue;
+        static const uint32_t vo[4] = {OFF_JNH_V0, OFF_JNH_V1, OFF_JNH_V2, OFF_JNH_V3};
+        for (int v = 0; v < 4; v++) {
+            float w[3];
+            if (![mem read:jo + vo[v] to:w size:12]) continue;
+            if (!(isfinite(w[0]) && isfinite(w[1]) && isfinite(w[2]))) continue;
+            if (w[0] == 0.f && w[1] == 0.f && w[2] == 0.f) continue;
+            float dy = w[1] - feet.y;
+            float lat = sqrtf((w[0] - feet.x) * (w[0] - feet.x) +
+                              (w[2] - feet.z) * (w[2] - feet.z));
+            if (rawN < 4) rawDy[rawN++] = dy;
+            if (dy < 1.00f || dy > 2.30f || lat > 0.55f) continue;
+            if (dy > bestDy) {
+                bestDy = dy; bestLat = lat; bestExtY = 0.f;
+                bestP = (FFVector3){w[0], w[1], w[2]};
+                bestSrc = 3 + k;
+            }
+        }
+    }
+    {   // one line per 10 s — the evidence for/against this source
+        static CFAbsoluteTime sHbLogAt = 0;
+        CFAbsoluteTime tHb = CFAbsoluteTimeGetCurrent();
+        if (tHb - sHbLogAt > 10.0) {
+            sHbLogAt = tHb;
+            void (^hb)(NSString *) = self.logHandler;
+            if (hb) hb([NSString stringWithFormat:
+                @"headBox: e=0x%llX feet=(%.1f,%.1f,%.1f) cands=%d aabb=+0x%X "
+                @"dy=[%.2f %.2f %.2f %.2f] → src=%d dy=%.2f lat=%.2f extY=%.2f",
+                (unsigned long long)entity, feet.x, feet.y, feet.z, cn, sAabbOff,
+                (double)rawDy[0], (double)rawDy[1], (double)rawDy[2], (double)rawDy[3],
+                bestSrc, (double)bestDy, (double)bestLat, (double)bestExtY]);
+        }
+    }
+    if (bestSrc == 0) return NO;
+    *out = bestP;
+    return YES;
+}
+
 - (BOOL)refreshHeadFor:(FFPlayer *)p {
     if (!p || !p.address) return NO;
     FFVector3 wp = p.worldPos;
@@ -5248,6 +5387,7 @@ static uint64_t sAimLockAddr = 0;
             p.headPos    = pp;
             p.headHeight = dy;
             p.headBoneOK = YES;
+            p.headMeasAt = CFAbsoluteTimeGetCurrent();   // #230: true measurement
             // chest on the same lean axis, 72 % of the way up
             p.chestPos = (FFVector3){ wp.x + (pp.x - wp.x) * 0.72f,
                                       wp.y + dy * 0.72f,
@@ -5353,6 +5493,7 @@ static uint64_t sAimLockAddr = 0;
                 p.headPos     = (FFVector3){ bh.head[0], bh.head[1], bh.head[2] };
                 p.headHeight  = dy;
                 p.headBoneOK  = YES;
+                p.headMeasAt  = CFAbsoluteTimeGetCurrent();   // #230
                 p.headNode    = bh.headNode;
                 // #220 — the animated skull is the best measurement there
                 // is: hand it to the latch too (same rules as posePos).
@@ -5415,6 +5556,7 @@ static uint64_t sAimLockAddr = 0;
                 p.headPos = bp;
                 p.headHeight = bp.y - wp.y;
                 p.headBoneOK = YES;
+                p.headMeasAt = CFAbsoluteTimeGetCurrent();   // #230
                 // #220 — a resolved head node position is measured: feed
                 // the latch so the carry survives even when the pose
                 // chains go stale (the pooled-buffer case).
@@ -5478,6 +5620,7 @@ static uint64_t sAimLockAddr = 0;
                     p.chestPos   = (FFVector3){wp.x, wp.y + (hp2.y - wp.y) * 0.72f, wp.z};
                     p.headHeight = hp2.y - wp.y;
                     p.headBoneOK = YES;
+                    p.headMeasAt = CFAbsoluteTimeGetCurrent();   // #230
                     {
                         FFBoneCache bc = p.bones;
                         bc.pos[0] = p.headPos;
@@ -5503,6 +5646,7 @@ static uint64_t sAimLockAddr = 0;
             p.chestPos   = uc;
             p.headHeight = uh.y - wp.y;
             p.headBoneOK = YES;
+            p.headMeasAt = CFAbsoluteTimeGetCurrent();   // #230
             {
                 FFBoneCache bc = p.bones;
                 bc.pos[0] = uh;
@@ -5529,6 +5673,7 @@ static uint64_t sAimLockAddr = 0;
             p.chestPos  = nc;
             p.headHeight = nh.y - wp.y;
             p.headBoneOK = YES;
+            p.headMeasAt = CFAbsoluteTimeGetCurrent();   // #230
             {
                 FFBoneCache bc = p.bones;
                 bc.pos[0] = nh;
@@ -5551,6 +5696,56 @@ static uint64_t sAimLockAddr = 0;
                     (unsigned long long)p.address, slots, hhR, p.stanceDown ? 1 : 0]];
             }
             return YES;
+        }
+    }
+
+    // ================================================================
+    // #230 — HITBOX RUNG: last measured source before the carry.
+    // The game's own collider centre (ffHitBoxHead:) — live for BOTH
+    // local and remote bodies, because hitboxes follow the animation.
+    // Band-gated inside; on success it is a TRUE measurement and gets
+    // the same stamps as every rung above.
+    // ================================================================
+    {
+        FFVector3 hb;
+        if ([self ffHitBoxHead:p.address feet:wp out:&hb]) {
+            float dy = hb.y - wp.y;
+            float dx = hb.x - wp.x, dz = hb.z - wp.z;
+            if (dy > 0.55f && dy < 2.35f &&
+                (dx * dx + dz * dz) < 0.60f * 0.60f) {
+                p.headPos    = hb;
+                p.headHeight = dy;
+                p.headBoneOK = YES;
+                p.headMeasAt = CFAbsoluteTimeGetCurrent();   // #230
+                p.chestPos   = (FFVector3){ wp.x + dx * 0.72f,
+                                            wp.y + dy * 0.72f,
+                                            wp.z + dz * 0.72f };
+                // collider CENTRE sits ~0.2 m above the old head point:
+                // split stand (~1.55) / crouch (~1.15) at 1.35.
+                p.stanceDown = (dy < 1.35f) ? YES : NO;
+                [self ffHeadObserve:p.address head:hb feet:wp pose:p.pose];
+                {
+                    FFBoneCache bc = p.bones;
+                    bc.pos[0] = p.headPos;
+                    bc.pos[1] = p.chestPos;
+                    bc.ok[0]  = 1;
+                    bc.ok[1]  = 1;
+                    bc.ref    = wp;
+                    p.bones   = bc;
+                }
+                static uint64_t sHbEnt = 0;
+                static CFAbsoluteTime sHbAt = 0;
+                CFAbsoluteTime tHb2 = CFAbsoluteTimeGetCurrent();
+                if (sHbEnt != p.address || (tHb2 - sHbAt) > 15.0) {
+                    sHbEnt = p.address; sHbAt = tHb2;
+                    void (^hbx)(NSString *) = self.logHandler;
+                    if (hbx) hbx([NSString stringWithFormat:
+                        @"headBox HIT: %@ dy=%.2f lat=%.2f head=(%.2f,%.2f,%.2f)",
+                        p.name.length ? p.name : @"?", dy,
+                        sqrtf(dx * dx + dz * dz), hb.x, hb.y, hb.z]);
+                }
+                return YES;
+            }
         }
     }
 

@@ -55,6 +55,9 @@ typedef struct {
 @property (nonatomic, assign) uint64_t headTr;     // its managed Transform*
 @property (nonatomic, assign) uint64_t chestNode;  // ITransformNode* chest/spine
 @property (nonatomic, assign) BOOL     headBoneOK; // headPos came from the live bone
+// #230 — when the head was last MEASURED (a true reading, not the
+// stance table): pick/aim only use a head younger than this.0 = never.
+@property (nonatomic, assign) CFAbsoluteTime headMeasAt;
 @property (nonatomic, assign) int      pose;       // JKLBHBEFFAI physx pose (-1 unknown)
 @property (nonatomic, assign) BOOL     stanceDown; // crouch / creep / sit / knockdown
 @property (nonatomic, assign) BOOL     charDead;   // authoritative death (roster OR hp OR pose)

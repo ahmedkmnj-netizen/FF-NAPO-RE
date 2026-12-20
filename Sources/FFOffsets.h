@@ -356,6 +356,22 @@
 // --- Player: aim assist (dump 1336528 / 1336537) ------------------------
 #define OFF_PLAYER_AIMASSIST            0x6B8   // PAANDJMBFPK m_AimAssist (interface)
 #define OFF_PLAYER_AIMASSIST_MODE       0x6E0   // EAimAssist AEMKEONCNGA (0=AllOn 1=OffOnSighting 2=AllOff)
+
+// --- #230 — HITBOX HEAD SOURCE (dump.cs Player fields @1336190) ---------
+// The bone dict / pose chains cannot give a live head on this build
+// (#166-#173: non-root skeleton entries are static bind pose), but a
+// shooter's HITBOXES must be live — the engine refreshes their world
+// AABBs from the animated skeleton every physics step. These are the
+// dump's own collider fields on Player:
+#define OFF_PLAYER_HITBOX_SINGLE       0xBD8   // CapsuleCollider BNEBOGAOHLN @0xBD8
+#define OFF_PLAYER_HITBOX_LIST         0xC00   // List<CapsuleCollider> BMEAMHAFOJP @0xC00
+#define OFF_PLAYER_COLLIDER_A          0xBB8   // JNHPMNJDKEN NKMDDEENOEG (bounds wrapper)
+#define OFF_PLAYER_COLLIDER_B          0xF18   // JNHPMNJDKEN (second wrapper)
+// JNHPMNJDKEN (dump 1490124) in-class Vector3 cluster, 12 B apart:
+#define OFF_JNH_V0                     0x28    // IOOEGEGOKKM
+#define OFF_JNH_V1                     0x34    // FNGPECCEDNC
+#define OFF_JNH_V2                     0x40    // DMHAABEHJFF
+#define OFF_JNH_V3                     0x4C    // DBLKHBPJNBJ
 #define EAIMASSIST_ALL_ON               0
 #define EAIMASSIST_OFF_ON_SIGHTING      1
 #define EAIMASSIST_ALL_OFF              2
