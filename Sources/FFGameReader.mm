@@ -4459,9 +4459,13 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
         _boneDictMisses++;
         // 2026-12-18: this fired on every refresh (hundreds of lines per
         // second, burying every other diagnostic). One line / 10 s.
+        // #228: dropped the `_boneDictMisses == 1` fast-path — with
+        // entities interleaving (one finds its head, the next misses)
+        // the counter reset to 1 constantly and defeated the 10 s gate
+        // (build-227 printed this line every second). Strict 10 s now.
         static CFAbsoluteTime sMissLogAt = 0;
         CFAbsoluteTime tMiss = CFAbsoluteTimeGetCurrent();
-        if (_boneDictMisses == 1 || tMiss - sMissLogAt > 10.0) {
+        if (tMiss - sMissLogAt > 10.0) {
             sMissLogAt = tMiss;
             [self log:[NSString stringWithFormat:
                 @"bones: no head node @0x%llX (dict=%d) — using pose fallback %.2fm (poses ok %d/%d)",
@@ -8430,9 +8434,22 @@ NSString *FFRosterKeyDiag(uint64_t addr) {   // #120 one-shot key compare
     // ============================================================
     FFConfig *cfg = [FFConfig shared];
     NSMutableArray<FFPlayer *> *final = [NSMutableArray array];
-    int skipDead = 0, skipName = 0, skipPos = 0, skipDist = 0;
+    int skipDead = 0, skipName = 0, skipPos = 0, skipDist = 0, skipJunk = 0;
     static int samples = 0;   // skip-reason budget per 3 s stats window
     for (FFPlayer *p in players) {
+        // #228 — junk guard: an object with NO hp pool at all
+        // (maxHp<=0 && hp<=0) is NOT a player. The build-227 log had
+        // `name=HTTP/1.1 200 OK max=0` (a network buffer read through
+        // the name offset) flowing through head resolution EVERY tick
+        // and driving `bones: no head node (dict=0)` spam + an inflated
+        // players=15 roster. Real players always carry max=200 after
+        // the hp pass has seen them (corpse lines read hp=200/max=200),
+        // so this only drops never-hp'd junk — a real entity re-appears
+        // the moment a genuine hp read succeeds.
+        if (p.maxHp <= 0 && p.hp <= 0) {
+            skipJunk++;
+            continue;
+        }
         // #155: dead players are NOT dropped from the list — they are
         // drawn with an EMPTY HP bar and a dimmed box (the reported
         // "half bar" bug was the survival PRI reset to 100/200 on death;
@@ -8618,9 +8635,9 @@ NSString *FFRosterKeyDiag(uint64_t addr) {   // #120 one-shot key compare
         int mateN = 0;
         for (FFPlayer *mp in final) if (mp.isTeammate) mateN++;
         NSString *sl = [NSString stringWithFormat:
-            @"→ %lu alive+named / %lu entities (dead=%d name=%d pos=%d dist=%d w=%d mate=%d) | off=0x%X calib=%d%@ | d128=%d d130=%d d140=%d d148=%d d150=%d C8=%d",
+            @"→ %lu alive+named / %lu entities (dead=%d name=%d pos=%d dist=%d w=%d mate=%d junk=%d) | off=0x%X calib=%d%@ | d128=%d d130=%d d140=%d d148=%d d150=%d C8=%d",
             (unsigned long)final.count, (unsigned long)players.count,
-            skipDead, skipName, skipPos, skipDist, worldAcc, mateN,
+            skipDead, skipName, skipPos, skipDist, worldAcc, mateN, skipJunk,
             _posOffset, _camCalibrated, hpWatch,
             dcnt[0], dcnt[1], dcnt[2], dcnt[3], dcnt[4], c8cnt];
         if (!sLastStatsLine || ![sLastStatsLine isEqualToString:sl]) {

@@ -932,6 +932,17 @@ static float sCmpLpTop[3] = { 0.f, 0.f, 0.f };
 // paste window started (twice in a row), so the state must ride the
 // line that always prints.
 static char sFaState[64] = "never";
+// #228 — PIVOT: the build-227 raw dump proved the native chain carries
+// no live bone data (chain[0]+0xC0..0xFC = pointer soup / NaN where
+// localPos/rot/scale should be, while the root of the SAME class reads
+// a live world vector) and the matrix learn found no offset (m=0,
+// mt=(0,0,0) always). After 50 consecutive band-fails with dy<0.1 the
+// native thread CLOSES: composeSweep returns immediately and the aim
+// runs on pose/track/chainY/table only — which is what every
+// build-225..227 lock line already shows working (err 0-2°,
+// pose-aware heights, trk=1 fresh 80%+).
+static int sFaClosed = 0;
+static int sFaZeroN = 0;   // consecutive band-fails with |dy|<0.1
 // #226 — skip accounting for the compose walk + top-node dw/ok so the
 // detail line can prove WHY an anchor did or did not fire (the build-225
 // log showed a=-1 next to lpTop≈feet, which is unexplainable without
@@ -1142,6 +1153,11 @@ static BOOL ffbs_trsPos(uint64_t node, const float feet[3], float out[3]) {
 static void ffbs_composeSweep(uint64_t node, uint64_t ent,
                               const float feet[3], int budget) {
     if (sTrs.latched || !ent || !budget) return;
+    // #228 — the native thread is CLOSED (see sFaClosed): no live
+    // localPos/matrix exists to compose from — returning here turns
+    // the whole native rung (F-A + candidates + grid) into a no-op
+    // and hands the head to the pose/track/chainY/table ladder.
+    if (sFaClosed) return;
     uint64_t nat = ffbs_nodeNative(node);
     if (!nat) return;
 
@@ -1265,6 +1281,30 @@ static void ffbs_composeSweep(uint64_t node, uint64_t ent,
         float dyl = v[1] - feet[1];
         float lat = sqrtf((v[0] - feet[0]) * (v[0] - feet[0]) +
                           (v[2] - feet[2]) * (v[2] - feet[2]));
+        // #228 — PIVOT: dy<0.1 on a band-fail = the compose lands ON
+        // THE FEET (no head height exists anywhere in the walk) — the
+        // exact signature of a compose built from dead/stale localPos.
+        // lat is deliberately NOT part of the test (the log had
+        // lat=0.46 with dy=0 — horizontal-only junk still means no
+        // head height). 50 consecutive such band-fails (any entity)
+        // = the native thread has no data worth retrying: CLOSE it
+        // (see sFaClosed) and let the aim ladder run on pose/track/
+        // chainY/table only. A single dy>0.1 result (real height data
+        // anywhere) resets the counter and keeps the thread alive.
+        if (faComp && fabsf(dyl) < 0.10f) {
+            if (++sFaZeroN >= 50 && !sFaClosed) {
+                sFaClosed = 1;
+                snprintf(sFaState, sizeof(sFaState),
+                         "closed dy<0.1 x%d", sFaZeroN);
+                FFDiagLog(@"bones: native compose CLOSED after %d band "
+                          @"fails with dy<0.1 — raw dump showed dead "
+                          @"localPos + no matrix offset; aim = pose/"
+                          @"track/table only from here", sFaZeroN);
+                return;
+            }
+        } else if (faComp) {
+            sFaZeroN = 0;   // real height data — thread stays open
+        }
         if (faComp) {
             if (sCmpSkip > 0)
                 snprintf(sFaState, sizeof(sFaState),
