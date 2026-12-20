@@ -7096,6 +7096,22 @@ static uint64_t sRosterScene = 0;
     if (!buf) return 0;
     uint64_t found = 0;
     int hitCount = 0, nsMatch = 0, imageOk = 0;
+    uint64_t fwdFirstHit = 0;   // #222: first name-needle hit (failure diag)
+    int revHits = 0;
+    // ============================================================
+    // #222 — PHASE 1: needle = the class NAME string address. The old
+    // check required the namespace pointer at hit+8 to EQUAL
+    // nsStrAddr BY ADDRESS. The build-221 session logged
+    //   `classScan UIBaseScene/GCommon → 0x0 (tdef=39334) hits=1 ns=0`
+    // — a hit whose namespace lives at a DIFFERENT #Strings occurrence
+    // of the same "GCommon" text. Duplicate strings in the heap are
+    // exactly the #117/#147 failure class; when the address differs,
+    // verify the CONTENT: same text = same namespace. One hit with a
+    // name="UIBaseScene" + ns="GCommon" pair IS the class registration.
+    // (readFireState returning NO at the klass gate kills trigFire AND
+    // trigAim → engage=false every tick → the aimbot is dead the whole
+    // match — "aim bot ko có tác dụng" — so this gate is critical.)
+    // ============================================================
     for (int r = 0; r < 4 && !found; r++) {
         uint64_t scanStart = ranges[r][0], scanEnd = ranges[r][1];
         uint64_t chunkNo = 0;
@@ -7113,13 +7129,27 @@ static uint64_t sRosterScene = 0;
                 if (!hit) break;
                 hitCount++;
                 uint64_t hitAddr = addr + (uint64_t)(hit - buf);
+                if (!fwdFirstHit) fwdFirstHit = hitAddr;
+                uint64_t ns = 0;
+                BOOL nsOK = NO;
+                if ([mem read:hitAddr + 8 to:&ns size:8]) {
+                    if (ns == nsStrAddr) {
+                        nsOK = YES;
+                    } else if (ns >= 0x100000000ULL &&
+                               ns < 0x800000000ULL) {
+                        char nsb[64] = {0};
+                        size_t xl = strlen(cns);
+                        if (xl < sizeof(nsb) &&
+                            [mem read:ns to:nsb size:xl + 1] &&
+                            memcmp(nsb, cns, xl) == 0 && nsb[xl] == 0)
+                            nsOK = YES;   // duplicate string, same text
+                    }
+                }
+                if (nsOK) nsMatch++;
                 for (int nameOff = 8; nameOff <= 32 && !found; nameOff += 8) {
                     uint64_t K = hitAddr - (uint64_t)nameOff;
                     if (K < 0x100000000ULL) continue;
-                    uint64_t ns = 0;
-                    if ([mem read:K + nameOff + 8 to:&ns size:8] &&
-                        ns == nsStrAddr) {
-                        nsMatch++;
+                    if (nsOK) {
                         uint64_t image = 0;
                         [mem read:K to:&image size:8];
                         if (image >= 0x100000000ULL &&
@@ -7136,11 +7166,90 @@ static uint64_t sRosterScene = 0;
             if ((++chunkNo & 0xF) == 0) usleep(200);
         }
     }
+    // ============================================================
+    // #222 — PHASE 2 (only when phase 1 missed): needle = the class
+    // NAMESPACE string address. Every class in the namespace carries
+    // it at name+8, so at each hit read the pointer 8 bytes BEFORE
+    // (the name field — name and namespaze are adjacent) and verify
+    // the NAME BY CONTENT. This catches the mirror case: the class's
+    // name field pointing at a different occurrence of "UIBaseScene"
+    // than the tdef's — the phase-1 needle then never hits the class
+    // struct at all (its only hits are references to the tdef copy).
+    // ============================================================
+    if (!found) {
+        memcpy(needle, &nsStrAddr, 8);
+        size_t nl = strlen(cname);
+        for (int r = 0; r < 4 && !found; r++) {
+            uint64_t scanStart = ranges[r][0], scanEnd = ranges[r][1];
+            uint64_t chunkNo = 0;
+            for (uint64_t addr = scanStart; addr < scanEnd && !found;
+                 addr += (chunkSize - 8)) {
+                vm_size_t outSize = 0;
+                if (vm_read_overwrite(mem.targetTask, addr, chunkSize,
+                                      (vm_address_t)buf, &outSize) != KERN_SUCCESS)
+                    continue;
+                if (outSize < 8) continue;
+                uint8_t *p = buf;
+                size_t remain = (size_t)outSize;
+                while (remain >= 8 && !found) {
+                    uint8_t *hit = (uint8_t *)memmem(p, remain, needle, 8);
+                    if (!hit) break;
+                    hitCount++;
+                    revHits++;
+                    uint64_t hitAddr = addr + (uint64_t)(hit - buf);
+                    uint64_t namePtr = 0;
+                    if ([mem read:hitAddr - 8 to:&namePtr size:8] &&
+                        namePtr >= 0x100000000ULL &&
+                        namePtr < 0x800000000ULL) {
+                        char nb[64] = {0};
+                        if (nl < sizeof(nb) &&
+                            [mem read:namePtr to:nb size:nl + 1] &&
+                            memcmp(nb, cname, nl) == 0 && nb[nl] == 0) {
+                            nsMatch++;     // name content verified
+                            for (int nameOff = 8; nameOff <= 32 && !found;
+                                 nameOff += 8) {
+                                uint64_t K = hitAddr - 8 - (uint64_t)nameOff;
+                                if (K < 0x100000000ULL) continue;
+                                uint64_t image = 0;
+                                [mem read:K to:&image size:8];
+                                if (image >= 0x100000000ULL &&
+                                    image <= 0x800000000ULL) {
+                                    imageOk++;
+                                    found = K;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    p = hit + 1;
+                    remain = (size_t)outSize - (size_t)(p - buf);
+                }
+                if ((++chunkNo & 0xF) == 0) usleep(200);
+            }
+        }
+    }
+    // #222 — failure diag: what did the FIRST name-needle hit carry at
+    // its namespace slot? (address + first 16 chars, sanitized) — one
+    // line decides the next step if both phases still miss.
+    char firstDiag[96] = {0};
+    if (!found && fwdFirstHit) {
+        uint64_t fns = 0;
+        if ([mem read:fwdFirstHit + 8 to:&fns size:8]) {
+            char fstr[20] = {0};
+            if (fns >= 0x100000000ULL && fns < 0x800000000ULL)
+                [mem read:fns to:fstr size:16];
+            for (int i = 0; i < 16; i++)
+                if (fstr[i] && (fstr[i] < 32 || fstr[i] > 126)) fstr[i] = '.';
+            snprintf(firstDiag, sizeof(firstDiag),
+                     " firstHit=0x%llX firstNs=0x%llX \"%.16s\"",
+                     fwdFirstHit, fns, fstr);
+        }
+    }
     free(buf);
     [self log:[NSString stringWithFormat:
-        @"classScan %s/%s → 0x%llX (tdef=%d) hits=%d ns=%d img=%d name@0x%llX ns@0x%llX",
-        cname, cns, found, tdIdx, hitCount, nsMatch, imageOk,
-        nameStrAddr, nsStrAddr]];
+        @"classScan %s/%s → 0x%llX (tdef=%d) hits=%d ns=%d img=%d rev=%d name@0x%llX ns@0x%llX%s",
+        cname, cns, found, tdIdx, hitCount, nsMatch, imageOk, revHits,
+        nameStrAddr, nsStrAddr, firstDiag]];
     return found;
 }
 
