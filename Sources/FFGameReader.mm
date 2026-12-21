@@ -5495,9 +5495,8 @@ static uint64_t sAimLockAddr = 0;
                 if (hj) hj(ms);
             };
             probe(entity, "ent");
-            if (_localPlayer && _localPlayer.address &&
-                _localPlayer.address != entity)
-                probe(_localPlayer.address, "LOC");
+            if (_localPlayer && _localPlayer != entity)
+                probe(_localPlayer, "LOC");   // ivar is the uint64 ADDRESS
         }
     }
     {   // one line per 10 s — the evidence for/against this source
