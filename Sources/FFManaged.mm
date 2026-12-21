@@ -29,7 +29,7 @@ static void *sTransformKlass = NULL;
 static void *sPlayerKlass    = NULL;
 static void *sFacadeKlass    = NULL;
 
-static char  sInjDetail[176] = "";          // #234 script one-shot detail (used by FFMgrStatusString below)
+static char  sInjDetail[420] = "";          // #234 script one-shot detail (used by FFMgrStatusString below)
 
 static void *sGetPositionMI      = NULL;   // Transform.get_position()
 static void *sSetAimRotMI        = NULL;   // Player.SetAimRotation(Quaternion,bool)
@@ -181,7 +181,7 @@ BOOL FFMgrReady(void) { return sGetPositionMI != NULL; }
 
 NSString *FFMgrStatusString(void) {
     if (sInjDetail[0]) {                     // #234 one-shot script detail
-        static char sBuf[700];
+        static char sBuf[1024];
         snprintf(sBuf, sizeof(sBuf), "%s | %s", sStatus, sInjDetail);
         return [NSString stringWithUTF8String:sBuf];
     }
@@ -379,56 +379,182 @@ static BOOL ffmgr_first_exec(const struct mach_header *mh, uint32_t imgIdx,
     return NO;
 }
 
+/* #236: locate addr in an image's segments (any prot) — fail diagnostics */
+static BOOL ffmgr_locate(uint64_t addr, const struct mach_header *mh,
+                         uint32_t imgIdx, int *segIdx, int *prot,
+                         long long *delta)
+{
+    if (!mh || mh->magic != MH_MAGIC_64) return NO;
+    const struct mach_header_64 *h64 = (const struct mach_header_64 *)mh;
+    const uint8_t *lc = (const uint8_t *)(h64 + 1);
+    const uint8_t *end = lc + h64->sizeofcmds;
+    intptr_t slide = _dyld_get_image_vmaddr_slide(imgIdx);
+    long long best = -1;
+    int bestIdx = -1, bestProt = 0;
+    int idx = 0;
+    for (uint32_t i = 0; i < h64->ncmds &&
+         lc + sizeof(struct load_command) <= end; i++) {
+        const struct load_command *cmd = (const struct load_command *)lc;
+        if (cmd->cmdsize < sizeof(struct load_command) ||
+            lc + cmd->cmdsize > end) break;
+        if (cmd->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *sg =
+                (const struct segment_command_64 *)cmd;
+            uint64_t start = sg->vmaddr + (uint64_t)slide;
+            uint64_t e = start + sg->vmsize;
+            if (addr >= start && addr < e) {
+                *segIdx = idx; *prot = (int)sg->initprot; *delta = 0;
+                return YES;
+            }
+            long long d = (long long)addr - (long long)e;         // below
+            if (addr < start) d = (long long)addr - (long long)start; // above
+            if (best < 0 || (d < 0 ? -d : d) < (best < 0 ? -best : best)) {
+                best = d; bestIdx = idx; bestProt = (int)sg->initprot;
+            }
+            idx++;
+        }
+        lc += cmd->cmdsize;
+    }
+    if (bestIdx >= 0) { *segIdx = bestIdx; *prot = bestProt; *delta = best; return YES; }
+    return NO;
+}
+
+/* #236: one-shot string hunt — identifies the image that carries the
+   il2cpp code (its rodata holds the icall registration name). */
+static uint64_t ffmgr_find_str(const char *needle, uint32_t imgIdx,
+                               uint64_t *offOut)
+{
+    const struct mach_header *mh = _dyld_get_image_header(imgIdx);
+    if (!mh || mh->magic != MH_MAGIC_64) return 0;
+    const struct mach_header_64 *h64 = (const struct mach_header_64 *)mh;
+    const uint8_t *lc = (const uint8_t *)(h64 + 1);
+    const uint8_t *end = lc + h64->sizeofcmds;
+    intptr_t slide = _dyld_get_image_vmaddr_slide(imgIdx);
+    size_t len = strlen(needle);
+    for (uint32_t i = 0; i < h64->ncmds &&
+         lc + sizeof(struct load_command) <= end; i++) {
+        const struct load_command *cmd = (const struct load_command *)lc;
+        if (cmd->cmdsize < sizeof(struct load_command) ||
+            lc + cmd->cmdsize > end) break;
+        if (cmd->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *sg =
+                (const struct segment_command_64 *)cmd;
+            if ((sg->initprot & VM_PROT_READ) && sg->vmsize >= len &&
+                sg->vmsize <= 512ULL * 1024 * 1024) {
+                const char *p = (const char *)(sg->vmaddr + (uint64_t)slide);
+                const char *e = p + sg->vmsize - len;
+                for (; p <= e; p++) {
+                    if (p[0] == needle[0] && memcmp(p, needle, len) == 0) {
+                        *offOut = (uint64_t)p - (uint64_t)mh;
+                        return (uint64_t)p;
+                    }
+                }
+            }
+        }
+        lc += cmd->cmdsize;
+    }
+    return 0;
+}
+
 static BOOL ffmgr_resolve_inj(void)
 {
     if (sInjFn) return YES;
     if (sInjState != 0) return NO;
-    uint32_t n = _dyld_image_count();
-    if (n > 512) n = 512;               // #235: was 48 — iOS loads 60–100+
+    uint32_t raw = _dyld_image_count();
+    uint32_t n = raw > 4096 ? 4096 : raw;   // #236: was 512 — still clamped
     uint64_t rva = FF_SCRIPT_GETPOS_INJ;
-    /* two base theories, every image each:
-       pass1: ptr = image_header + rva   (Address = VA − image base)
-       pass2: ptr = rva + 0x100000000 + slide (dumper hard-coded arm64 base) */
-    for (int pass = 0; pass < 2; pass++) {
-        for (uint32_t i = 0; i < n; i++) {
-            const struct mach_header *mh = _dyld_get_image_header(i);
-            if (!mh) continue;
-            uint64_t cand;
-            if (pass == 0) {
-                cand = (uint64_t)mh + rva;
-            } else {
-                intptr_t sl = _dyld_get_image_vmaddr_slide(i);
-                cand = rva + 0x100000000ULL + (uint64_t)sl;
-            }
-            if (!ffmgr_in_exec(cand, mh, i)) continue;
-            sInjFn = (void *)cand;
-            sInjState = 1;
-            uint32_t pro[4] = { 0, 0, 0, 0 };
-            memcpy(pro, (const void *)cand, sizeof(pro));  // exec → readable
-            const char *nm = _dyld_get_image_name(i);
-            const char *bn = nm ? strrchr(nm, '/') : NULL;
-            bn = bn ? bn + 1 : (nm ? nm : "?");
-            snprintf(sInjDetail, sizeof(sInjDetail),
-                     "script: rva=0x%llX ptr=0x%llX img=%u/%u(%s) pass=%d "
-                     "pro=%08x %08x %08x %08x",
-                     (unsigned long long)rva, (unsigned long long)cand,
-                     i, n, bn, pass + 1, pro[0], pro[1], pro[2], pro[3]);
-            return YES;
-        }
+    /* dump.cs proves base 0: "RVA: 0x8D99E94 Offset: 0x8D99E94 VA: 0x8D99E94"
+       → runtime = image_header + rva (file offset 0 == __TEXT start).
+       pass2 (0x100000000 base) removed — premise disproven. */
+    for (uint32_t i = 0; i < n; i++) {
+        const struct mach_header *mh = _dyld_get_image_header(i);
+        if (!mh) continue;
+        uint64_t cand = (uint64_t)mh + rva;
+        if (!ffmgr_in_exec(cand, mh, i)) continue;
+        sInjFn = (void *)cand;
+        sInjState = 1;
+        uint32_t pro[4] = { 0, 0, 0, 0 };
+        memcpy(pro, (const void *)cand, sizeof(pro));  // exec → readable
+        const char *nm = _dyld_get_image_name(i);
+        const char *bn = nm ? strrchr(nm, '/') : NULL;
+        bn = bn ? bn + 1 : (nm ? nm : "?");
+        snprintf(sInjDetail, sizeof(sInjDetail),
+                 "script: rva=0x%llX ptr=0x%llX img=%u/%u(%s) "
+                 "pro=%08x %08x %08x %08x",
+                 (unsigned long long)rva, (unsigned long long)cand,
+                 i, n, bn, pro[0], pro[1], pro[2], pro[3]);
+        return YES;
     }
-    /* #235 failure diagnostic: where did cand0 actually land? */
+    /* ---- #236 fail diagnostics: big code images, cand containment,
+            icall-name string hunt ---- */
     sInjState = -1;
     {
-        uint64_t t0s = 0, t0e = 0;
-        const struct mach_header *mh0 = _dyld_get_image_header(0);
-        uint64_t cand0 = mh0 ? (uint64_t)mh0 + rva : 0;
-        BOOL haveT = ffmgr_first_exec(mh0, 0, &t0s, &t0e);
-        long long d = haveT ? (long long)cand0 - (long long)t0s : 0;
+        /* top exec sizes */
+        uint32_t big[3] = { 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF };
+        uint64_t bigSz[3] = { 0, 0, 0 };
+        for (uint32_t i = 0; i < n; i++) {
+            const struct mach_header *mh = _dyld_get_image_header(i);
+            uint64_t es = 0, ee = 0;
+            if (!ffmgr_first_exec(mh, i, &es, &ee)) continue;
+            uint64_t sz = ee - es;
+            for (int b = 0; b < 3; b++) {
+                if (sz > bigSz[b]) {
+                    for (int m = 2; m > b; m--) { bigSz[m] = bigSz[m - 1]; big[m] = big[m - 1]; }
+                    bigSz[b] = sz; big[b] = i;
+                    break;
+                }
+            }
+        }
+        char bigs[140] = "";
+        size_t off = 0;
+        for (int b = 0; b < 3 && off < sizeof(bigs) - 40; b++) {
+            if (big[b] == 0xFFFFFFFF) continue;
+            const char *nm = _dyld_get_image_name(big[b]);
+            const char *bn = nm ? strrchr(nm, '/') : NULL;
+            bn = bn ? bn + 1 : (nm ? nm : "?");
+            off += (size_t)snprintf(bigs + off, sizeof(bigs) - off,
+                                    "%s%u:%s:%lluk",
+                                    b ? ";" : "", big[b], bn,
+                                    (unsigned long long)(bigSz[b] >> 10));
+        }
+        /* cand containment inside the biggest code image */
+        char loc[96] = "cand@big:-";
+        if (big[0] != 0xFFFFFFFF) {
+            const struct mach_header *mhB = _dyld_get_image_header(big[0]);
+            uint64_t candB = (uint64_t)mhB + rva;
+            int si = -1, pr = 0; long long dl = 0;
+            if (ffmgr_locate(candB, mhB, big[0], &si, &pr, &dl)) {
+                snprintf(loc, sizeof(loc), "cand@big%u:seg%d prot=%d d=%+lld",
+                         big[0], si, pr, dl);
+            } else {
+                snprintf(loc, sizeof(loc), "cand@big%u:noseg", big[0]);
+            }
+        }
+        /* icall-name string hunt in code images (exec >= 4 MB) */
+        char strd[96] = "str:-";
+        const char *needle = "get_position_Injected";
+        int scanned = 0;
+        for (uint32_t i = 0; i < n && scanned < 6; i++) {
+            const struct mach_header *mh = _dyld_get_image_header(i);
+            uint64_t es = 0, ee = 0;
+            if (!ffmgr_first_exec(mh, i, &es, &ee) || ee - es < 4ULL * 1024 * 1024)
+                continue;
+            scanned++;
+            uint64_t soff = 0;
+            uint64_t s = ffmgr_find_str(needle, i, &soff);
+            if (s) {
+                const char *nm = _dyld_get_image_name(i);
+                const char *bn = nm ? strrchr(nm, '/') : NULL;
+                bn = bn ? bn + 1 : (nm ? nm : "?");
+                snprintf(strd, sizeof(strd), "str=0x%llX@i%u(%s) off=0x%llX",
+                         (unsigned long long)s, i, bn,
+                         (unsigned long long)soff);
+                break;
+            }
+        }
         snprintf(sInjDetail, sizeof(sInjDetail),
-                 "script: rva=0x%llX nimg=%u pass=1+2 fail img0=%s[0x%llX-0x%llX] cand0=0x%llX d=%+lld",
-                 (unsigned long long)rva, n, haveT ? "tx" : "?",
-                 (unsigned long long)t0s, (unsigned long long)t0e,
-                 (unsigned long long)cand0, d);
+                 "script: rva=0x%llX raw=%u big=[%s] %s %s",
+                 (unsigned long long)rva, raw, bigs, loc, strd);
     }
     return NO;
 }
