@@ -5613,7 +5613,7 @@ static float sPathDCal = 0.f;
             if (hb) hb([NSString stringWithFormat:
                 @"headBox: e=0x%llX feet=(%.1f,%.1f,%.1f) cands=%d nat0=0x%llX "
                 @"aabb=+0x%X%s dy=[%.2f %.2f %.2f %.2f] lat=[%.2f %.2f %.2f %.2f] "
-                @"ys=[%.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f] → src=%d dy=%.2f lat=%.2f extY=%.2f",
+                @"ys=[%.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f] → src=%d dy=%.2f lat=%.2f extY=%.2f winBv=(%.2f,%.2f,%.2f) cal=%.2f",
                 (unsigned long long)entity, feet.x, feet.y, feet.z, cn,
                 (unsigned long long)nat0, sAabbOff, sAabbMM ? "mm" : "",
                 (double)rawDy[0], (double)rawDy[1], (double)rawDy[2], (double)rawDy[3],
