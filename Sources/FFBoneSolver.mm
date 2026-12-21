@@ -16,6 +16,7 @@ typedef struct {
     uint64_t headNode, chestNode, neckNode;
     uint64_t headTr;
     CFAbsoluteTime at;
+    CFAbsoluteTime scanAt;   // #243: last ffbs_scanBatch (≤1/s/entity)
     int      source;
     int      keys;
     char     headKey[40];
@@ -701,7 +702,13 @@ BOOL FFBoneSolve(uint64_t ent, const float feet[3], FFBoneHit *out) {
         // no position could be produced — that is the layout resolver's job,
         // not a reason to throw the node away and re-walk the dictionary.
         if (ffbs_ptr(s->headNode)) {
-            ffbs_scanBatch(s->headNode, ent, feet, 24);
+            // #243 — the layout scan is a LEARNING probe (≤24 sweep
+            // probes ≈ hundreds of reads); it ran on EVERY failed
+            // fast-path tick for remotes, a top read sink. ≤1/s.
+            if (now - s->scanAt >= 1.0) {
+                s->scanAt = now;
+                ffbs_scanBatch(s->headNode, ent, feet, 24);
+            }
             return NO;
         }
         // node died with the avatar → full re-resolve below
@@ -735,7 +742,10 @@ BOOL FFBoneSolve(uint64_t ent, const float feet[3], FFBoneHit *out) {
             s->neckNode = nh.neckNode;
             s->at = now;
             snprintf(s->headKey, sizeof(s->headKey), "%s", nh.headKey);
-            ffbs_scanBatch(nh.headNode, ent, feet, 24);
+            if (now - s->scanAt >= 1.0) {   // #243
+                s->scanAt = now;
+                ffbs_scanBatch(nh.headNode, ent, feet, 24);
+            }
             snprintf(sStatus, sizeof(sStatus),
                      "bones[1] node-only %s | %s", nh.headKey, sSrcStatus);
         }

@@ -368,7 +368,9 @@ CGPoint FFESPProject(FFGameReader *reader, FFVector3 w, CGFloat VW, CGFloat VH);
                     CGFloat r = locked ? 5.f : (meas ? 3.f : 2.5f);
                     CGPathAddEllipseInRect(meas ? headDot : headEst, NULL,
                         CGRectMake(ad.x - r, ad.y - r, r * 2.f, r * 2.f));
-                    if (locked && isfinite(bg.x) && isfinite(bg.y)) {
+                    if (locked && isfinite(bg.x) && isfinite(bg.y) &&
+                        ad.x > -1000 && ad.x < VW + 1000 &&
+                        ad.y > -1000 && ad.y < VH + 1000) {   // #243: behind-camera projections explode to ±1e4 px (finite!) — not a dot offset
                         // aim column: the measured head down to this body's
                         // own feet (same projection ⇒ it must end under the
                         // enemy; if it does not, the point is wrong)
@@ -738,7 +740,7 @@ CGPoint FFESPHipProject(FFGameReader *reader, FFVector3 w,
             (double)[reader camEyeY], [reader camEyeBoneSource] ? 1 : 0,
             (unsigned long long)[reader vpNat], (unsigned int)[reader vpOff],
             (VW > 1 && VH > 1) ? (VW * 0.5f) : 0.f, (VW > 1 && VH > 1) ? (VH * 0.5f) : 0.f,
-            (double)_dotDy, (double)_dotDx, _dotN]);
+            (double)(_dotN ? _dotDy : 0.f), (double)(_dotN ? _dotDx : 0.f), _dotN]);   // #243: never print the stale offset when n=0
         if (_dotN == 0) { _dotDx = 0.f; _dotDy = 0.f; }   // #239: no stale lock offset
         _dotN = 0;
         {   // #157: makes the scope compensation auditable from the log

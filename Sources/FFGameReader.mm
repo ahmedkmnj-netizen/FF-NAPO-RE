@@ -4822,6 +4822,10 @@ typedef struct {
     FFVector3      lastHead;
     CFAbsoluteTime lastAt;
     int            lastSrc;        // 1 measured, 2 held, 0 none
+    // #243 — confirm-snap pending dy (see ffTrkLatch)
+    float          pendDy;
+    CFAbsoluteTime pendAt;
+    int            pendOK;
 } FFHeadTrk;
 
 static FFHeadTrk sTrk[FF_TRK_SLOTS];
@@ -4892,17 +4896,33 @@ static BOOL ffTrkLatch(FFHeadTrk *s, const FFVector3 *acc, float lagS,
         float step = acc->y - s->off.y;
         if (fabsf(step) > 0.25f) {
             float expH = FFBoneHeadHeightForPose(pose);
-            if (expH <= 0.2f || fabsf(acc->y - expH) > 0.25f) {
-                return NO; // neither close to the latch nor to the pose's
-                           // own head height — keep the current latch
+            BOOL nearExp = (expH > 0.2f && fabsf(acc->y - expH) <= 0.25f);
+            if (!nearExp) {
+                // #243 — CONFIRM-SNAP. A REAL stance change (sit/jump/
+                // shoot pose) whose pose id has not flipped yet reads
+                // out-of-family and the old gate held the latch at the
+                // old stance for SECONDS ("đa số hành động head pos bị
+                // lệch"). One spike is still rejected; TWO agreeing
+                // reads within 1 s snap the latch outright.
+                if (s->pendOK && now - s->pendAt < 1.0 &&
+                    fabsf(acc->y - s->pendDy) <= 0.15f) {
+                    s->off = *acc;
+                    s->offOK = YES; s->offAt = now; s->offPose = pose;
+                    s->lastLagS = lagS; s->okN++; s->pendOK = NO;
+                    return YES;
+                }
+                s->pendDy = acc->y; s->pendAt = now; s->pendOK = YES;
+                return NO; // neither close to latch nor pose height — hold
+                           // (pending confirmation above)
             }
         }
     }
+    s->pendOK = NO;
     if (s->offOK) {
         float dx = acc->x - s->off.x, dy2 = acc->y - s->off.y,
               dz = acc->z - s->off.z;
         float d = sqrtf(dx * dx + dy2 * dy2 + dz * dz);
-        float k = (d < 0.60f) ? 0.40f : 1.0f;
+        float k = (d < 0.60f) ? 0.60f : 1.0f;   // #243 (was 0.40: at the ~15 Hz pump the latch trailed real motion by ~0.2 s)
         s->off.x += (acc->x - s->off.x) * k;
         s->off.y += (acc->y - s->off.y) * k;
         s->off.z += (acc->z - s->off.z) * k;
@@ -5672,6 +5692,31 @@ static BOOL ffPoseDyLookup(uint64_t ent, float *dy) {
     return YES;
 }
 
+// #243 — per-entity cooldowns for the expensive MIDDLE rungs of
+// refreshHeadFor (bone dict solve, headNode walk, sHeadNodeOff, UMA,
+// playerNodes). On remotes they fail on (nearly) every tick — the
+// build-242 log runs ~240k vm_reads/s with the middle rungs returning
+// zeros (boneMapDiag dy=0.00, UMA uma=0x0) — yet each failure costs
+// tens-to-hundreds of reads, capping the whole pump at ~15 Hz and the
+// remote pos phase at ~5 Hz. Retry each rung at most 1×/s (UMA/nodes
+// 1×/2 s); a rung that succeeds returns before its fail stamp is set,
+// so live sources are never throttled.
+typedef struct {
+    uint64_t ent;
+    CFAbsoluteTime tBone, tNode, tSNode, tUma, tNodes;
+} FFLadderCd;
+static FFLadderCd sLadderCd[32];
+static int sLadderCdNext = 0;
+static FFLadderCd *ffLadderCdFor(uint64_t ent) {
+    for (int i = 0; i < 32; i++)
+        if (sLadderCd[i].ent == ent) return &sLadderCd[i];
+    FFLadderCd *cd = &sLadderCd[sLadderCdNext];
+    sLadderCdNext = (sLadderCdNext + 1) & 31;
+    memset(cd, 0, sizeof(*cd));
+    cd->ent = ent;
+    return cd;
+}
+
 - (BOOL)refreshHeadFor:(FFPlayer *)p {
     if (!p || !p.address) return NO;
     FFVector3 wp = p.worldPos;
@@ -5784,6 +5829,12 @@ static BOOL ffPoseDyLookup(uint64_t ent, float *dy) {
         }
     }
 
+    FFLadderCd *cd = ffLadderCdFor(p.address);   // #243 cooldowns
+    CFAbsoluteTime nowCd = CFAbsoluteTimeGetCurrent();
+    BOOL boneTried = NO, nodeTried = NO, sNodeTried = NO,
+         umaTried = NO, nodesTried = NO;   // #243 (function scope: the
+    // fail stamps below sit AFTER each rung's closing brace)
+
     // ================================================================
     // 2026-12-19 — HEAD SOURCE #0: THE GAME'S OWN BONE CACHE
     // ================================================================
@@ -5803,7 +5854,8 @@ static BOOL ffPoseDyLookup(uint64_t ent, float *dy) {
     {
         float feet[3] = { wp.x, wp.y, wp.z };
         FFBoneHit bh;
-        if (FFBoneSolve(p.address, feet, &bh) && bh.hasHead) {
+        boneTried = (nowCd - cd->tBone >= 1.0);
+        if (boneTried && FFBoneSolve(p.address, feet, &bh) && bh.hasHead) {
             float dy = bh.head[1] - wp.y;
             float dx = bh.head[0] - wp.x, dz = bh.head[2] - wp.z;
             if (dy > -0.80f && dy < 2.60f &&
@@ -5847,8 +5899,10 @@ static BOOL ffPoseDyLookup(uint64_t ent, float *dy) {
                 return YES;
             }
         }
+        if (boneTried) cd->tBone = nowCd;   // #243 (fallthrough = failed)
     }
-    if (p.headNode) {
+    nodeTried = (p.headNode && nowCd - cd->tNode >= 1.0);
+    if (nodeTried) {
         FFVector3 bp;
         // #166: bone-specific conversion — ffNodeWorld/posExtFull returns
         // the avatar ROOT for every bone (log #165: dy=0.00 everywhere),
@@ -5919,8 +5973,10 @@ static BOOL ffPoseDyLookup(uint64_t ent, float *dy) {
         }
     }
 
+    if (nodeTried) cd->tNode = nowCd;   // #243 (fallthrough = failed)
     // ---- fallback: auto-resolved head node (see ffStepHeadResolveFor) --
-    if (sHeadNodeOff) {
+    sNodeTried = (sHeadNodeOff && nowCd - cd->tSNode >= 1.0);
+    if (sNodeTried) {
         uint64_t node = 0;
         if ([[FFMemory shared] read:p.address + sHeadNodeOff to:&node size:8] &&
             node > 0x100000000ULL && node < 0x800000000ULL) {
@@ -5956,10 +6012,12 @@ static BOOL ffPoseDyLookup(uint64_t ent, float *dy) {
         }
     }
 
+    if (sNodeTried) cd->tSNode = nowCd;   // #243
     // ---- fallback: UMA skeleton, name-keyed (see ffUMABonesFor) --------
     {
         FFVector3 uh = {0, 0, 0}, uc = {0, 0, 0}, un = {0, 0, 0};
-        if ([self ffUMABonesFor:p head:&uh chest:&uc neck:&un]) {
+        umaTried = (nowCd - cd->tUma >= 2.0);
+        if (umaTried && [self ffUMABonesFor:p head:&uh chest:&uc neck:&un]) {
             p.headPos    = uh;
             p.chestPos   = uc;
             p.headHeight = uh.y - wp.y;
@@ -5982,11 +6040,13 @@ static BOOL ffPoseDyLookup(uint64_t ent, float *dy) {
         }
     }
 
+    if (umaTried) cd->tUma = nowCd;   // #243
     // ---- fallback: Player's own ITransformNode slots (see above) -------
     {
         FFVector3 nh = {0, 0, 0}, nc = {0, 0, 0};
         int slots = 0;
-        if ([self ffHeadFromPlayerNodes:p outHead:&nh outChest:&nc slots:&slots]) {
+        nodesTried = (nowCd - cd->tNodes >= 2.0);
+        if (nodesTried && [self ffHeadFromPlayerNodes:p outHead:&nh outChest:&nc slots:&slots]) {
             p.headPos   = nh;
             p.chestPos  = nc;
             p.headHeight = nh.y - wp.y;
@@ -6017,6 +6077,7 @@ static BOOL ffPoseDyLookup(uint64_t ent, float *dy) {
         }
     }
 
+    if (nodesTried) cd->tNodes = nowCd;   // #243
     // ================================================================
     // #230 — HITBOX RUNG: last measured source before the carry.
     // The game's own collider centre (ffHitBoxHead:) — live for BOTH
@@ -6462,7 +6523,7 @@ static int sPoseFreshN = 0, sPoseCarriedN = 0, sPoseLatN = 0;
     // avatar). Without this the head collapsed back to the 1.62 m pose
     // constant for that tick, the box jumped 28 cm and `src` flipped
     // bone→pose→bone.
-    static struct { uint64_t e; FFVector3 h; FFVector3 f; CFAbsoluteTime t; } sMemo[16];
+    static struct { uint64_t e; FFVector3 h; FFVector3 f; CFAbsoluteTime t; int chain; } sMemo[16];   // #243 chain = last-good
     static int sMemoNext = 0;
     // #193 — the set of (Player+ptr, innerOffset) pairs that produce a
     // head, grown at runtime. 16:38 log, `posePos: MISS … why=1` on
@@ -6512,7 +6573,13 @@ static int sPoseFreshN = 0, sPoseCarriedN = 0, sPoseLatN = 0;
     int  usefulN = 0, degenN = 0;   // chains that gave a real / a zeroed triple
     FFVector3 got = (FFVector3){0, 0, 0};
     FFMemory *mem = [FFMemory shared];
-    for (int c = 0; c < kN && !ok; c++) {
+    // #243 — this body's last-good chain FIRST (2 reads on a hit
+    // instead of up to 16); misses still walk every chain.
+    int prefChain = (slot >= 0) ? sMemo[slot].chain : 0;
+    if (prefChain < 0 || prefChain >= kN) prefChain = 0;
+    int winChain = -1;
+    for (int ci2 = 0; ci2 < kN && !ok; ci2++) {
+        int c = (prefChain + ci2) % kN;
         uint64_t obj = 0;
         if (![mem read:entity + (uint64_t)kPtr[c] to:&obj size:8] ||
             obj < 0x100000000ULL || obj > 0x800000000ULL) { if (!missWhy) missWhy = 1; continue; }
@@ -6554,7 +6621,7 @@ static int sPoseFreshN = 0, sPoseCarriedN = 0, sPoseLatN = 0;
         if (dy < 0.30f || dy > 2.25f) {
             FFVector3 lh = {0,0,0}, lo = {0,0,0};
             if (ffTrkLateMatch(trk, v, &feet, tNow, &lh, &lo)) {
-                got = lh; ok = YES;
+                got = lh; ok = YES; winChain = c;
             } else {
                 if (!missWhy) missWhy = 2;
                 continue;
@@ -6571,7 +6638,7 @@ static int sPoseFreshN = 0, sPoseCarriedN = 0, sPoseLatN = 0;
         if (!ok && dx * dx + dz * dz > 0.45f * 0.45f) {
             FFVector3 lh = {0,0,0}, lo = {0,0,0};
             if (ffTrkLateMatch(trk, v, &feet, tNow, &lh, &lo)) {
-                got = lh; ok = YES;
+                got = lh; ok = YES; winChain = c;
             } else {
                 sPoseLatN++;                    // #199: off-column head
                 if (!missWhy) missWhy = 3;
@@ -6580,7 +6647,7 @@ static int sPoseFreshN = 0, sPoseCarriedN = 0, sPoseLatN = 0;
         }
         if (ok) break;
         got = (FFVector3){ v[0], v[1], v[2] };
-        ok = YES;
+        ok = YES; winChain = c;
     }
     // #193/#196 — one LEARN for a body whose known pointers are all NULL,
     // and now EVERY attempt reports itself. The 19:14 device log ran a full
@@ -6743,6 +6810,7 @@ static int sPoseFreshN = 0, sPoseCarriedN = 0, sPoseLatN = 0;
         sMemo[slot].h = got;
         sMemo[slot].f = feet;
         sMemo[slot].t = tNow;
+        sMemo[slot].chain = winChain;   // #243
         ffPoseDyRecord(entity, got.y - feet.y);   // #241 cal source (fresh only, #242)
         if (out) *out = got;
         return YES;
@@ -7501,9 +7569,9 @@ int FFRosterDeadForEntity(uint64_t addr);
     // overlay tracking while the load stays flat.
     int nPlayers = (int)players.count;
     int posDiv = 1;
-    if (nPlayers > 20) posDiv = 4;
-    else if (nPlayers > 12) posDiv = 3;
-    else if (nPlayers > 7) posDiv = 2;
+    if (nPlayers > 24) posDiv = 4;
+    else if (nPlayers > 14) posDiv = 3;
+    else if (nPlayers > 7) posDiv = 2;   // #243 (was >12→3)
     static int sPosTick = 0;
     BOOL posPhase = ((sPosTick++ % posDiv) == 0);
 
@@ -7592,6 +7660,15 @@ int FFRosterDeadForEntity(uint64_t addr);
                   !(wp.x == 0 && wp.y == 0 && wp.z == 0) &&
                   fabsf(wp.x) <= 2000.f && fabsf(wp.z) <= 2000.f;
         if (ok) {
+            // #243 — previous measured offsets, for replanting on ticks
+            // where this entity's head ladder is staggered out below.
+            FFVector3 prevOffH = { p.headPos.x - p.worldPos.x,
+                                   p.headPos.y - p.worldPos.y,
+                                   p.headPos.z - p.worldPos.z };
+            FFVector3 prevOffC = { p.chestPos.x - p.worldPos.x,
+                                   p.chestPos.y - p.worldPos.y,
+                                   p.chestPos.z - p.worldPos.z };
+            BOOL prevMeas = p.headBoneOK;
             p.worldPos = wp;
             // 2026-12-18: stance is read every position tick (one int
             // read) and the head/chest come from the LIVE skeleton, not
@@ -7605,8 +7682,33 @@ int FFRosterDeadForEntity(uint64_t addr);
             // re-read its transform each frame (a few reads, no dict walk)
             static int sBoneTick = 0;
             if (!p.headNode && ((sBoneTick++ % 20) == 0)) [self refreshBones:p];
-            if (![self refreshHeadFor:p]) {
-                // skeleton not readable yet → pose table, never 1.6 m blind
+            // #243 — distance-staggered head ladder. NEAR bodies and
+            // the aim lock run the full ladder every pos tick; far
+            // bodies rotate (small angular motion). Between ladder
+            // ticks the last measured offset is RE-PLANTED on the
+            // fresh feet (#219 carry rule), so the dot tracks at pos
+            // rate instead of freezing. The aim loop polls the locked
+            // body itself at full rate regardless.
+            float ddx = wp.x - _localPos[0], ddy = wp.y - _localPos[1],
+                  ddz = wp.z - _localPos[2];
+            float dd2 = ddx * ddx + ddy * ddy + ddz * ddz;
+            int hdiv = (p.address == [self ffAimLockAddr]) ? 1
+                     : (dd2 < 45.f * 45.f) ? 1
+                     : (dd2 < 90.f * 90.f) ? 2 : 3;
+            BOOL headDue = (((sPosTick + (int)((p.address >> 12) & 0x3fff)) % hdiv) == 0);
+            if (headDue) {
+                if (![self refreshHeadFor:p]) {
+                    // skeleton not readable yet → pose table, never 1.6 m blind
+                    FFVector3 h = wp, c = wp;
+                    h.y = wp.y + FFPlayerHeadHeight(p);
+                    c.y = wp.y + FFPlayerChestHeight(p);
+                    p.headPos = h;
+                    p.chestPos = c;
+                }
+            } else if (prevMeas) {
+                p.headPos  = (FFVector3){ wp.x + prevOffH.x, wp.y + prevOffH.y, wp.z + prevOffH.z };
+                p.chestPos = (FFVector3){ wp.x + prevOffC.x, wp.y + prevOffC.y, wp.z + prevOffC.z };
+            } else {
                 FFVector3 h = wp, c = wp;
                 h.y = wp.y + FFPlayerHeadHeight(p);
                 c.y = wp.y + FFPlayerChestHeight(p);
