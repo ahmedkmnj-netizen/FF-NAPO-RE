@@ -380,6 +380,11 @@
 #define OFF_JNH_V1                     0x34    // FNGPECCEDNC
 #define OFF_JNH_V2                     0x40    // DMHAABEHJFF
 #define OFF_JNH_V3                     0x4C    // DBLKHBPJNBJ
+// #238 — JNHPMNJDKEN part tag + last Vector3 slot (dump 1490124):
+#define OFF_JNH_PART                   0x64    // EPKKBKAKNIP: 0 Default, 1 Head, 2 Body
+#define OFF_JNH_V4                     0x74    // IDLCMKAOCBK
+#define OFF_PLAYER_COLLIDER_C          0xBC8   // JNHPMNJDKEN GFNAKGHOBJL (third wrapper)
+#define OFF_PLAYER_COLLIDER_D          0xF20   // JNHPMNJDKEN BDIDJEBPDHD (fourth wrapper)
 #define EAIMASSIST_ALL_ON               0
 #define EAIMASSIST_OFF_ON_SIGHTING      1
 #define EAIMASSIST_ALL_OFF              2

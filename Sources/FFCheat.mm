@@ -249,7 +249,7 @@ static CFAbsoluteTime sSteerAt = 0;
                             sHeldAw = tAw;
                             void (^hAw2)(NSString *) =
                                 [[FFGameReader shared] logHandler];
-                            if (hAw2) hAw2(@"aim(237): assist held yielded "
+                            if (hAw2) hAw2(@"aim(238): assist held yielded "
                                            @"(lock active, steer paused) — "
                                            @"no flip, no shake");
                         }
@@ -257,7 +257,7 @@ static CFAbsoluteTime sSteerAt = 0;
                         FFAimCoreAssistOn(matchNow, lpF.address);
                         void (^hAw)(NSString *) =
                             [[FFGameReader shared] logHandler];
-                        if (hAw) hAw(@"aim(237): assist restored (lock lost → "
+                        if (hAw) hAw(@"aim(238): assist restored (lock lost → "
                                      @"AllOn, ban=0) — game's own catch is back");
                     }
                 }
@@ -362,7 +362,7 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                 sDeadLog = td;
                 void (^hd)(NSString *) = reader.logHandler;
                 if (hd) hd([NSString stringWithFormat:
-                    @"aim(237): local hp=%d — dead, aim gated", lp.hp]);
+                    @"aim(238): local hp=%d — dead, aim gated", lp.hp]);
             }
             return;
         }
@@ -533,6 +533,13 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
         // aim steered" answer lives in these. Logged ~1 Hz.
         int rAlive = 0, rSelf = 0, rMate = 0, rFar = 0, rOff = 0, rCone = 0, rOK = 0;
         int rNoMeas = 0;   // #230: head older than 0.8 s — not lockable
+        // #238 — nearest-reject diagnostics for the !best line: which
+        // body came CLOSEST on screen, rejected by which gate, and how
+        // stale its last measurement is. Build-237 printed only
+        // "inFov=0" (the gates counter line lives inside the lock
+        // block, so a never-locking session printed NO counts at all).
+        NSString *nearMeasName = nil, *nearConeName = nil;
+        float nearMeasDist = 1e9f, nearMeasAge = 0.f, nearConeDist = 1e9f;
 
         for (FFPlayer *p in players) {
             if (!p.alive) { rAlive++; continue; }
@@ -557,6 +564,24 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
             // ============================================================
             if (!(p.headMeasAt > 0) || (nowT - p.headMeasAt) > 0.80) {
                 rNoMeas++;
+                // #238: remember the closest meas-rejected body (its
+                // headPos may still be the scan-time table value — the
+                // distance is diagnostic, the AGE is the verdict).
+                if (p.headPos.x != 0.f || p.headPos.y != 0.f || p.headPos.z != 0.f) {
+                    CGPoint hsN = FFESPHipProject(reader, p.headPos,
+                                                  [reader screenW], [reader screenH]);
+                    if (isfinite(hsN.x) && isfinite(hsN.y) && hsN.x > -9990.f) {
+                        float ndx = (float)hsN.x - (float)screenCenter.x;
+                        float ndy = (float)hsN.y - (float)screenCenter.y;
+                        float nd = sqrtf(ndx * ndx + ndy * ndy);
+                        if (nd < nearMeasDist) {
+                            nearMeasDist = nd;
+                            nearMeasName = p.name;
+                            nearMeasAge = (p.headMeasAt > 0)
+                                ? (float)(nowT - p.headMeasAt) : 999.f;
+                        }
+                    }
+                }
                 [reader ffHeadMissDiag:p dist:pDist];   // #232/#233: inventory / 10 s
                 continue;
             }
@@ -600,6 +625,10 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                 if (p.address == sAimLockAd && sLockInConeAt > 0 &&
                     (nowT - sLockInConeAt) < 0.75) {
                     lockP = p; lockDist = dist; lockWorld = pDist;
+                }
+                if (dist < nearConeDist) {          // #238 nearest cone-reject
+                    nearConeDist = dist;
+                    nearConeName = p.name;
                 }
                 rCone++;
                 continue;
@@ -993,7 +1022,7 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                         if (nowT - sHjLog > 4.0) {
                             sHjLog = nowT;
                             void (^hj2)(NSString *) = reader.logHandler;
-                            if (hj2) hj2(@"aim(237): head jump >0.80m/80ms rejected "
+                            if (hj2) hj2(@"aim(238): head jump >0.80m/80ms rejected "
                                          @"(bad read, not motion) — holding last point");
                         }
                     } else {
@@ -1082,10 +1111,16 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                 sAimScanAt = tS;
                 void (^h0)(NSString *) = [FFGameReader shared].logHandler;
                 if (h0) h0([NSString stringWithFormat:
-                    @"Aim scan: n=%lu inFov=0 fov=%.0fpx center=(%.0f,%.0f) z=%.2f gate=%d ads=%d",
+                    @"Aim scan: n=%lu inFov=0 fov=%.0fpx center=(%.0f,%.0f) z=%.2f gate=%d ads=%d measRej=%d coneRej=%d offRej=%d farRej=%d nearMeas=%@ d=%.0fpx age=%.1fs nearCone=%@ d=%.0fpx",
                     (unsigned long)players.count, fovPx,
                     screenCenter.x, screenCenter.y, (double)[reader effectiveZoom],
-                    1, trigAim]);
+                    1, trigAim,
+                    rNoMeas, rCone, rOff, rFar,
+                    nearMeasName.length ? nearMeasName : @"-",
+                    (double)(nearMeasDist > 1e8f ? -1.f : nearMeasDist),
+                    (double)nearMeasAge,
+                    nearConeName.length ? nearConeName : @"-",
+                    (double)(nearConeDist > 1e8f ? -1.f : nearConeDist)]);
             }
             return;
         }
@@ -1114,7 +1149,7 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                     sNoMLog = nowT;
                     void (^hnm)(NSString *) = reader.logHandler;
                     if (hnm) hnm([NSString stringWithFormat:
-                        @"aim(237): NO measured head (hSrc=none meas-rej=%d) — "
+                        @"aim(238): NO measured head (hSrc=none meas-rej=%d) — "
                         @"aim holds, nothing written (no fixed-height fallback)",
                         rNoMeas]);
                 }
@@ -1783,7 +1818,7 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                     sPivotLog = nowT;
                     void (^hp2)(NSString *) = reader.logHandler;
                     if (hp2) hp2([NSString stringWithFormat:
-                        @"aim(237): camera %.1fm from local body for %.2fs "
+                        @"aim(238): camera %.1fm from local body for %.2fs "
                         @"(cam %.1f,%.1f,%.1f body %.1f,%.1f,%.1f camMoves=%d) "
                         @"— spectating / dead / bad camera read, aim gated",
                         dcb, (double)(nowT - sFarSince),
@@ -1802,7 +1837,7 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                     sPivotOkLog = nowT;
                     void (^hp3)(NSString *) = reader.logHandler;
                     if (hp3) hp3([NSString stringWithFormat:
-                        @"aimPivot(237): src=%s d=%.1fm (%.1f,%.1f,%.1f) "
+                        @"aimPivot(238): src=%s d=%.1fm (%.1f,%.1f,%.1f) "
                         @"body=%.1f,%.1f,%.1f bodyFrozen=%d",
                         pivotFromProj ? "proj" : "cam",
                         dcb, cx[0], cx[1], cx[2], bx, by, bz,
@@ -1875,7 +1910,7 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                 if (aw > 0) {
                     void (^hAs)(NSString *) = reader.logHandler;
                     if (hAs) hAs([NSString stringWithFormat:
-                        @"aim(237): assist YIELDS while steering (state=%d, "
+                        @"aim(238): assist YIELDS while steering (state=%d, "
                         @"ban=1, AllOff) — restored on release/lock loss", aw]);
                 }
             } else if (![reader ffAimLockAddr]) {
@@ -1994,7 +2029,7 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                         float turnAvg = sVpTurnN ? (sVpTurnSum / (float)sVpTurnN) : 0.f;
                         void (^hVR)(NSString *) = reader.logHandler;
                         if (hVR) hVR([NSString stringWithFormat:
-                            @"aimView(237): viewErr=%.1fdeg (view vs the POINT) "
+                            @"aimView(238): viewErr=%.1fdeg (view vs the POINT) "
                             @"turn=%.2fdeg/tick kView=%.2f moved=%d still=%d of %d",
                             (double)dReal, (double)turnAvg, (double)sViewK,
                             sVpMoved, sVpStill, sVpTurnN]);
@@ -2095,7 +2130,7 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                 sFocLog = nowT;
                 void (^hf)(NSString *) = reader.logHandler;
                 if (hf) hf([NSString stringWithFormat:
-                    @"aimFoc(237): focK=%.2f pxErr=%.0fpx→%.1fdeg viewErr=%.1fdeg "
+                    @"aimFoc(238): focK=%.2f pxErr=%.0fpx→%.1fdeg viewErr=%.1fdeg "
                     @"(focal %.0f → %.0f)",
                     (double)sFocK, (double)pxErr, (double)angPxDeg,
                     (double)vErrDeg, (double)focalY, (double)focalUseY]);
@@ -2353,7 +2388,7 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
             BOOL st = sAimStuck;
             BOOL co = [reader camEyeBoneSource];
             h([NSString stringWithFormat:
-                @"aim(237) lock: %@ addr=0x%llX tgt=[%.1f,%.1f,%.1f] aimT=[%.1f,%.1f,%.1f] eye=[%.1f,%.1f,%.1f] headBest=[%.1f,%.1f,%.1f] scr=(%.0f,%.0f) dist=%.0fm err=%.1fdeg q=(%.3f,%.3f,%.3f,%.3f) ps=%d f=%d a=%d wrote=%d stuck=%d offScr=%d scoped=%d zoom=%.2f vpOK=%d stale=%d alive=%d self=%d mate=%d far=%d off=%d cone=%d tgtMate=%d tgtKn=%d tgtHeadH=%.2f hH=%.2f hOK=%d src=%@ path=%@ foc=%.0f lead=(%.1f,%.1f,%.1f) trk=%d tLag=%.2f hSrc=%s",
+                @"aim(238) lock: %@ addr=0x%llX tgt=[%.1f,%.1f,%.1f] aimT=[%.1f,%.1f,%.1f] eye=[%.1f,%.1f,%.1f] headBest=[%.1f,%.1f,%.1f] scr=(%.0f,%.0f) dist=%.0fm err=%.1fdeg q=(%.3f,%.3f,%.3f,%.3f) ps=%d f=%d a=%d wrote=%d stuck=%d offScr=%d scoped=%d zoom=%.2f vpOK=%d stale=%d alive=%d self=%d mate=%d far=%d off=%d cone=%d tgtMate=%d tgtKn=%d tgtHeadH=%.2f hH=%.2f hOK=%d src=%@ path=%@ foc=%.0f lead=(%.1f,%.1f,%.1f) trk=%d tLag=%.2f hSrc=%s",
                 targetName, best ? best.address : 0ULL,
                 best ? best.worldPos.x : 0.f, best ? best.worldPos.y : 0.f, best ? best.worldPos.z : 0.f,
                 tgt.x, tgt.y, tgt.z,
@@ -2394,7 +2429,7 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
             if (nowT - sCandLogAt > 6.0) {
                 sCandLogAt = nowT;
                 h([NSString stringWithFormat:
-                    @"aim(237) gates: players=%lu alive-rej=%d self-rej=%d mate-rej=%d far-rej=%d meas-rej=%d off-rej=%d cone-rej=%d candidates=%d fovPx=%.0f center=(%.0f,%.0f) eye=%.2f bone=%d adsEdges=%d trueSwaps=%d noSwaps=%d",
+                    @"aim(238) gates: players=%lu alive-rej=%d self-rej=%d mate-rej=%d far-rej=%d meas-rej=%d off-rej=%d cone-rej=%d candidates=%d fovPx=%.0f center=(%.0f,%.0f) eye=%.2f bone=%d adsEdges=%d trueSwaps=%d noSwaps=%d",
                     (unsigned long)players.count, rAlive, rSelf, rMate, rFar, rNoMeas, rOff, rCone, rOK,
                     fovPx, screenCenter.x, screenCenter.y,
                     [reader camEyeY], co ? 1 : 0,

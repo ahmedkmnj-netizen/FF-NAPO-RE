@@ -5409,6 +5409,97 @@ static uint64_t sAimLockAddr = 0;
             }
         }
     }
+    // ============================================================
+    // #238 — PATH C: THE HEAD WRAPPER'S OWN BODY-FRAME CENTRE.
+    // dump.cs JNHPMNJDKEN (TypeDefIndex 36644): part enum
+    // IPHCIFLEPML @0x64 (EPKKBKAKNIP Default=0 Head=1 Body=2),
+    // Vector3 slots @0x28/0x34/0x40/0x4C/0x74, bone id @0x80.
+    // Player carries FOUR wrappers (+0xBB8/+0xBC8/+0xF18/+0xF20) —
+    // every path above read at most two. Build-237: far bodies
+    // answer (0,0,0) on ALL world chains (headMiss p0=(0,0,0) at
+    // 82-97 m), so the pick's measured gate rejected every far
+    // candidate and the aim never engaged. But a wrapper is a plain
+    // managed object refilled per part — if its slot holds the
+    // centre in BODY FRAME (y = height over the feet column,
+    // |x|,|z| small), the world paths above reject it
+    // (y − feet.y ≈ −8) while feet.y + slot.y is THIS entity's own
+    // measured head height, read live this tick — never a table
+    // value, never pooled across bodies. Rules: only the
+    // enum==Head wrapper may answer; only the HEIGHT is taken
+    // (X/Z are always the live feet column, the #198 rule); the
+    // probe line below prints every slot raw (this entity AND the
+    // local player as same-session reference) so the next log
+    // proves whether the value tracks stance or sits static.
+    // ============================================================
+    if (bestSrc == 0) {
+        static const uint64_t kW[4] = {OFF_PLAYER_COLLIDER_A, OFF_PLAYER_COLLIDER_C,
+                                       OFF_PLAYER_COLLIDER_B, OFF_PLAYER_COLLIDER_D};
+        static const uint32_t kV[5] = {OFF_JNH_V0, OFF_JNH_V1, OFF_JNH_V2,
+                                       OFF_JNH_V3, OFF_JNH_V4};
+        for (int wi = 0; wi < 4; wi++) {
+            uint64_t wo = 0;
+            if (![mem read:entity + kW[wi] to:&wo size:8]) continue;
+            if (wo < 0x100000000ULL || wo > 0x800000000ULL) continue;
+            int32_t part = -1;
+            if (![mem read:wo + OFF_JNH_PART to:&part size:4]) continue;
+            if (part != 1) continue;              // EPKKBKAKNIP.Head only
+            for (int vi = 0; vi < 5; vi++) {
+                float wv[3];
+                if (![mem read:wo + kV[vi] to:wv size:12]) continue;
+                if (!isfinite(wv[0]) || !isfinite(wv[1]) || !isfinite(wv[2]))
+                    continue;
+                // body-frame head centre: height in band, on the axis
+                if (wv[1] < 0.85f || wv[1] > 2.15f) continue;
+                if (fabsf(wv[0]) > 0.45f || fabsf(wv[2]) > 0.45f) continue;
+                if (wv[1] > bestDy) {             // head = tallest in band
+                    bestDy = wv[1]; bestLat = 0.f; bestExtY = 0.f;
+                    bestP = (FFVector3){feet.x, feet.y + wv[1], feet.z};
+                    bestSrc = 20 + wi;            // 20..23 = #238 PATH C
+                }
+            }
+        }
+    }
+    {   // #238 probe — raw wrapper dump, one line / 10 s. `ent` is the
+        // body every other rung failed on; `LOC` is the local player
+        // (posePos-verified) as the same-session reference frame.
+        static CFAbsoluteTime sJnhAt = 0;
+        CFAbsoluteTime tJ = CFAbsoluteTimeGetCurrent();
+        if (tJ - sJnhAt > 10.0) {
+            sJnhAt = tJ;
+            void (^probe)(uint64_t, const char *) = ^(uint64_t ent, const char *tag) {
+                static const uint64_t kW[4] = {OFF_PLAYER_COLLIDER_A, OFF_PLAYER_COLLIDER_C,
+                                               OFF_PLAYER_COLLIDER_B, OFF_PLAYER_COLLIDER_D};
+                static const uint32_t kV[5] = {OFF_JNH_V0, OFF_JNH_V1, OFF_JNH_V2,
+                                               OFF_JNH_V3, OFF_JNH_V4};
+                NSMutableString *ms = [NSMutableString stringWithFormat:
+                    @"jnh238 %s e=0x%llX ", tag, (unsigned long long)ent];
+                for (int wi = 0; wi < 4; wi++) {
+                    uint64_t wo = 0;
+                    if (![mem read:ent + kW[wi] to:&wo size:8] ||
+                        wo < 0x100000000ULL || wo > 0x800000000ULL) {
+                        [ms appendFormat:@"W%d:null ", wi];
+                        continue;
+                    }
+                    int32_t part = -99;
+                    [mem read:wo + OFF_JNH_PART to:&part size:4];
+                    [ms appendFormat:@"W%d:p=%d[", wi, part];
+                    for (int vi = 0; vi < 5; vi++) {
+                        float wv[3] = {0.f, 0.f, 0.f};
+                        [mem read:wo + kV[vi] to:wv size:12];
+                        [ms appendFormat:@"(%.2f,%.2f,%.2f)",
+                                        (double)wv[0], (double)wv[1], (double)wv[2]];
+                    }
+                    [ms appendString:@"] "];
+                }
+                void (^hj)(NSString *) = self.logHandler;
+                if (hj) hj(ms);
+            };
+            probe(entity, "ent");
+            if (_localPlayer && _localPlayer.address &&
+                _localPlayer.address != entity)
+                probe(_localPlayer.address, "LOC");
+        }
+    }
     {   // one line per 10 s — the evidence for/against this source
         static CFAbsoluteTime sHbLogAt = 0;
         CFAbsoluteTime tHb = CFAbsoluteTimeGetCurrent();
