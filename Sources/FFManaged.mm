@@ -30,7 +30,7 @@ static void *sSetAimAssistMI     = NULL;   // Player.SetEAimAssitMode(EAimAssist
 static void *sCurModeSettingMI   = NULL;   // GameFacade.CurrentGameModeSetting()
 
 static int   sInitState = 0;               // 0 = not tried, 1 = ok, -1 = failed
-static char  sStatus[256] = "managed: not initialised";
+static char  sStatus[512] = "managed: not initialised";
 
 static void ffmgr_attach(void) {
     // cheap when the thread is already attached; required the first time
@@ -115,8 +115,31 @@ BOOL FFMgrInit(void) {
         p_get_method = (fn_class_get_method_from_name)dlsym(RTLD_DEFAULT,
                                                             "il2cpp_class_get_method_from_name");
     if (!p_get_method) {
+        // #232 — MISSING only proves ONE symbol is absent from
+        // RTLD_DEFAULT. FFCore resolves the rest through a
+        // UnityFramework/GameAssembly handle that this app (il2cpp
+        // linked static into the main executable) does not have, so
+        // the next build needs the full export inventory — which
+        // symbols are reachable globally (1) and which from the main
+        // image (2) — before anyone re-tries the managed bridge
+        // (Transform.get_position is the only way to a bone's world
+        // position while m_CachedPtr@0x10 reads zero).
+        static const char *kSym[] = {
+            "il2cpp_domain_get", "il2cpp_class_from_name",
+            "il2cpp_class_get_method_from_name", "il2cpp_class_get_methods",
+            "il2cpp_method_get_name", "il2cpp_class_get_field_from_name",
+            "il2cpp_field_get_offset", "il2cpp_thread_attach", NULL };
+        char inv[256]; int n = 0;
+        const struct mach_header *mh0 = _dyld_get_image_header(0);
+        for (int i = 0; kSym[i] && n < (int)sizeof(inv) - 40; i++) {
+            int g = dlsym(RTLD_DEFAULT, kSym[i]) != NULL;
+            int m = (mh0 && dlsym((void *)mh0, kSym[i]) != NULL);
+            n += snprintf(inv + n, sizeof(inv) - n, "%s%s%d%d",
+                          i ? " " : "", kSym[i] + 7, g, m);
+        }
         snprintf(sStatus, sizeof(sStatus),
-                 "managed: il2cpp_class_get_method_from_name MISSING");
+                 "managed: get_method MISSING | il2cpp sym[global main]=%s",
+                 inv);
         return NO;
     }
     if (!p_il2cpp_class_from_name) {

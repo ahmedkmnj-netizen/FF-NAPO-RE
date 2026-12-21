@@ -6660,6 +6660,86 @@ static int sPoseFreshN = 0, sPoseCarriedN = 0, sPoseLatN = 0;
     [self ffGraphHunt:entity feet:feet tag:[NSString stringWithFormat:@"lock:%@", nm]];
 }
 
+// ============================================================
+// #232 — headMiss: the aimProbe inventory for a body the PICK just
+// rejected as unmeasurable (meas-rej=11-13 of 14 in build-231).
+// aimProbe only ever ran for LOCKED targets, so the failing bodies
+// were never inspected. One line per 10 s names the first of them
+// and prints every field that could still hold its REAL head as
+// dy/lat against its own feet: -999 = pointer null, -888 = vector
+// unreadable. #233 gates on this evidence, never on a guess.
+// ============================================================
+- (void)ffHeadMissDiag:(FFPlayer *)p {
+    if (!p || !p.address) return;
+    static CFAbsoluteTime sAt = 0;
+    CFAbsoluteTime t = CFAbsoluteTimeGetCurrent();
+    if (t - sAt < 10.0) return;
+    sAt = t;
+    FFMemory *mem = [FFMemory shared];
+    uint64_t entity = p.address;
+    FFVector3 feet = p.worldPos;
+    NSMutableString *ms = [NSMutableString string];
+    static const uint64_t kP[5] = {0x710, 0x710, 0xBB8, 0xBB8, 0xF18};
+    static const uint32_t kI[5] = {0x104, 0x114, 0x18C, 0x1B4, 0x04C};
+    for (int c = 0; c < 5; c++) {
+        uint64_t obj = 0;
+        float dy = 999.f, lat = 999.f;
+        if (![mem read:entity + kP[c] to:&obj size:8] ||
+            obj < 0x100000000ULL || obj > 0x800000000ULL) {
+            dy = -999.f;                      // pointer null
+        } else {
+            float v[3];
+            if ([mem read:obj + kI[c] to:v size:12] && isfinite(v[0]) &&
+                isfinite(v[1]) && isfinite(v[2])) {
+                dy = v[1] - feet.y;
+                lat = sqrtf((v[0] - feet.x) * (v[0] - feet.x) +
+                            (v[2] - feet.z) * (v[2] - feet.z));
+            } else {
+                dy = -888.f;                  // pointer live, vector dead
+            }
+        }
+        [ms appendFormat:@" %u:%.1f/%.1f", (unsigned)(kP[c] & 0xFFF), dy, lat];
+    }
+    // bone dict → head node → Transform → raw position field
+    uint64_t helper = 0, dict = 0, hd = 0, tr = 0, nat = 0;
+    float ndy = 999.f, nlat = 999.f;
+    if ([mem read:entity + OFF_PLAYER_BONE_HELPER to:&helper size:8] &&
+        helper > 0x100000000ULL && helper < 0x800000000ULL &&
+        [mem read:helper + OFF_BONE_HELPER_DICT to:&dict size:8] &&
+        dict > 0x100000000ULL && dict < 0x800000000ULL) {
+        uint64_t ch = 0, nk = 0;
+        NSMutableArray<NSString *> *kk = [NSMutableArray array];
+        [self ffScanBoneDict:dict head:&hd chest:&ch neck:&nk keys:kk];
+    }
+    if (hd > 0x100000000ULL && hd < 0x800000000ULL &&
+        [mem read:hd + OFF_NODE_TRANSFORM to:&tr size:8] &&
+        tr > 0x100000000ULL && tr < 0x800000000ULL) {
+        [mem read:tr + OFF_MANAGED_CACHED_PTR to:&nat size:8];
+        // managed Transform → its native (if any) → the position field
+        uint64_t use = (nat > 0x100000000ULL && nat < 0x800000000ULL)
+                       ? nat : 0;
+        float v[3];
+        int ro = (_posOffset > 0) ? _posOffset : 0x58;
+        if (use && [mem read:use + (uint64_t)ro to:v size:12] &&
+            isfinite(v[0]) && isfinite(v[1]) && isfinite(v[2])) {
+            ndy = v[1] - feet.y;
+            nlat = sqrtf((v[0] - feet.x) * (v[0] - feet.x) +
+                         (v[2] - feet.z) * (v[2] - feet.z));
+        } else {
+            ndy = use ? -888.f : -999.f;      // no native / field dead
+        }
+    } else {
+        ndy = -999.f;                         // no node / no Transform
+    }
+    [self log:[NSString stringWithFormat:
+        @"headMiss: %@ e=0x%llX feet=(%.1f,%.1f,%.1f) chain[off:dy/lat]=%@ | "
+        @"dict=0x%llX head=0x%llX tr=0x%llX nat=0x%llX node58=%.1f/%.1f",
+        p.name.length ? p.name : @"?", (unsigned long long)entity,
+        feet.x, feet.y, feet.z, ms,
+        (unsigned long long)dict, (unsigned long long)hd,
+        (unsigned long long)tr, (unsigned long long)nat, ndy, nlat]];
+}
+
 #if FF_DIAG_BONES   // #218 — real ffGraphHunt/ffHeadHunt/ffNodeDump
 - (void)ffGraphHunt:(uint64_t)entity feet:(FFVector3)feet tag:(NSString *)tag {
     if (!entity || entity < 0x100000000ULL || entity > 0x800000000ULL) return;

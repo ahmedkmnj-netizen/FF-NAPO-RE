@@ -143,6 +143,12 @@ float FFPlayerChestHeight(FFPlayer *p);
                     out:(FFVector3 *)out lat:(float *)lat;
 - (BOOL)refreshHeadFor:(FFPlayer *)p;
 
+// #232 — one 10 s field-inventory line for a body the aim pick just
+// rejected as unmeasurable (meas-rej): every pointer that could still
+// hold its real head, as dy/lat against its own feet. aimProbe only
+// ran for LOCKED targets, so the failing 11-13 of 14 were never seen.
+- (void)ffHeadMissDiag:(FFPlayer *)p;
+
 // #204 — DEDICATED 60 Hz HEAD TRACKER for the locked target.
 // Runs once per aim tick (not once per pose-refresh window), keeps a
 // 1.6 s ring of that body's FEET and a measured head-minus-feet offset,
