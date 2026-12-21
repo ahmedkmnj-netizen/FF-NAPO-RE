@@ -29,6 +29,8 @@ static void *sTransformKlass = NULL;
 static void *sPlayerKlass    = NULL;
 static void *sFacadeKlass    = NULL;
 
+static char  sInjDetail[176] = "";          // #234 script one-shot detail (used by FFMgrStatusString below)
+
 static void *sGetPositionMI      = NULL;   // Transform.get_position()
 static void *sSetAimRotMI        = NULL;   // Player.SetAimRotation(Quaternion,bool)
 static void *sSetAimAssistMI     = NULL;   // Player.SetEAimAssitMode(EAimAssist)
@@ -306,7 +308,6 @@ uint64_t FFMgrCurrentGameModeSetting(void) {
 static void *sInjFn = NULL;
 static int   sInjState = 0;        // 0 untried / 1 resolved / -1 dead
 static int   sInjCalls = 0;        // attempts so far (trampoline window = 3)
-static char  sInjDetail[176] = "";
 static sigjmp_buf sInjJmp;
 static pthread_t  sInjThread;
 
