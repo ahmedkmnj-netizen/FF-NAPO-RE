@@ -5231,6 +5231,34 @@ static uint64_t sAimLockAddr = 0;
 // applied to every body's PATH D height. 0 until first learned.
 static float sPathDCal = 0.f;
 
+// #241 — pose-measured head heights per entity (ffPosePos records every
+// fresh/carry success). PATH D learns sPathDCal from the SAME body when
+// both sources have answered recently: delta = poseDy − rawCentreY.
+// (The #240 LOC route could never learn: the local player's candidate
+// list has no single-capsule 1.60 entry — natBox239 LOC shows only
+// bone-local ≈0.18 triples, so winY stayed −999 and cal stayed 0.00.)
+static struct { uint64_t ent; float dy; CFAbsoluteTime at; } sPoseDyMap[16];
+static int sPoseDyNext = 0;
+static void ffPoseDyRecord(uint64_t ent, float dy) {
+    if (!ent || !(dy > 0.20f && dy < 2.40f)) return;
+    CFAbsoluteTime t = CFAbsoluteTimeGetCurrent();
+    for (int i = 0; i < 16; i++)
+        if (sPoseDyMap[i].ent == ent) {
+            sPoseDyMap[i].dy = dy; sPoseDyMap[i].at = t; return;
+        }
+    int s = sPoseDyNext; sPoseDyNext = (sPoseDyNext + 1) & 15;
+    sPoseDyMap[s].ent = ent; sPoseDyMap[s].dy = dy; sPoseDyMap[s].at = t;
+}
+static BOOL ffPoseDyLookup(uint64_t ent, float *dy) {
+    for (int i = 0; i < 16; i++)
+        if (sPoseDyMap[i].ent == ent &&
+            CFAbsoluteTimeGetCurrent() - sPoseDyMap[i].at < 5.0) {
+            if (dy) *dy = sPoseDyMap[i].dy;
+            return YES;
+        }
+    return NO;
+}
+
 - (void)ffNatBoxProbe:(uint64_t)ent tag:(const char *)tag {
     int slot = (tag && tag[0] == 'L') ? 1 : 0;   // separate throttle per tag
     static CFAbsoluteTime sNatAt[2] = {0, 0};
@@ -5261,7 +5289,6 @@ static float sPathDCal = 0.f;
     }
     NSMutableString *ms = [NSMutableString stringWithFormat:
         @"natBox239 %s e=0x%llX cands=%d ", tag, (unsigned long long)ent, cn];
-    float winY = -999.f;   // #240: tallest in-band raw y (PATH D winner)
     for (int ci = 0; ci < cn; ci++) {
         uint64_t nat = 0;
         if (![mem read:cands[ci] + OFF_MANAGED_CACHED_PTR to:&nat size:8] ||
@@ -5271,31 +5298,9 @@ static float sPathDCal = 0.f;
         }
         float b6[6] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
         [mem read:nat + 0x80 to:b6 size:24];   // +0x80 centre? + +0x8C extent?
-        // #240: track the PATH D winner (same gates, raw pre-calibration)
-        if (isfinite(b6[0]) && isfinite(b6[1]) && isfinite(b6[2]) &&
-            b6[1] >= 0.45f && b6[1] <= 2.15f &&
-            fabsf(b6[0]) <= 0.60f && fabsf(b6[2]) <= 0.60f && b6[1] > winY)
-            winY = b6[1];
         [ms appendFormat:@"C%d:(%.2f,%.2f,%.2f|%.2f,%.2f,%.2f) ",
                         ci, (double)b6[0], (double)b6[1], (double)b6[2],
                             (double)b6[3], (double)b6[4], (double)b6[5]];
-    }
-    if (slot == 1 && winY > -900.f) {
-        // #240 CALIBRATION: the local player has BOTH truths — the posePos
-        // head point dy (what every other rung aims at) and the PATH D
-        // capsule centre. delta = poseDy − winY converts capsule-centre
-        // heights into head-point heights for every body.
-        FFPosCache pcL = {0};
-        FFVector3 wpL = [self readWorldPosC:ent cache:&pcL];
-        FFVector3 phL = {0.f, 0.f, 0.f};
-        if (isfinite(wpL.x) && wpL.y != 0.f &&
-            [self ffPosePos:ent feet:wpL out:&phL]) {
-            float poseDy = phL.y - wpL.y;
-            float dlt = poseDy - winY;
-            if (dlt > -0.60f && dlt < 0.30f) sPathDCal = dlt;
-            [ms appendFormat:@"poseDy=%.2f winY=%.2f cal=%.2f ",
-                            (double)poseDy, (double)winY, (double)sPathDCal];
-        }
     }
     void (^hn)(NSString *) = self.logHandler;
     if (hn) hn(ms);
@@ -5332,6 +5337,9 @@ static float sPathDCal = 0.f;
     int bestSrc = 0;   // 1 single, 2 list, 3/4 JNH in-class, 10..19 chain kP[kI]
     float bestExtY = 0.f, bestLat = 0.f;
     float winBv[3] = {0.f, 0.f, 0.f};   // #240 PATH D winning triple (diag)
+    float bestRawY = -999.f;   // #241 calibration candidate (tallest raw)
+    float learnedP = 0.f;      // #241: pose dy that calibrated THIS body
+    BOOL  learnedPOK = NO;
     float rawDy[4] = {999.f, 999.f, 999.f, 999.f};
     float rawLat[4] = {999.f, 999.f, 999.f, 999.f};   // #233: why-gated
     int rawN = 0;
@@ -5528,32 +5536,18 @@ static float sPathDCal = 0.f;
     //    centre → point. Band widened to [0.45, 2.15] so calibrated
     //    PRONE heads (~0.7 raw → ~0.44) are covered too; post-cal band
     //    [0.25, 2.30] re-checked after the shift.
-    //  * LEAN: the point used the feet column (lat=0) — a running head
-    //    leans forward of the feet, which is exactly "ESP head không
-    //    dính đầu thật". bv x/z (body frame: x=right, z=forward) are now
-    //    rotated by this body's travel heading from its feet ring and
-    //    speed-scaled (still body ⇒ no lean), clamped to 0.35 m.
+    //  * LEAN (history): the point used the feet column (lat=0) — a
+    //    running head leans forward of the feet, which is exactly
+    //    "ESP head không dính đầu thật".
+    //    #241 ABANDONED BLOOPER (XE XOÁ): the #240 "lean" rotated bv
+    //    x/z by the feet-ring travel heading. bv is a static model
+    //    constant — build-240 logs show IDENTICAL winBv=(0.48,1.60,0.00)
+    //    for unrelated entities while running in different headings, so
+    //    rotating it only injected heading-dependent lateral error
+    //    ("lúc lệch lúc không"). #241 removes the rotation outright:
+    //    point = feet column + calibrated height, nothing else.
     // ============================================================
     if (bestSrc == 0) {
-        float hUx = 0.f, hUz = 0.f, hScale = 0.f;   // travel heading unit
-        {
-            FFHeadTrk *ts = ffTrkFor(entity);
-            if (ts && ts->n >= 6) {
-                int ia = (ts->head + FF_TRK_RING - 1) % FF_TRK_RING;
-                int ib = (ts->head + FF_TRK_RING - 6) % FF_TRK_RING;
-                float dt = (float)(ts->at[ia] - ts->at[ib]);
-                if (dt > 0.02f && dt < 0.30f) {
-                    float vx = ts->feet[ia].x - ts->feet[ib].x;
-                    float vz = ts->feet[ia].z - ts->feet[ib].z;
-                    float disp = sqrtf(vx * vx + vz * vz);
-                    float spd = disp / dt;
-                    if (spd > 0.05f && spd < 12.f && disp > 1e-4f) {
-                        hUx = vx / disp; hUz = vz / disp;
-                        hScale = spd / 2.5f; if (hScale > 1.f) hScale = 1.f;
-                    }
-                }
-            }
-        }
         for (int ci = 0; ci < cn; ci++) {
             uint64_t nat = 0;
             if (![mem read:cands[ci] + OFF_MANAGED_CACHED_PTR to:&nat size:8])
@@ -5565,23 +5559,32 @@ static float sPathDCal = 0.f;
                 continue;
             if (bv[1] < 0.45f || bv[1] > 2.15f) continue;   // raw band (prone incl.)
             if (fabsf(bv[0]) > 0.60f || fabsf(bv[2]) > 0.60f) continue;
-            float yUse = bv[1] + sPathDCal;    // centre → head point (#240)
+            if (bv[1] > bestRawY) bestRawY = bv[1];  // #241 calibration cand
+            // #241 — record THIS body's measured pose dy; the global
+            // delta is learned once, below, from the winning capsule
+            // (learning per-candidate would mix different capsules).
+            {
+                float pdy = 0.f;
+                if (ffPoseDyLookup(entity, &pdy)) { learnedP = pdy; learnedPOK = YES; }
+            }
+            float yUse = bv[1] + sPathDCal;    // centre → head point
             if (yUse < 0.25f || yUse > 2.30f) continue;
             if (yUse > bestDy) {               // highest small capsule = head
                 bestDy = yUse; bestLat = 0.f; bestExtY = 0.f;
                 winBv[0] = bv[0]; winBv[1] = bv[1]; winBv[2] = bv[2];
-                float lx = 0.f, lz = 0.f;
-                if (hScale > 0.f) {
-                    float leanF = bv[2] * hScale;   // body-frame forward
-                    float leanR = bv[0] * hScale;   // body-frame right
-                    lx = hUx * leanF + hUz * leanR; // right = (hUz, -hUx)
-                    lz = hUz * leanF - hUx * leanR;
-                    float lm = sqrtf(lx * lx + lz * lz);
-                    if (lm > 0.35f) { float k = 0.35f / lm; lx *= k; lz *= k; }
-                }
-                bestP = (FFVector3){feet.x + lx, feet.y + yUse, feet.z + lz};
+                bestP = (FFVector3){feet.x, feet.y + yUse, feet.z};
                 bestSrc = 30 + ci;              // 30..37 = PATH D
             }
+        }
+    }
+    if (bestSrc >= 30 && bestSrc <= 37 && learnedPOK && bestRawY > -900.f) {
+        // #241 calibrate: delta = measured pose head − winning raw
+        // centre. Expected ≈ 1.34 − 1.60 = −0.26. Smooths globally;
+        // first-ever sample sets the value outright.
+        float dlt = learnedP - bestRawY;
+        if (dlt > -0.60f && dlt < 0.30f) {
+            if (sPathDCal == 0.f) sPathDCal = dlt;
+            else sPathDCal = 0.85f * sPathDCal + 0.15f * dlt;
         }
     }
     {   // one line per 10 s — the evidence for/against this source
@@ -6705,6 +6708,7 @@ static int sPoseFreshN = 0, sPoseCarriedN = 0, sPoseLatN = 0;
         sMemo[slot].h = got;
         sMemo[slot].f = feet;
         sMemo[slot].t = tNow;
+        ffPoseDyRecord(entity, got.y - feet.y);   // #241 calibration source
         if (out) *out = got;
         return YES;
     }
@@ -6740,6 +6744,7 @@ static int sPoseFreshN = 0, sPoseCarriedN = 0, sPoseLatN = 0;
         if (fdx * fdx + fdz * fdz < 625.0f &&      // < 25 m: not a respawn
             mdy > 0.30f && mdy < 2.25f) {
             sPoseCarriedN++;
+            ffPoseDyRecord(entity, mdy);            // #241 (carry = last fresh dy)
             got = (FFVector3){ feet.x, feet.y + mdy, feet.z };
             if (out) *out = got;
             return YES;
