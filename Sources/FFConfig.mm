@@ -30,6 +30,7 @@
     _espDistance = YES;
     _espSnapline = NO;
     _espSkeleton = NO;
+    _espHeadDot = YES;   // #239: head-bone dot on by default
     _espTeammate = NO; // #139: hidden by default, prevents teammate/enemy swap flicker
     _espMaxDistance = 300.0f;
     
@@ -82,6 +83,7 @@
     [ud setBool:_espDistance forKey:@"espDistance"];
     [ud setBool:_espSnapline forKey:@"espSnapline"];
     [ud setBool:_espSkeleton forKey:@"espSkeleton"];
+    [ud setBool:_espHeadDot forKey:@"espHeadDot"];
     [ud setBool:_espTeammate forKey:@"espTeammate"]; // #139
     [ud setFloat:_espMaxDistance forKey:@"espMaxDistance"];
     

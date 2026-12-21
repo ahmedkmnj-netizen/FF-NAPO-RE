@@ -5216,6 +5216,63 @@ static uint64_t sAimLockAddr = 0;
 }
 
 // ================================================================
+// #239 — natBox239 PROBE: every hitbox candidate's native +0x80
+// triple (centre hypothesis) + the next Vector3 @+0x8C (extent
+// hypothesis), for the unresolved entity (`ent`) and the local
+// player (`LOC`, head posePos-verified) as same-session reference.
+// One line / 10 s per tag. This is the audit trail for PATH D:
+// if LOC's winning candidate reads y ≈ posePos head dy (stand
+// 1.34 → capsule centre ~1.4–1.55) the frame is body-root; if every
+// triple is ~0.1 or ~25 the rung stays silent and we learn why.
+// ================================================================
+- (void)ffNatBoxProbe:(uint64_t)ent tag:(const char *)tag {
+    int slot = (tag && tag[0] == 'L') ? 1 : 0;   // separate throttle per tag
+    static CFAbsoluteTime sNatAt[2] = {0, 0};
+    CFAbsoluteTime tN = CFAbsoluteTimeGetCurrent();
+    if (tN - sNatAt[slot] < 10.0) return;
+    sNatAt[slot] = tN;
+    if (!ent) return;
+    FFMemory *mem = [FFMemory shared];
+    uint64_t cands[10]; int cn = 0;
+    uint64_t m1 = 0;
+    if ([mem read:ent + OFF_PLAYER_HITBOX_SINGLE to:&m1 size:8] &&
+        m1 > 0x100000000ULL && m1 < 0x800000000ULL) cands[cn++] = m1;
+    uint64_t lst = 0;
+    if ([mem read:ent + OFF_PLAYER_HITBOX_LIST to:&lst size:8] &&
+        lst > 0x100000000ULL && lst < 0x800000000ULL) {
+        uint64_t items = 0; int32_t sz = 0;
+        if ([mem read:lst + 0x10 to:&items size:8] &&
+            [mem read:lst + 0x18 to:&sz size:4] &&
+            items > 0x100000000ULL && items < 0x800000000ULL &&
+            sz > 0 && sz <= 32) {
+            for (int i = 0; i < sz && cn < 10; i++) {
+                uint64_t e = 0;
+                if ([mem read:items + 0x20 + (uint64_t)i * 8 to:&e size:8] &&
+                    e > 0x100000000ULL && e < 0x800000000ULL)
+                    cands[cn++] = e;
+            }
+        }
+    }
+    NSMutableString *ms = [NSMutableString stringWithFormat:
+        @"natBox239 %s e=0x%llX cands=%d ", tag, (unsigned long long)ent, cn];
+    for (int ci = 0; ci < cn; ci++) {
+        uint64_t nat = 0;
+        if (![mem read:cands[ci] + OFF_MANAGED_CACHED_PTR to:&nat size:8] ||
+            nat < 0x100000000ULL || nat > 0x800000000ULL) {
+            [ms appendFormat:@"C%d:null ", ci];
+            continue;
+        }
+        float b6[6] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        [mem read:nat + 0x80 to:b6 size:24];   // +0x80 centre? + +0x8C extent?
+        [ms appendFormat:@"C%d:(%.2f,%.2f,%.2f|%.2f,%.2f,%.2f) ",
+                        ci, (double)b6[0], (double)b6[1], (double)b6[2],
+                            (double)b6[3], (double)b6[4], (double)b6[5]];
+    }
+    void (^hn)(NSString *) = self.logHandler;
+    if (hn) hn(ms);
+}
+
+// ================================================================
 // #230 — HITBOX HEAD: the live coordinate the bone chains can't give.
 // ================================================================
 // dump.cs (class Player :1336190) collider field table:
@@ -5410,93 +5467,46 @@ static uint64_t sAimLockAddr = 0;
         }
     }
     // ============================================================
-    // #238 — PATH C: THE HEAD WRAPPER'S OWN BODY-FRAME CENTRE.
-    // dump.cs JNHPMNJDKEN (TypeDefIndex 36644): part enum
-    // IPHCIFLEPML @0x64 (EPKKBKAKNIP Default=0 Head=1 Body=2),
-    // Vector3 slots @0x28/0x34/0x40/0x4C/0x74, bone id @0x80.
-    // Player carries FOUR wrappers (+0xBB8/+0xBC8/+0xF18/+0xF20) —
-    // every path above read at most two. Build-237: far bodies
-    // answer (0,0,0) on ALL world chains (headMiss p0=(0,0,0) at
-    // 82-97 m), so the pick's measured gate rejected every far
-    // candidate and the aim never engaged. But a wrapper is a plain
-    // managed object refilled per part — if its slot holds the
-    // centre in BODY FRAME (y = height over the feet column,
-    // |x|,|z| small), the world paths above reject it
-    // (y − feet.y ≈ −8) while feet.y + slot.y is THIS entity's own
-    // measured head height, read live this tick — never a table
-    // value, never pooled across bodies. Rules: only the
-    // enum==Head wrapper may answer; only the HEIGHT is taken
-    // (X/Z are always the live feet column, the #198 rule); the
-    // probe line below prints every slot raw (this entity AND the
-    // local player as same-session reference) so the next log
-    // proves whether the value tracks stance or sits static.
+    // #239 — PATH D: NATIVE COLLIDER LOCAL CENTRE (the far rung).
+    // Build-238 verdicts that force this path:
+    //  * PATH C is DEAD — jnh238 probe (3 samples): part enum reads 0
+    //    on every wrapper (never Head=1), slots hold WORLD points for
+    //    the local player and all-zero for remotes. Removed.
+    //  * But the 238 headBox lines prove remote NATIVE colliders are
+    //    ALIVE while every managed/world chain is zero: cands=8,
+    //    nat0 valid, and the nat+0x80 y-sample answered 1.6 / 1.2 /
+    //    1.6 / 1.0 — different per entity, i.e. per-body data. Unity
+    //    native Collider stores its AABB in LOCAL space, which is why
+    //    the #231 latch (world-frame patterns over the feet) never
+    //    matched (`aabb=+0x0` for two builds).
+    // If the +0x80 triple is the centre in body-root frame, its y is
+    // THIS body's part height read live this tick — measured, never a
+    // table value. Gates are the safety: finite, y in [0.85, 2.15],
+    // |x|,|z| <= 0.60, tallest in band wins (the head capsule is the
+    // highest small collider). World-frame data (y ≈ feet.y ≈ 25)
+    // and bone-local data (y ≈ 0.1) both fail the band → the rung can
+    // only fire when the frame really is body-root. Only the HEIGHT
+    // is taken; X/Z stay on the live feet column (#198 rule). The
+    // natBox239 probe below prints every candidate's triple so the
+    // log audits exactly what fired (src 30..37 = PATH D).
     // ============================================================
     if (bestSrc == 0) {
-        static const uint64_t kW[4] = {OFF_PLAYER_COLLIDER_A, OFF_PLAYER_COLLIDER_C,
-                                       OFF_PLAYER_COLLIDER_B, OFF_PLAYER_COLLIDER_D};
-        static const uint32_t kV[5] = {OFF_JNH_V0, OFF_JNH_V1, OFF_JNH_V2,
-                                       OFF_JNH_V3, OFF_JNH_V4};
-        for (int wi = 0; wi < 4; wi++) {
-            uint64_t wo = 0;
-            if (![mem read:entity + kW[wi] to:&wo size:8]) continue;
-            if (wo < 0x100000000ULL || wo > 0x800000000ULL) continue;
-            int32_t part = -1;
-            if (![mem read:wo + OFF_JNH_PART to:&part size:4]) continue;
-            if (part != 1) continue;              // EPKKBKAKNIP.Head only
-            for (int vi = 0; vi < 5; vi++) {
-                float wv[3];
-                if (![mem read:wo + kV[vi] to:wv size:12]) continue;
-                if (!isfinite(wv[0]) || !isfinite(wv[1]) || !isfinite(wv[2]))
-                    continue;
-                // body-frame head centre: height in band, on the axis
-                if (wv[1] < 0.85f || wv[1] > 2.15f) continue;
-                if (fabsf(wv[0]) > 0.45f || fabsf(wv[2]) > 0.45f) continue;
-                if (wv[1] > bestDy) {             // head = tallest in band
-                    bestDy = wv[1]; bestLat = 0.f; bestExtY = 0.f;
-                    bestP = (FFVector3){feet.x, feet.y + wv[1], feet.z};
-                    bestSrc = 20 + wi;            // 20..23 = #238 PATH C
-                }
+        for (int ci = 0; ci < cn; ci++) {
+            uint64_t nat = 0;
+            if (![mem read:cands[ci] + OFF_MANAGED_CACHED_PTR to:&nat size:8])
+                continue;
+            if (nat < 0x100000000ULL || nat > 0x800000000ULL) continue;
+            float bv[3];
+            if (![mem read:nat + 0x80 to:bv size:12]) continue;
+            if (!isfinite(bv[0]) || !isfinite(bv[1]) || !isfinite(bv[2]))
+                continue;
+            if (bv[1] < 0.85f || bv[1] > 2.15f) continue;   // head band
+            if (fabsf(bv[0]) > 0.60f || fabsf(bv[2]) > 0.60f) continue;
+            if (bv[1] > bestDy) {               // highest small capsule = head
+                bestDy = bv[1]; bestLat = 0.f; bestExtY = 0.f;
+                bestP = (FFVector3){feet.x, feet.y + bv[1], feet.z};
+                bestSrc = 30 + ci;              // 30..37 = #239 PATH D
             }
-        }
-    }
-    {   // #238 probe — raw wrapper dump, one line / 10 s. `ent` is the
-        // body every other rung failed on; `LOC` is the local player
-        // (posePos-verified) as the same-session reference frame.
-        static CFAbsoluteTime sJnhAt = 0;
-        CFAbsoluteTime tJ = CFAbsoluteTimeGetCurrent();
-        if (tJ - sJnhAt > 10.0) {
-            sJnhAt = tJ;
-            void (^probe)(uint64_t, const char *) = ^(uint64_t ent, const char *tag) {
-                static const uint64_t kW[4] = {OFF_PLAYER_COLLIDER_A, OFF_PLAYER_COLLIDER_C,
-                                               OFF_PLAYER_COLLIDER_B, OFF_PLAYER_COLLIDER_D};
-                static const uint32_t kV[5] = {OFF_JNH_V0, OFF_JNH_V1, OFF_JNH_V2,
-                                               OFF_JNH_V3, OFF_JNH_V4};
-                NSMutableString *ms = [NSMutableString stringWithFormat:
-                    @"jnh238 %s e=0x%llX ", tag, (unsigned long long)ent];
-                for (int wi = 0; wi < 4; wi++) {
-                    uint64_t wo = 0;
-                    if (![mem read:ent + kW[wi] to:&wo size:8] ||
-                        wo < 0x100000000ULL || wo > 0x800000000ULL) {
-                        [ms appendFormat:@"W%d:null ", wi];
-                        continue;
-                    }
-                    int32_t part = -99;
-                    [mem read:wo + OFF_JNH_PART to:&part size:4];
-                    [ms appendFormat:@"W%d:p=%d[", wi, part];
-                    for (int vi = 0; vi < 5; vi++) {
-                        float wv[3] = {0.f, 0.f, 0.f};
-                        [mem read:wo + kV[vi] to:wv size:12];
-                        [ms appendFormat:@"(%.2f,%.2f,%.2f)",
-                                        (double)wv[0], (double)wv[1], (double)wv[2]];
-                    }
-                    [ms appendString:@"] "];
-                }
-                void (^hj)(NSString *) = self.logHandler;
-                if (hj) hj(ms);
-            };
-            probe(entity, "ent");
-            if (_localPlayer && _localPlayer != entity)
-                probe(_localPlayer, "LOC");   // ivar is the uint64 ADDRESS
         }
     }
     {   // one line per 10 s — the evidence for/against this source
@@ -5538,6 +5548,10 @@ static uint64_t sAimLockAddr = 0;
                 bestSrc, (double)bestDy, (double)bestLat, (double)bestExtY]);
         }
     }
+    // #239 probe (self-throttled 10 s/tag): audit PATH D's raw triples.
+    [self ffNatBoxProbe:entity tag:"ent"];
+    if (_localPlayer && _localPlayer != entity)
+        [self ffNatBoxProbe:_localPlayer tag:"LOC"];   // uint64 ADDRESS ivar
     if (bestSrc == 0) return NO;
     *out = bestP;
     return YES;

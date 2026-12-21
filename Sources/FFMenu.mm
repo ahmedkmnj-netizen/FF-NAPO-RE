@@ -54,6 +54,7 @@
     [self addToggle:@"Name" get:^BOOL{ return cfg.espName; } set:^(BOOL v){ cfg.espName = v; } atY:&y];
     [self addToggle:@"Distance" get:^BOOL{ return cfg.espDistance; } set:^(BOOL v){ cfg.espDistance = v; } atY:&y];
     [self addToggle:@"Snapline" get:^BOOL{ return cfg.espSnapline; } set:^(BOOL v){ cfg.espSnapline = v; } atY:&y];
+    [self addToggle:@"Head bone" get:^BOOL{ return cfg.espHeadDot; } set:^(BOOL v){ cfg.espHeadDot = v; } atY:&y];   // #239
     // #155: teammate drawing is HARD-OFF (user requirement — ESP must
     // never draw teammates). The toggle was removed; cfg.espTeammate is
     // retained for config-compat but never read by the ESP.

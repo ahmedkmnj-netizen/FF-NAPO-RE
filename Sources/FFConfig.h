@@ -17,6 +17,7 @@
 @property (nonatomic) BOOL espDistance;
 @property (nonatomic) BOOL espSnapline;
 @property (nonatomic) BOOL espSkeleton;
+@property (nonatomic) BOOL espHeadDot;   // #239 ESP head-bone dot (measured solid / estimated hollow)
 // #139: draw teammates. Default OFF so a teammate never flips into/out of
 // the draw set when an enemy enters/leaves the radius (the old allMateFrame
 // logic drew mates ONLY while no enemy was present, then switched to enemies

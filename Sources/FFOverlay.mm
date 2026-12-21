@@ -265,6 +265,7 @@ CGPoint FFESPProject(FFGameReader *reader, FFVector3 w, CGFloat VW, CGFloat VH);
 
     CGMutablePathRef red  = CGPathCreateMutable();   // enemy boxes + snaplines
     CGMutablePathRef headDot = CGPathCreateMutable(); // exact aim point (head bone)
+    CGMutablePathRef headEst = CGPathCreateMutable(); // #239 estimated head (unmeasured, hollow)
     CGMutablePathRef blue = CGPathCreateMutable();   // teammate boxes (unused — hard-off)
     CGMutablePathRef orange = CGPathCreateMutable(); // prone/knocked enemies
     CGMutablePathRef dead = CGPathCreateMutable();   // dead enemies (dim grey + empty bar)
@@ -331,25 +332,36 @@ CGPoint FFESPProject(FFGameReader *reader, FFVector3 w, CGFloat VW, CGFloat VH);
             // it can only be off the enemy if the box is.
             // ============================================================
             float hOff = 0.f;
-            BOOL have = NO;
+            BOOL have = NO, meas = NO;
             if (locked) {
                 FFVector3 lh = {0.f, 0.f, 0.f};
                 float age = 0.f;
                 if ([reader ffAimLockHead:&lh ageS:&age] && age < 0.25f) {
                     hOff = lh.y - p.worldPos.y;      // measured, this body
                     have = (hOff > 0.25f && hOff < 2.10f);
+                    meas = have;
                 }
             } else if (p.headBoneOK) {
                 hOff = p.headPos.y - p.worldPos.y;
                 have = (hOff > 0.25f && hOff < 2.10f);
+                meas = have;
+            } else if (cfg.espHeadDot) {
+                // #239 — ESP HEAD BONE for every enemy (user ask). No
+                // measured head this frame: show the ESTIMATE (the
+                // table/carry height sitting in headPos) as a hollow
+                // yellow dot, so the user can SEE where the head is
+                // believed to be without it masquerading as a
+                // measurement — solid yellow = measured, hollow = guess.
+                float eOff = p.headPos.y - p.worldPos.y;
+                if (eOff > 0.25f && eOff < 2.10f) { hOff = eOff; have = YES; }
             }
             if (have) {
                 FFVector3 ap = p.worldPos; ap.y += hOff;
                 CGPoint ad = FFESPProject(reader, ap, VW, VH);
                 CGPoint bg = FFESPProject(reader, p.worldPos, VW, VH);
                 if (isfinite(ad.x) && isfinite(ad.y)) {
-                    CGFloat r = locked ? 5.f : 2.f;
-                    CGPathAddEllipseInRect(headDot, NULL,
+                    CGFloat r = locked ? 5.f : (meas ? 3.f : 2.5f);
+                    CGPathAddEllipseInRect(meas ? headDot : headEst, NULL,
                         CGRectMake(ad.x - r, ad.y - r, r * 2.f, r * 2.f));
                     if (locked && isfinite(bg.x) && isfinite(bg.y)) {
                         // aim column: the measured head down to this body's
@@ -412,6 +424,11 @@ CGPoint FFESPProject(FFGameReader *reader, FFVector3 w, CGFloat VW, CGFloat VH);
     [[UIColor colorWithRed:1 green:1 blue:0 alpha:0.95] setFill];
     CGContextAddPath(ctx, headDot);
     CGContextFillPath(ctx);
+    // #239 estimated head bones — hollow yellow (unmeasured estimate)
+    [[UIColor colorWithRed:1 green:1 blue:0 alpha:0.9] setStroke];
+    CGContextSetLineWidth(ctx, 1.5);
+    CGContextAddPath(ctx, headEst);
+    CGContextStrokePath(ctx);
 
     // #155 dead enemy — dim grey (distinct from alive)
     [[UIColor colorWithRed:0.45 green:0.45 blue:0.45 alpha:0.8] setStroke];
@@ -421,6 +438,7 @@ CGPoint FFESPProject(FFGameReader *reader, FFVector3 w, CGFloat VW, CGFloat VH);
 
     CGPathRelease(red);
     CGPathRelease(headDot);
+    CGPathRelease(headEst);
     CGPathRelease(blue);
     CGPathRelease(orange);
     CGPathRelease(dead);
@@ -716,13 +734,20 @@ CGPoint FFESPHipProject(FFGameReader *reader, FFVector3 w,
             (unsigned long long)[reader vpNat], (unsigned int)[reader vpOff],
             (VW > 1 && VH > 1) ? (VW * 0.5f) : 0.f, (VW > 1 && VH > 1) ? (VH * 0.5f) : 0.f,
             (double)_dotDy, (double)_dotDx, _dotN]);
+        if (_dotN == 0) { _dotDx = 0.f; _dotDy = 0.f; }   // #239: no stale lock offset
         _dotN = 0;
         {   // #157: makes the scope compensation auditable from the log
             float m0 = 0.f, m5 = 0.f;
             BOOL terms = [reader vpFocalRowsR0:&m0 r1:&m5];
+            // #239: FFESPLastKx only refreshes inside FFESPHipProject;
+            // while the aim idles it kept the last scoped factor and the
+            // log printed kx=0.630 at zoom=1.00 — report hip size at hip.
+            float zoomNow = [reader effectiveZoom];
+            float kxLog = (zoomNow > 1.02f) ? FFESPLastKx : 1.f;
+            float kyLog = (zoomNow > 1.02f) ? FFESPLastKy : 1.f;
             FFOLog([NSString stringWithFormat:
                 @"espK(158): kx=%.3f ky=%.3f zoom=%.2f r0=%.2f r1=%.2f hipR0=%.2f hipR1=%.2f (1.000/1.000 = hip size)",
-                (double)FFESPLastKx, (double)FFESPLastKy,
+                (double)kxLog, (double)kyLog,
                 (double)[reader effectiveZoom],
                 terms ? (double)m0 : 0.0, terms ? (double)m5 : 0.0,
                 (double)FFESPHipM0, (double)FFESPHipM5]);
