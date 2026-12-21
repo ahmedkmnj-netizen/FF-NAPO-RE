@@ -4,9 +4,14 @@
 #import "FFMemory.h"
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <mach/vm_prot.h>
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <pthread.h>
 
 // ============================================================
 // IL2CPP managed bridge — implementation
@@ -173,6 +178,11 @@ BOOL FFMgrInit(void) {
 BOOL FFMgrReady(void) { return sGetPositionMI != NULL; }
 
 NSString *FFMgrStatusString(void) {
+    if (sInjDetail[0]) {                     // #234 one-shot script detail
+        static char sBuf[700];
+        snprintf(sBuf, sizeof(sBuf), "%s | %s", sStatus, sInjDetail);
+        return [NSString stringWithUTF8String:sBuf];
+    }
     return [NSString stringWithUTF8String:sStatus];
 }
 
@@ -277,4 +287,168 @@ uint64_t FFMgrCurrentGameModeSetting(void) {
     if (!f) return 0;
     ffmgr_attach();
     return (uint64_t)(uintptr_t)f();
+}
+
+// ---- #234: script.json RVA — the game's own get_position_Injected -----
+// script.json (dump of THIS binary) lists every compiled method with its
+// name and Address (RVA). dlsym cannot reach il2cpp exports on this build
+// (#232), but the CODE sits in the main image at a known offset and the
+// managed Transform objects we hold are exactly what the icall expects:
+//   void get_position_Injected(Transform_o* __this, Vector3* ret,
+//                               const MethodInfo* method)
+// guarded three ways: (1) the RVA must land inside an EXECUTABLE segment
+// of a loaded image before anything is called; (2) a SIGSEGV/SIGBUS/
+// SIGILL trampoline (owner-thread checked) turns any fault into a
+// disabled source instead of a game crash; (3) m_CachedPtr liveness plus
+// finite/range checks on the composed vector. The one-shot detail goes
+// into sStatus so the log panel shows exactly what happened.
+
+static void *sInjFn = NULL;
+static int   sInjState = 0;        // 0 untried / 1 resolved / -1 dead
+static int   sInjCalls = 0;        // attempts so far (trampoline window = 3)
+static char  sInjDetail[176] = "";
+static sigjmp_buf sInjJmp;
+static pthread_t  sInjThread;
+
+static void ffmgr_inj_fault(int sig)
+{
+    if (!pthread_equal(pthread_self(), sInjThread)) {
+        /* not our probe thread — restore default and re-raise so the
+           original fault keeps its normal behaviour */
+        signal(sig, SIG_DFL);
+        raise(sig);
+        return;
+    }
+    siglongjmp(sInjJmp, 1);
+}
+
+static BOOL ffmgr_in_exec(uint64_t cand, const struct mach_header *mh,
+                          uint32_t imgIdx)
+{
+    if (!mh || mh->magic != MH_MAGIC_64) return NO;
+    const struct mach_header_64 *h64 = (const struct mach_header_64 *)mh;
+    const uint8_t *lc = (const uint8_t *)(h64 + 1);
+    const uint8_t *end = lc + h64->sizeofcmds;
+    intptr_t slide = _dyld_get_image_vmaddr_slide(imgIdx);
+    for (uint32_t i = 0; i < h64->ncmds &&
+         lc + sizeof(struct load_command) <= end; i++) {
+        const struct load_command *cmd = (const struct load_command *)lc;
+        if (cmd->cmdsize < sizeof(struct load_command) ||
+            lc + cmd->cmdsize > end) break;
+        if (cmd->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *sg =
+                (const struct segment_command_64 *)cmd;
+            uint64_t start = sg->vmaddr + (uint64_t)slide;
+            if (cand >= start && cand < start + sg->vmsize &&
+                (sg->initprot & VM_PROT_EXECUTE)) {
+                return YES;
+            }
+        }
+        lc += cmd->cmdsize;
+    }
+    return NO;
+}
+
+static BOOL ffmgr_resolve_inj(void)
+{
+    if (sInjFn) return YES;
+    if (sInjState != 0) return NO;
+    uint32_t n = _dyld_image_count();
+    if (n > 48) n = 48;
+    for (uint32_t i = 0; i < n; i++) {
+        const struct mach_header *mh = _dyld_get_image_header(i);
+        if (!mh) continue;
+        /* script.json Address = VA − image base; the image base is where
+           the header sits (first segment, fileoff 0 on Mach-O) */
+        uint64_t cand = (uint64_t)mh + FF_SCRIPT_GETPOS_INJ;
+        if (!ffmgr_in_exec(cand, mh, i)) continue;
+        sInjFn = (void *)cand;
+        sInjState = 1;
+        uint32_t pro[4] = { 0, 0, 0, 0 };
+        memcpy(pro, (const void *)cand, sizeof(pro));  // exec seg → readable
+        snprintf(sInjDetail, sizeof(sInjDetail),
+                 "script: rva=0x%llX ptr=0x%llX img=%u exec=1 "
+                 "pro=%08x %08x %08x %08x",
+                 (unsigned long long)FF_SCRIPT_GETPOS_INJ,
+                 (unsigned long long)cand, i, pro[0], pro[1], pro[2], pro[3]);
+        return YES;
+    }
+    sInjState = -1;
+    snprintf(sInjDetail, sizeof(sInjDetail),
+             "script: rva=0x%llX no exec segment in %u images",
+             (unsigned long long)FF_SCRIPT_GETPOS_INJ, n);
+    return NO;
+}
+
+BOOL FFMgrScriptTransformPos(uint64_t transformObj, float out[3])
+{
+    if (!out || !transformObj) return NO;
+    if (sInjState < 0) return NO;
+    if (!ffmgr_resolve_inj()) return NO;
+
+    /* liveness: a destroyed Unity object has m_CachedPtr == 0 */
+    uint64_t cached = 0;
+    if (![[FFMemory shared] read:transformObj + OFF_MANAGED_CACHED_PTR
+                              to:&cached size:8]) return NO;
+    if (cached < 0x100000000ULL || cached > 0x800000000ULL) return NO;
+    if (!FFMgrLooksLikeObject(transformObj)) return NO;
+
+    /* two self-theories — managed (declared signature) first, native
+       (m_CachedPtr) as fallback; trampoline while unproven (first 3) */
+    uint64_t selves[2] = { transformObj, cached };
+    int nSelves = (sInjCalls < 3) ? 2 : 1;
+    for (int s = 0; s < nSelves; s++) {
+        FFMgrV3 r = { 0.f, 0.f, 0.f };
+        int faulted = 0;
+        if (sInjCalls < 3) {
+            struct sigaction sa, oldv[3];
+            memset(&sa, 0, sizeof(sa));
+            sa.sa_handler = ffmgr_inj_fault;
+            sigemptyset(&sa.sa_mask);
+            sa.sa_flags = 0;
+            sigaction(SIGSEGV, &sa, &oldv[0]);
+            sigaction(SIGBUS, &sa, &oldv[1]);
+            sigaction(SIGILL, &sa, &oldv[2]);
+            sInjThread = pthread_self();
+            if (sigsetjmp(sInjJmp, 1) == 0) {
+                typedef void (*inj_fn)(void *self, void *ret, const void *mi);
+                ((inj_fn)sInjFn)((void *)selves[s], &r, NULL);
+            } else {
+                faulted = 1;
+            }
+            sigaction(SIGSEGV, &oldv[0], NULL);
+            sigaction(SIGBUS, &oldv[1], NULL);
+            sigaction(SIGILL, &oldv[2], NULL);
+            sInjCalls++;
+        } else {
+            typedef void (*inj_fn)(void *self, void *ret, const void *mi);
+            ((inj_fn)sInjFn)((void *)selves[s], &r, NULL);
+        }
+        if (faulted) {
+            snprintf(sInjDetail, sizeof(sInjDetail),
+                     "script: FAULT self=%s n=%d",
+                     s == 0 ? "managed" : "native", sInjCalls);
+            if (s == nSelves - 1) { sInjState = -1; return NO; }
+            continue;
+        }
+        if (!isfinite(r.x) || !isfinite(r.y) || !isfinite(r.z) ||
+            fabsf(r.x) > 5000.f || fabsf(r.y) > 5000.f ||
+            fabsf(r.z) > 5000.f) {
+            if (s == nSelves - 1) {
+                snprintf(sInjDetail, sizeof(sInjDetail),
+                         "script: bad self=%s v=(%.1f,%.1f,%.1f)",
+                         s == 0 ? "managed" : "native", r.x, r.y, r.z);
+                return NO;
+            }
+            continue;
+        }
+        if (sInjCalls <= 2) {   // one-shot success line (first proven call)
+            snprintf(sInjDetail, sizeof(sInjDetail),
+                     "script: ok self=%s v=(%.1f,%.1f,%.1f)",
+                     s == 0 ? "managed" : "native", r.x, r.y, r.z);
+        }
+        out[0] = r.x; out[1] = r.y; out[2] = r.z;
+        return YES;
+    }
+    return NO;
 }

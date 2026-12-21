@@ -255,6 +255,13 @@
 
 // --- Transform chain (engine fields STRIPPED from metadata — native via m_CachedPtr) ---
 #define OFF_MANAGED_CACHED_PTR          0x10    // UnityEngine.Object.m_CachedPtr → native Transform
+// script.json method RVAs (dump of THIS binary — Address = VA − image base).
+// The il2cpp export route is dead (#232: all dlsym names absent), but the
+// CODE is in the main image at a known offset: the game's own
+// UnityEngine.Transform::get_position_Injected (icall that composes the
+// engine hierarchy into a Vector3) — #234 guarded-call rung.
+#define FF_SCRIPT_GETPOS_INJ           148479636ULL  // 0x8D8E34 — get_position_Injected(Transform_o*, Vector3*, MethodInfo*)
+#define FF_SCRIPT_GETPOS               148479536ULL  // 0x8D8DD0 — get_position(Transform_o*, MethodInfo*)
 
 // --- UI / HUD chain (dump v1.135.2, verified) ---
 #define OFF_UIBASE_INSTANCE             0x20    // UIBaseScene.Instance (static)

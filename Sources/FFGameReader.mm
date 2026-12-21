@@ -9032,6 +9032,20 @@ NSString *FFRosterKeyDiag(uint64_t addr) {   // #120 one-shot key compare
             sLastStatsLine = sl;
             [self log:sl];
         }
+        // #234: one-shot managed/scriptId status (6 s after first stats so
+        // the script-RVA probe — first FFBoneSolve — has already run).
+        {
+            static BOOL sStDone = NO;
+            static CFAbsoluteTime sStFirst = 0;
+            CFAbsoluteTime nowSt = CFAbsoluteTimeGetCurrent();
+            if (!sStDone) {
+                if (sStFirst == 0) sStFirst = nowSt;
+                else if (nowSt - sStFirst >= 6.0) {
+                    sStDone = YES;
+                    [self log:@"managed: %@", FFMgrStatusString()];
+                }
+            }
+        }
     }
     return final;
 }

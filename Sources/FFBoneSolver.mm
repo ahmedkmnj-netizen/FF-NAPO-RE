@@ -87,6 +87,7 @@ static BOOL ffbs_posOK(const float p[3], const float feet[3], float *dyOut) {
 }
 
 BOOL FFBoneTransformPos(uint64_t transformObj, float out[3]) {
+    if (FFMgrScriptTransformPos(transformObj, out)) return YES;   // #234 script RVA
     if (FFMgrGetTransformPos(transformObj, out)) return YES;
     return FFMgrGetTransformPosNative(transformObj, out);
 }

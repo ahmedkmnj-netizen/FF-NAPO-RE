@@ -52,6 +52,13 @@ NSString *FFMgrStatusString(void);
 // (a destroyed Unity object has m_CachedPtr == 0) runs before the call
 // so a stale node can never make the managed call throw.
 BOOL FFMgrGetTransformPos(uint64_t transformObj, float out[3]);
+// #234: position via the game's OWN Transform::get_position_Injected —
+// script.json RVA resolved against the loaded images (executable-segment
+// validated), called guarded (SIGSEGV/SIGBUS/SIGILL trampoline, thread-
+// checked), m_CachedPtr liveness first; managed-self, then native-self.
+// NO: unresolvable RVA / trampoline fault / out-of-range result (the
+// one-shot detail lands in FFMgrStatusString).
+BOOL FFMgrScriptTransformPos(uint64_t transformObj, float out[3]);
 // Same, reading the native wallet directly (fallback when the managed
 // call is unavailable). Returns NO when the offset is unknown.
 BOOL FFMgrGetTransformPosNative(uint64_t transformObj, float out[3]);
