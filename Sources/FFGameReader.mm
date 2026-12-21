@@ -5232,7 +5232,9 @@ static uint64_t sAimLockAddr = 0;
 static float sPathDCal = 0.f;
 
 // #241 — pose-measured head heights per entity (ffPosePos records every
-// fresh/carry success). PATH D learns sPathDCal from the SAME body when
+// FRESH success only — #242: the carry path used to re-record every tick,
+// keeping a stale stance dy "fresh" forever and poisoning calibration).
+// PATH D learns sPathDCal from the SAME body when
 // both sources have answered recently: delta = poseDy − rawCentreY.
 // (The #240 LOC route could never learn: the local player's candidate
 // list has no single-capsule 1.60 entry — natBox239 LOC shows only
@@ -5544,8 +5546,9 @@ static BOOL ffPoseDyLookup(uint64_t ent, float *dy) {
     //    constant — build-240 logs show IDENTICAL winBv=(0.48,1.60,0.00)
     //    for unrelated entities while running in different headings, so
     //    rotating it only injected heading-dependent lateral error
-    //    ("lúc lệch lúc không"). #241 removes the rotation outright:
-    //    point = feet column + calibrated height, nothing else.
+    //    ("lúc lệch lúc không"). #241 removes the rotation outright;
+    //    #242: height = capsule + cal, x/z = feet column PLUS the last
+    //    MEASURED sway grafted from the tracker latch (never invented).
     // ============================================================
     if (bestSrc == 0) {
         for (int ci = 0; ci < cn; ci++) {
@@ -5579,12 +5582,44 @@ static BOOL ffPoseDyLookup(uint64_t ent, float *dy) {
     }
     if (bestSrc >= 30 && bestSrc <= 37 && learnedPOK && bestRawY > -900.f) {
         // #241 calibrate: delta = measured pose head − winning raw
-        // centre. Expected ≈ 1.34 − 1.60 = −0.26. Smooths globally;
-        // first-ever sample sets the value outright.
-        float dlt = learnedP - bestRawY;
-        if (dlt > -0.60f && dlt < 0.30f) {
-            if (sPathDCal == 0.f) sPathDCal = dlt;
-            else sPathDCal = 0.85f * sPathDCal + 0.15f * dlt;
+        // centre. Expected ≈ 1.34 − 1.60 = −0.26.
+        // #242 — STAND↔STAND SAMPLES ONLY. Build-241 log: cal drifted
+        // −0.26 → −0.10 within ~20 s (dy 1.34 → 1.50 — head pos pinned
+        // high and fixed). Causes: (a) the carry path re-recorded the
+        // last dy every tick, so a STANDING dy stayed "fresh" forever
+        // and was paired with a now-CROUCH capsule (raw 1.25 → delta
+        // +0.09); (b) phantom posePos reads at dy≈1.50. Gates: poseDy
+        // in the verified standing family [1.20, 1.45], raw capsule in
+        // the standing band [1.45, 1.80], outlier reject |Δ−cal|>0.12
+        // once learned, slower EMA 0.92/0.08.
+        if (learnedP >= 1.20f && learnedP <= 1.45f &&
+            bestRawY >= 1.45f && bestRawY <= 1.80f) {
+            float dlt = learnedP - bestRawY;
+            if (dlt > -0.60f && dlt < 0.30f &&
+                (sPathDCal == 0.f || fabsf(dlt - sPathDCal) <= 0.12f)) {
+                if (sPathDCal == 0.f) sPathDCal = dlt;
+                else sPathDCal = 0.92f * sPathDCal + 0.08f * dlt;
+            }
+        }
+    }
+    if (bestSrc >= 30 && bestSrc <= 37) {
+        // #242 — SWAY GRAFT. The capsule triple is a STATIC bind-pose
+        // constant (0.48, 1.60, 0.00) every tick: PATH D can supply
+        // HEIGHT only, never lateral sway. Feeding the column point
+        // (0,dy,0) into the latch erased the measured posePos dx/dz
+        // within ticks (EMA 0.40) — "head pos cố định, không đổi khi
+        // địch lay động" (build-241 log: off=(0.00,dy,0.00) on every
+        // aimHead line). So PATH D keeps its calibrated y and takes
+        // x/z from the last MEASURED tracker offset (posePos/bone
+        // reads, < 3 s old, |lat| < 0.45). No measured sway → column.
+        FFHeadTrk *ts = ffTrkFor(entity);
+        if (ts && ts->offOK &&
+            CFAbsoluteTimeGetCurrent() - ts->offAt < 3.0) {
+            float lx = ts->off.x, lz = ts->off.z;
+            if (lx * lx + lz * lz < 0.45f * 0.45f) {
+                bestP.x = feet.x + lx;
+                bestP.z = feet.z + lz;
+            }
         }
     }
     {   // one line per 10 s — the evidence for/against this source
@@ -6708,7 +6743,7 @@ static int sPoseFreshN = 0, sPoseCarriedN = 0, sPoseLatN = 0;
         sMemo[slot].h = got;
         sMemo[slot].f = feet;
         sMemo[slot].t = tNow;
-        ffPoseDyRecord(entity, got.y - feet.y);   // #241 calibration source
+        ffPoseDyRecord(entity, got.y - feet.y);   // #241 cal source (fresh only, #242)
         if (out) *out = got;
         return YES;
     }
@@ -6744,7 +6779,9 @@ static int sPoseFreshN = 0, sPoseCarriedN = 0, sPoseLatN = 0;
         if (fdx * fdx + fdz * fdz < 625.0f &&      // < 25 m: not a respawn
             mdy > 0.30f && mdy < 2.25f) {
             sPoseCarriedN++;
-            ffPoseDyRecord(entity, mdy);            // #241 (carry = last fresh dy)
+            // #242 — do NOT ffPoseDyRecord here: re-recording the carried
+            // dy every tick kept a stale stance height alive indefinitely
+            // and poisoned PATH D calibration (build-241: cal −0.26→−0.10).
             got = (FFVector3){ feet.x, feet.y + mdy, feet.z };
             if (out) *out = got;
             return YES;
