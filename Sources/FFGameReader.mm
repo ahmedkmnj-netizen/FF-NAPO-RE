@@ -9042,7 +9042,8 @@ NSString *FFRosterKeyDiag(uint64_t addr) {   // #120 one-shot key compare
                 if (sStFirst == 0) sStFirst = nowSt;
                 else if (nowSt - sStFirst >= 6.0) {
                     sStDone = YES;
-                    [self log:@"managed: %@", FFMgrStatusString()];
+                    [self log:[NSString stringWithFormat:@"managed: %@",
+                               FFMgrStatusString()]];
                 }
             }
         }
