@@ -147,7 +147,9 @@ float FFPlayerChestHeight(FFPlayer *p);
 // rejected as unmeasurable (meas-rej): every pointer that could still
 // hold its real head, as dy/lat against its own feet. aimProbe only
 // ran for LOCKED targets, so the failing 11-13 of 14 were never seen.
-- (void)ffHeadMissDiag:(FFPlayer *)p;
+// #233: dist = eye→feet metres (tests the near=fresh / far=origin
+// correlation); rotates so a different failing body is named each time.
+- (void)ffHeadMissDiag:(FFPlayer *)p dist:(float)dist;
 
 // #204 — DEDICATED 60 Hz HEAD TRACKER for the locked target.
 // Runs once per aim tick (not once per pose-refresh window), keeps a

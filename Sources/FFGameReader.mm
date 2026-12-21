@@ -5246,6 +5246,7 @@ static uint64_t sAimLockAddr = 0;
     int bestSrc = 0;   // 1 single, 2 list, 3/4 JNH in-class, 10..19 chain kP[kI]
     float bestExtY = 0.f, bestLat = 0.f;
     float rawDy[4] = {999.f, 999.f, 999.f, 999.f};
+    float rawLat[4] = {999.f, 999.f, 999.f, 999.f};   // #233: why-gated
     int rawN = 0;
 
     // ============================================================
@@ -5257,9 +5258,16 @@ static uint64_t sAimLockAddr = 0;
     // SCAN's refreshHeadFor (strict posePos) rejects bodies on latRej
     // / family gates and never stamps them (meas-rej=11 of 13 in the
     // build-230 log). Reading the chains HERE, in the scan, with the
-    // headBox gate (dy 0.55-2.35, lat <= 0.60, tallest wins), stamps
+    // headBox gate (dy 0.55-2.35, lat <= 0.90, tallest wins), stamps
     // exactly the bodies the strict path threw away — all measured,
     // never a table.
+    // #233 — lat widened 0.60 → 0.90: the wrapper is PER-ENTITY (its
+    // own collider/pose object), so a point 0.9 m off the feet column
+    // is still THIS body's head, just lagged by the pose/physics tick
+    // (build-232 aimProbe: sprinting nobita's +0xBB8 sat at lat
+    // 0.57-0.65 — the old 0.60 gate flapped the stamp on and off
+    // while dy stayed perfectly in band). The far/origin bodies show
+    // lat 20-90 m and stay rejected either way.
     // ============================================================
     static const uint64_t kP[10] = {0x710, 0x710, 0xBB8, 0xBB8, 0xF18,
                                     0xF20, 0xF18, 0xF18, 0x710, 0xF20};
@@ -5278,9 +5286,9 @@ static uint64_t sAimLockAddr = 0;
         float dy = v[1] - feet.y;
         float lat = sqrtf((v[0] - feet.x) * (v[0] - feet.x) +
                           (v[2] - feet.z) * (v[2] - feet.z));
-        if (rawN < 4) rawDy[rawN++] = dy;
+        if (rawN < 4) { rawLat[rawN] = lat; rawDy[rawN++] = dy; }
         if (dy < 0.55f || dy > 2.35f) continue;
-        if (lat > 0.60f) continue;
+        if (lat > 0.90f) continue;              // #233: own-body lag, not wrong body
         if (dy > bestDy) {
             bestDy = dy; bestLat = lat; bestExtY = 0.f;
             bestP = (FFVector3){v[0], v[1], v[2]};
@@ -5366,7 +5374,7 @@ static uint64_t sAimLockAddr = 0;
         float dy = cY - feet.y;
         float lat = sqrtf((cX - feet.x) * (cX - feet.x) +
                           (cZ - feet.z) * (cZ - feet.z));
-        if (rawN < 4) rawDy[rawN++] = dy;
+        if (rawN < 4) { rawLat[rawN] = lat; rawDy[rawN++] = dy; }
         if (dy < 0.55f || dy > 2.35f) continue;    // head band (knock→stand)
         if (lat > 0.60f) continue;                 // own body's column
         if (eY > 0.55f || eX > 0.45f || eZ > 0.45f) continue;  // small capsule, not torso
@@ -5392,7 +5400,7 @@ static uint64_t sAimLockAddr = 0;
             float dy = w[1] - feet.y;
             float lat = sqrtf((w[0] - feet.x) * (w[0] - feet.x) +
                               (w[2] - feet.z) * (w[2] - feet.z));
-            if (rawN < 4) rawDy[rawN++] = dy;
+            if (rawN < 4) { rawLat[rawN] = lat; rawDy[rawN++] = dy; }
             if (dy < 1.00f || dy > 2.30f || lat > 0.55f) continue;
             if (dy > bestDy) {
                 bestDy = dy; bestLat = lat; bestExtY = 0.f;
@@ -5429,11 +5437,12 @@ static uint64_t sAimLockAddr = 0;
             void (^hb)(NSString *) = self.logHandler;
             if (hb) hb([NSString stringWithFormat:
                 @"headBox: e=0x%llX feet=(%.1f,%.1f,%.1f) cands=%d nat0=0x%llX "
-                @"aabb=+0x%X%s dy=[%.2f %.2f %.2f %.2f] ys=[%.1f %.1f %.1f %.1f "
-                @"%.1f %.1f %.1f %.1f] → src=%d dy=%.2f lat=%.2f extY=%.2f",
+                @"aabb=+0x%X%s dy=[%.2f %.2f %.2f %.2f] lat=[%.2f %.2f %.2f %.2f] "
+                @"ys=[%.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f] → src=%d dy=%.2f lat=%.2f extY=%.2f",
                 (unsigned long long)entity, feet.x, feet.y, feet.z, cn,
                 (unsigned long long)nat0, sAabbOff, sAabbMM ? "mm" : "",
                 (double)rawDy[0], (double)rawDy[1], (double)rawDy[2], (double)rawDy[3],
+                (double)rawLat[0], (double)rawLat[1], (double)rawLat[2], (double)rawLat[3],
                 (double)ys[0], (double)ys[1], (double)ys[2], (double)ys[3],
                 (double)ys[4], (double)ys[5], (double)ys[6], (double)ys[7],
                 bestSrc, (double)bestDy, (double)bestLat, (double)bestExtY]);
@@ -5801,8 +5810,12 @@ static uint64_t sAimLockAddr = 0;
         if ([self ffHitBoxHead:p.address feet:wp out:&hb]) {
             float dy = hb.y - wp.y;
             float dx = hb.x - wp.x, dz = hb.z - wp.z;
+            // #233 — column gate 0.60 → 0.90, matching PATH A's lag
+            // tolerance (the point is read from THIS entity's own
+            // wrapper, so a sub-metre offset is pose/physics lag, not
+            // another body).
             if (dy > 0.55f && dy < 2.35f &&
-                (dx * dx + dz * dz) < 0.60f * 0.60f) {
+                (dx * dx + dz * dz) < 0.90f * 0.90f) {
                 p.headPos    = hb;
                 p.headHeight = dy;
                 p.headBoneOK = YES;
@@ -6669,18 +6682,26 @@ static int sPoseFreshN = 0, sPoseCarriedN = 0, sPoseLatN = 0;
 // dy/lat against its own feet: -999 = pointer null, -888 = vector
 // unreadable. #233 gates on this evidence, never on a guess.
 // ============================================================
-- (void)ffHeadMissDiag:(FFPlayer *)p {
+- (void)ffHeadMissDiag:(FFPlayer *)p dist:(float)dist {
     if (!p || !p.address) return;
     static CFAbsoluteTime sAt = 0;
+    static uint64_t sLast = 0;
     CFAbsoluteTime t = CFAbsoluteTimeGetCurrent();
     if (t - sAt < 10.0) return;
+    // #233 — rotate: never name the same body twice in a row while
+    // another failing one is available (the pick's iteration order is
+    // fixed, so without this the line repeated the first entity
+    // forever); a lone failing body still re-logs after 30 s.
+    if (p.address == sLast && t - sAt < 30.0) return;
     sAt = t;
+    sLast = p.address;
     FFMemory *mem = [FFMemory shared];
     uint64_t entity = p.address;
     FFVector3 feet = p.worldPos;
     NSMutableString *ms = [NSMutableString string];
     static const uint64_t kP[5] = {0x710, 0x710, 0xBB8, 0xBB8, 0xF18};
     static const uint32_t kI[5] = {0x104, 0x114, 0x18C, 0x1B4, 0x04C};
+    float p0[3] = {999.f, 999.f, 999.f};      // #233: BB8 raw vector
     for (int c = 0; c < 5; c++) {
         uint64_t obj = 0;
         float dy = 999.f, lat = 999.f;
@@ -6694,6 +6715,7 @@ static int sPoseFreshN = 0, sPoseCarriedN = 0, sPoseLatN = 0;
                 dy = v[1] - feet.y;
                 lat = sqrtf((v[0] - feet.x) * (v[0] - feet.x) +
                             (v[2] - feet.z) * (v[2] - feet.z));
+                if (c == 2) { p0[0] = v[0]; p0[1] = v[1]; p0[2] = v[2]; }
             } else {
                 dy = -888.f;                  // pointer live, vector dead
             }
@@ -6732,10 +6754,11 @@ static int sPoseFreshN = 0, sPoseCarriedN = 0, sPoseLatN = 0;
         ndy = -999.f;                         // no node / no Transform
     }
     [self log:[NSString stringWithFormat:
-        @"headMiss: %@ e=0x%llX feet=(%.1f,%.1f,%.1f) chain[off:dy/lat]=%@ | "
-        @"dict=0x%llX head=0x%llX tr=0x%llX nat=0x%llX node58=%.1f/%.1f",
-        p.name.length ? p.name : @"?", (unsigned long long)entity,
+        @"headMiss: %@ e=0x%llX dist=%.0fm feet=(%.1f,%.1f,%.1f) chain[off:dy/lat]=%@ "
+        @"p0=(%.2f,%.2f,%.2f) | dict=0x%llX head=0x%llX tr=0x%llX nat=0x%llX node58=%.1f/%.1f",
+        p.name.length ? p.name : @"?", (unsigned long long)entity, (double)dist,
         feet.x, feet.y, feet.z, ms,
+        (double)p0[0], (double)p0[1], (double)p0[2],
         (unsigned long long)dict, (unsigned long long)hd,
         (unsigned long long)tr, (unsigned long long)nat, ndy, nlat]];
 }
