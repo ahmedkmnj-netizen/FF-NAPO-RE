@@ -255,11 +255,12 @@
 
 // --- Transform chain (engine fields STRIPPED from metadata — native via m_CachedPtr) ---
 #define OFF_MANAGED_CACHED_PTR          0x10    // UnityEngine.Object.m_CachedPtr → native Transform
-// script.json method RVAs (dump of THIS binary — Address = VA − image base).
-// The il2cpp export route is dead (#232: all dlsym names absent), but the
-// CODE is in the main image at a known offset: the game's own
-// UnityEngine.Transform::get_position_Injected (icall that composes the
-// engine hierarchy into a Vector3) — #234 guarded-call rung.
+// script.json method RVAs (dump of THIS binary — dump.cs: RVA=Offset=VA,
+// base 0 → runtime would be image_header + rva IN THE GAME'S TASK).
+// #232 dlsym misses + #234–236 exec-seg failures are ONE cause: NAPOESP is
+// an EXTERNAL reader (task_for_pid + vm_read, FFMemory.mm) — the game's
+// code is not mapped here, so RVAs never resolve and no in-process call is
+// possible. Kept for the record; FFMgrScriptTransformPos fast-fails (#237).
 #define FF_SCRIPT_GETPOS_INJ           148479636ULL  // 0x8D99E94 — get_position_Injected(Transform_o*, Vector3*, MethodInfo*)
 #define FF_SCRIPT_GETPOS               148479536ULL  // 0x8D99E30 — get_position(Transform_o*, MethodInfo*)
 

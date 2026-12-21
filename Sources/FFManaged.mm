@@ -562,6 +562,20 @@ static BOOL ffmgr_resolve_inj(void)
 BOOL FFMgrScriptTransformPos(uint64_t transformObj, float out[3])
 {
     if (!out || !transformObj) return NO;
+    /* #237 TERMINAL FINDING: NAPOESP is an EXTERNAL reader — FFMemory.mm
+       attaches with task_for_pid and reads via vm_read_overwrite. The ~678
+       dyld images enumerated below are OUR overlay's (WebCore/GeoServices/
+       UIKitCore top the exec list), not the game's: script.json's RVA can
+       never resolve in this address space, and executing the game's
+       get_position_Injected from another task is impossible. Proven across
+       #234–236 (no image carries the game's ~200 MB code; the icall string
+       is absent). Far heads stay on the measured-carry/track path; feet are
+       read fresh from the game. */
+    if (sInjState == 0) {
+        sInjState = -1;
+        snprintf(sInjDetail, sizeof(sInjDetail),
+                 "script: n/a external reader (task_for_pid) — in-process call impossible");
+    }
     if (sInjState < 0) return NO;
     if (!ffmgr_resolve_inj()) return NO;
 
