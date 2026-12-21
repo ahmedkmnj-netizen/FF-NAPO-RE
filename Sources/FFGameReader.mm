@@ -5257,6 +5257,7 @@ static float sPathDCal = 0.f;
 // answer on different chains (FollowCamera +0x104/+0x114 vs the
 // JNHPMNJDKEN wrappers +0xBB8/+0xF18/+0xF20).
 static int sPoseWinPtr = 0x710, sPoseWinIn = 0x104;
+static BOOL sPoseWinLate = NO;   // #245: last win was a ring-match replant
 
 // #241 — pose-measured head heights per entity (ffPosePos records every
 // FRESH success only — #242: the carry path used to re-record every tick,
@@ -5754,6 +5755,190 @@ static FFLadderCd *ffLadderCdFor(uint64_t ent) {
 //     GetHeadOverlayAnchorPosition() must be reading from).
 // One line per probe; cost ~7k reads at 0.1 Hz.
 // ============================================================
+// ============================================================
+// #245 — bone3Diag:/the two remaining hiding places for a live
+// animated head, after bone2Diag (21:53 log) settled the matrix
+// tree for good:
+//   * Fl0rk compose over EVERY Transform holder (dict bones, the
+//     0x718/0xA80/0x2580 node groups, direct Transform fields,
+//     Transform[]) landed on feet+0.2 or nothing — remote bones
+//     are NOT in a live hierarchy;
+//   * bone2V found NO cached head Vector3 on Player;
+//   * aimProbe proved the pose chains are pooled/shared buffers:
+//     a locked remote's +0x710 read the LOCAL camera anchor 53 m
+//     away (lat=53.14, dy=1.34 = local head height); +0xBB8/+0xF18
+//     read another body's stale point or zeros. posePos "fresh"
+//     wins on remotes are ring-matched lagged reads replanted on
+//     the current feet (dx/dz ~ 0 by construction) — the #245 LM
+//     marker in the posePos log now separates those from true
+//     same-tick reads.
+// Remaining candidates for a TRUE animated external head read:
+//   (A) WORLD AABBs of the per-bone CapsuleColliders — PATH D
+//       proves physics refreshes these natives every step (body
+//       capsule centre follows stance: 1.28 stand / 0.93 knocked).
+//       If a world centre/extent or min/max pair lives in the
+//       native window, the head capsule's centre IS the live
+//       head. C0 (body capsule) is the control: its world centre
+//       must sit ~0.8-1.0 m over the feet if the pattern exists.
+//   (B) SkinnedMeshRenderer bone matrices — FF's UMA-style avatar
+//       drives skinning directly (why the Transform hierarchy is
+//       dead); the matrices must exist CPU-side in the native SMR
+//       object (Player+0x14B0). Scan for float4x4 translations
+//       (GL floats 12-14 / Unity floats 3,7,11) in the head band.
+//   (C) the dict bone_Head native window and the JOACEPLLDFP
+//       helper object, wider than the old sweeps.
+// One line per 10 s for a near enemy or the locked target.
+// ============================================================
+- (void)ffBone3Diag:(FFPlayer *)p {
+    static CFAbsoluteTime sB3At = 0;
+    CFAbsoluteTime nowB3 = CFAbsoluteTimeGetCurrent();
+    if (nowB3 - sB3At < 10.0) return;
+    if (!p || !p.alive || p.isTeammate) return;
+    if (p.address == _localPlayer) return;
+    FFVector3 feet = p.worldPos;
+    if (!isfinite(feet.x) || !isfinite(feet.y) || !isfinite(feet.z)) return;
+    if (fabsf(feet.x) > 2000.f || fabsf(feet.z) > 2000.f) return;
+    BOOL isLock = (sAimLockAddr && p.address == sAimLockAddr);
+    if (_camCalibrated && !isLock) {
+        float dx = feet.x - _camPos.x, dy = feet.y - _camPos.y,
+              dz = feet.z - _camPos.z;
+        if (dx * dx + dy * dy + dz * dz > 80.f * 80.f) return;
+    }
+    sB3At = nowB3;
+    FFMemory *mem = [FFMemory shared];
+    NSMutableString *ms = [NSMutableString stringWithFormat:
+        @"bone3: %@ e=0x%llX feet=(%.1f,%.1f,%.1f) ",
+        p.name.length ? p.name : @"?", (unsigned long long)p.address,
+        feet.x, feet.y, feet.z];
+    __block int toks = 0;
+    // Float3s in [0, winEnd) of `nat` sitting in a generous body box
+    // around feet — a world centre/min/max corner shows up here.
+    void (^winScan)(uint64_t, int, const char *, int, float, float) =
+    ^(uint64_t nat, int winEnd, const char *tag, int cap,
+      float dyLo, float dyHi) {
+        if (toks >= 20) return;
+        int got = 0;
+        uint8_t chunk[256];
+        for (int base = 0; base < winEnd && got < cap && toks < 20;
+             base += 256) {
+            int rd = (winEnd - base < 256) ? (winEnd - base) : 256;
+            if (![mem read:nat + (uint64_t)base to:chunk
+                       size:(size_t)rd]) continue;
+            for (int o = 0; o + 12 <= rd && got < cap && toks < 20;
+                 o += 4) {
+                float a, b, c2;
+                memcpy(&a, chunk + o, 4);
+                memcpy(&b, chunk + o + 4, 4);
+                memcpy(&c2, chunk + o + 8, 4);
+                if (!isfinite(a) || !isfinite(b) || !isfinite(c2)) continue;
+                if (a == 0.f && b == 0.f && c2 == 0.f) continue;
+                float dy = b - feet.y;
+                float lat = sqrtf((a - feet.x) * (a - feet.x) +
+                                  (c2 - feet.z) * (c2 - feet.z));
+                if (dy < dyLo || dy > dyHi || lat > 2.50f) continue;
+                [ms appendFormat:@"%s+%X:dy%.2f/l%.2f ", tag,
+                 (unsigned)(base + o), dy, lat];
+                toks++; got++;
+            }
+        }
+    };
+    // (A) per-bone CapsuleCollider natives — world AABB hunt.
+    {
+        uint64_t cands[13]; int cn = 0;
+        uint64_t m1 = 0;
+        if ([mem read:p.address + OFF_PLAYER_HITBOX_SINGLE to:&m1 size:8] &&
+            m1 > 0x100000000ULL && m1 < 0x800000000ULL) cands[cn++] = m1;
+        uint64_t lst = 0, items = 0; int32_t sz = 0;
+        if ([mem read:p.address + OFF_PLAYER_HITBOX_LIST to:&lst size:8] &&
+            lst > 0x100000000ULL && lst < 0x800000000ULL &&
+            [mem read:lst + 0x10 to:&items size:8] &&
+            [mem read:lst + 0x18 to:&sz size:4] &&
+            items > 0x100000000ULL && items < 0x800000000ULL &&
+            sz > 0 && sz <= 32) {
+            for (int i = 0; i < sz && cn < 13; i++) {
+                uint64_t e = 0;
+                if ([mem read:items + 0x20 + (uint64_t)i * 8
+                        to:&e size:8] &&
+                    e > 0x100000000ULL && e < 0x800000000ULL)
+                    cands[cn++] = e;
+            }
+        }
+        char tag[16];
+        for (int ci = 0; ci < cn; ci++) {
+            uint64_t nat = 0;
+            if (![mem read:cands[ci] + OFF_MANAGED_CACHED_PTR
+                        to:&nat size:8]) continue;
+            if (nat < 0x100000000ULL || nat > 0x800000000ULL) continue;
+            snprintf(tag, sizeof(tag), "C%d", ci);
+            winScan(nat, 0x600, tag, 3, -0.50f, 2.60f);
+        }
+        [ms appendFormat:@"(cands=%d) ", cn];
+    }
+    // (B) SkinnedMeshRenderer native bone-matrix hunt.
+    {
+        uint64_t arr = 0; int32_t slen = 0;
+        if ([mem read:p.address + 0x14B0 to:&arr size:8] &&
+            arr > 0x100000000ULL && arr < 0x800000000ULL &&
+            [mem read:arr + OFF_ARRAY_LENGTH to:&slen size:4] &&
+            slen > 0 && slen <= 16) {
+            int lim = slen < 3 ? (int)slen : 3;
+            for (int e = 0; e < lim && toks < 20; e++) {
+                uint64_t sm = 0, nat = 0;
+                if (![mem read:arr + OFF_ARRAY_DATA + (uint64_t)e * 8
+                             to:&sm size:8]) continue;
+                if (sm < 0x100000000ULL || sm > 0x800000000ULL) continue;
+                if (![mem read:sm + OFF_MANAGED_CACHED_PTR
+                             to:&nat size:8]) continue;
+                if (nat < 0x100000000ULL || nat > 0x800000000ULL) continue;
+                for (int off = 0; off < 0x2000 && toks < 20; off += 32) {
+                    float m[16];
+                    if (![mem read:nat + (uint64_t)off to:m size:64])
+                        continue;
+                    for (int lay = 0; lay < 2; lay++) {
+                        float tx = lay ? m[3] : m[12];
+                        float ty = lay ? m[7] : m[13];
+                        float tz = lay ? m[11] : m[14];
+                        if (!isfinite(tx) || !isfinite(ty) ||
+                            !isfinite(tz)) continue;
+                        float dy = ty - feet.y;
+                        float lat = sqrtf((tx - feet.x) * (tx - feet.x) +
+                                          (tz - feet.z) * (tz - feet.z));
+                        if (dy < 1.15f || dy > 2.05f || lat > 0.70f)
+                            continue;
+                        [ms appendFormat:@"S%d+%X%c:dy%.2f/l%.2f ", e,
+                         (unsigned)off, lay ? 'u' : 'g', dy, lat];
+                        toks++;
+                    }
+                }
+            }
+        }
+    }
+    // (C) helper object + dict bone_Head native windows.
+    {
+        uint64_t helper = 0, dict = 0, hn = 0, cn2 = 0, nn2 = 0;
+        NSMutableArray<NSString *> *ks = [NSMutableArray array];
+        if ([mem read:p.address + OFF_PLAYER_BONE_HELPER to:&helper size:8] &&
+            helper > 0x100000000ULL && helper < 0x800000000ULL) {
+            winScan(helper, 0x200, "HLP", 4, 0.80f, 2.20f);
+            if ([mem read:helper + OFF_BONE_HELPER_DICT to:&dict size:8] &&
+                dict > 0x100000000ULL && dict < 0x800000000ULL)
+                [self ffScanBoneDict:dict head:&hn chest:&cn2
+                                 neck:&nn2 keys:ks];
+        }
+        if (hn > 0x100000000ULL && hn < 0x800000000ULL) {
+            uint64_t tr = 0, nat = 0;
+            if ([mem read:hn + OFF_NODE_TRANSFORM to:&tr size:8] &&
+                tr > 0x100000000ULL && tr < 0x800000000ULL &&
+                [mem read:tr + OFF_MANAGED_CACHED_PTR to:&nat size:8] &&
+                nat > 0x100000000ULL && nat < 0x800000000ULL) {
+                winScan(nat, 0x400, "HN", 6, 0.80f, 2.20f);
+            }
+        }
+    }
+    if (toks == 0) [ms appendString:@"(no hits)"];
+    [self log:ms];
+}
+
 - (void)ffBone2Diag:(FFPlayer *)p {
     static CFAbsoluteTime sB2At = 0;
     CFAbsoluteTime nowB2 = CFAbsoluteTimeGetCurrent();
@@ -5972,6 +6157,7 @@ static FFLadderCd *ffLadderCdFor(uint64_t ent) {
 - (BOOL)refreshHeadFor:(FFPlayer *)p {
     if (!p || !p.address) return NO;
     [self ffBone2Diag:p];   // #244 — self-throttled (10 s) bone probe
+    [self ffBone3Diag:p];   // #245 — self-throttled (10 s) bone probe
     FFVector3 wp = p.worldPos;
     float hh = FFBoneHeadHeightForPose(p.pose);
     float ch = FFBoneChestHeightForPose(p.pose);
@@ -6060,11 +6246,12 @@ static FFLadderCd *ffLadderCdFor(uint64_t ent) {
                 void (^hp)(NSString *) = self.logHandler;
                 if (hp) hp([NSString stringWithFormat:
                     @"posePos: %@ e=0x%llX +0x%X>+0x%X head=(%.2f,%.2f,%.2f) dy=%.2f "
-                    @"dx=%.2f dz=%.2f %@",
+                    @"dx=%.2f dz=%.2f %@%@",
                     p.name.length ? p.name : @"?", (unsigned long long)p.address,
                     (unsigned)sPoseWinPtr, (unsigned)sPoseWinIn,
                     pp.x, pp.y, pp.z, dy, pp.x - wp.x, pp.z - wp.z,
-                    p.stanceDown ? @"DOWN" : @"stand"]);
+                    p.stanceDown ? @"DOWN" : @"stand",
+                    sPoseWinLate ? @" LM" : @""]);   // #245
             }
             if (tP - sPoseSumAt > 20.0) {
                 sPoseSumAt = tP;
@@ -6843,6 +7030,7 @@ static int sPoseFreshN = 0, sPoseCarriedN = 0, sPoseLatN = 0;
     int prefChain = (slot >= 0) ? sMemo[slot].chain : 0;
     if (prefChain < 0 || prefChain >= kN) prefChain = 0;
     int winChain = -1;
+    sPoseWinLate = NO;   // #245
     for (int ci2 = 0; ci2 < kN && !ok; ci2++) {
         int c = (prefChain + ci2) % kN;
         uint64_t obj = 0;
@@ -6886,7 +7074,7 @@ static int sPoseFreshN = 0, sPoseCarriedN = 0, sPoseLatN = 0;
         if (dy < 0.30f || dy > 2.25f) {
             FFVector3 lh = {0,0,0}, lo = {0,0,0};
             if (ffTrkLateMatch(trk, v, &feet, tNow, &lh, &lo)) {
-                got = lh; ok = YES; winChain = c;
+                sPoseWinLate = YES; got = lh; ok = YES; winChain = c;
             } else {
                 if (!missWhy) missWhy = 2;
                 continue;
@@ -6903,7 +7091,7 @@ static int sPoseFreshN = 0, sPoseCarriedN = 0, sPoseLatN = 0;
         if (!ok && dx * dx + dz * dz > 0.45f * 0.45f) {
             FFVector3 lh = {0,0,0}, lo = {0,0,0};
             if (ffTrkLateMatch(trk, v, &feet, tNow, &lh, &lo)) {
-                got = lh; ok = YES; winChain = c;
+                sPoseWinLate = YES; got = lh; ok = YES; winChain = c;
             } else {
                 sPoseLatN++;                    // #199: off-column head
                 if (!missWhy) missWhy = 3;
@@ -6911,6 +7099,7 @@ static int sPoseFreshN = 0, sPoseCarriedN = 0, sPoseLatN = 0;
             }
         }
         if (ok) break;
+        sPoseWinLate = NO;   // #245: fresh same-tick chain read
         got = (FFVector3){ v[0], v[1], v[2] };
         ok = YES; winChain = c;
     }
