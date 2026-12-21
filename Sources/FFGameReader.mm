@@ -5251,6 +5251,13 @@ static uint64_t sAimLockAddr = 0;
 // applied to every body's PATH D height. 0 until first learned.
 static float sPathDCal = 0.f;
 
+// #244 — the (ptr,in) pair that won the last ffPosePos FRESH read, so the
+// posePos log can name the chain that actually answered. Until now the
+// line hard-coded "+0x710" whatever won, hiding that different bodies
+// answer on different chains (FollowCamera +0x104/+0x114 vs the
+// JNHPMNJDKEN wrappers +0xBB8/+0xF18/+0xF20).
+static int sPoseWinPtr = 0x710, sPoseWinIn = 0x104;
+
 // #241 — pose-measured head heights per entity (ffPosePos records every
 // FRESH success only — #242: the carry path used to re-record every tick,
 // keeping a stale stance dy "fresh" forever and poisoning calibration).
@@ -5345,7 +5352,7 @@ static BOOL ffPoseDyLookup(uint64_t ent, float *dy) {
 // <= 0.60 m, small extent on the capsule paths so the TORSO capsule
 // can never pass). Nothing passes ⇒ NO — #230 rule: no measurement,
 // no aim, never a stance-table height.
-- (BOOL)ffHitBoxHead:(uint64_t)entity feet:(FFVector3)feet out:(FFVector3 *)out {
+- (BOOL)ffHitBoxHead:(uint64_t)entity feet:(FFVector3)feet out:(FFVector3 *)out srcOut:(int *)srcOut {   // #244 srcOut
     if (!entity || !out) return NO;
     FFMemory *mem = [FFMemory shared];
 
@@ -5365,6 +5372,7 @@ static BOOL ffPoseDyLookup(uint64_t ent, float *dy) {
     float rawDy[4] = {999.f, 999.f, 999.f, 999.f};
     float rawLat[4] = {999.f, 999.f, 999.f, 999.f};   // #233: why-gated
     int rawN = 0;
+    float paWinLat = 1e9f;   // #244: PATH A winner = freshest (lowest lat)
 
     // ============================================================
     // PATH A — the PROVEN wrapper chains (#231).
@@ -5406,7 +5414,13 @@ static BOOL ffPoseDyLookup(uint64_t ent, float *dy) {
         if (rawN < 4) { rawLat[rawN] = lat; rawDy[rawN++] = dy; }
         if (dy < 0.55f || dy > 2.35f) continue;
         if (lat > 0.90f) continue;              // #233: own-body lag, not wrong body
-        if (dy > bestDy) {
+        // #244 — FRESHEST read wins (lowest lateral vs the CURRENT
+        // feet), not the tallest: the +0x710 FollowCamera can answer
+        // with a stale, high, lagged point while a wrapper chain reads
+        // the same-tick head lower. Tie-break keeps the taller.
+        if (lat < paWinLat - 0.001f ||
+            (fabsf(lat - paWinLat) <= 0.001f && dy > bestDy)) {
+            paWinLat = lat;
             bestDy = dy; bestLat = lat; bestExtY = 0.f;
             bestP = (FFVector3){v[0], v[1], v[2]};
             bestSrc = 10 + c;              // 10..19 = chain-table index
@@ -5687,6 +5701,7 @@ static BOOL ffPoseDyLookup(uint64_t ent, float *dy) {
     [self ffNatBoxProbe:entity tag:"ent"];
     if (_localPlayer && _localPlayer != entity)
         [self ffNatBoxProbe:_localPlayer tag:"LOC"];   // uint64 ADDRESS ivar
+    if (srcOut) *srcOut = bestSrc;   // #244: PATH A 10-19 vs PATH D 30-37
     if (bestSrc == 0) return NO;
     *out = bestP;
     return YES;
@@ -5717,8 +5732,246 @@ static FFLadderCd *ffLadderCdFor(uint64_t ent) {
     return cd;
 }
 
+// ============================================================
+// #244 — bone2Diag:/settle the Fl0rk-on-bones question ONCE.
+// #166-#173 concluded "bone natives are not in the matrix tree" from
+// walks that landed on the avatar root — but those walks used only the
+// globally latched mo and the index field at nat+0x40. dump.cs
+// (Player :1336190) shows the game itself exposes
+// get_HeadBoneTransform(), get_NeckBone(), GetHeadTF(), a
+// Transform[] @0x1F08 and three ITransformNode groups
+// (0x718/0xA80/0x2580) — none of which was ever composed with a full
+// (mo x index) sweep. This probe, for ONE near enemy every 10 s:
+//   * resolves every candidate Transform holder on Player (dict
+//     bone_Head/bone_Spine01, the three node groups, the concrete
+//     TransformNode fields @0x1C10/@0x1C38, direct Transform fields,
+//     Transform[] elements),
+//   * composes each with the Fl0rk walk over mo {0x28..0x50} x the
+//     index stored at nat+mo+8, printing any hit in the body band —
+//     the dy pattern names the head slot directly,
+//   * scans Player's own Vector3 fields for a cached head/chest
+//     world point (the values GetChestPos() /
+//     GetHeadOverlayAnchorPosition() must be reading from).
+// One line per probe; cost ~7k reads at 0.1 Hz.
+// ============================================================
+- (void)ffBone2Diag:(FFPlayer *)p {
+    static CFAbsoluteTime sB2At = 0;
+    CFAbsoluteTime nowB2 = CFAbsoluteTimeGetCurrent();
+    if (nowB2 - sB2At < 10.0) return;
+    if (!p || !p.alive || p.isTeammate) return;
+    if (p.address == _localPlayer) return;
+    FFVector3 feet = p.worldPos;
+    if (!isfinite(feet.x) || !isfinite(feet.y) || !isfinite(feet.z)) return;
+    if (fabsf(feet.x) > 2000.f || fabsf(feet.z) > 2000.f) return;
+    if (_camCalibrated) {
+        float dx = feet.x - _camPos.x, dy = feet.y - _camPos.y,
+              dz = feet.z - _camPos.z;
+        if (dx * dx + dy * dy + dz * dz > 80.f * 80.f) return;  // near only
+    }
+    sB2At = nowB2;
+    FFMemory *mem = [FFMemory shared];
+    NSMutableString *ms = [NSMutableString stringWithFormat:
+        @"bone2: %@ e=0x%llX feet=(%.1f,%.1f,%.1f) ",
+        p.name.length ? p.name : @"?", (unsigned long long)p.address,
+        feet.x, feet.y, feet.z];
+    __block int toks = 0;
+    int tried = 0;
+    // Fl0rk compose for one managed Transform at an EXPLICIT matrix
+    // offset — posExtIdx only ever tries the globally latched mo,
+    // which is exactly what #166-#173 may have gotten wrong for bones.
+    void (^compose)(uint64_t, NSString *) = ^(uint64_t tr, NSString *tag) {
+        if (toks >= 16) return;
+        uint64_t nat = 0;
+        if (!tr || ![mem read:tr + OFF_MANAGED_CACHED_PTR to:&nat size:8] ||
+            nat < 0x100000000ULL || nat > 0x800000000ULL) return;
+        static const int kMo[6] = {0x28, 0x30, 0x38, 0x40, 0x48, 0x50};
+        for (int mi = 0; mi < 6 && toks < 16; mi++) {
+            int mo = kMo[mi];
+            uint64_t matrix = 0, list = 0, idxs = 0;
+            uint32_t index = 0;
+            if (![mem read:nat + (uint64_t)mo to:&matrix size:8]) continue;
+            if (![mem read:nat + (uint64_t)(mo + 8) to:&index size:4]) continue;
+            if (matrix < 0x100000000ULL || matrix > 0x800000000ULL) continue;
+            if (index > 4096) continue;
+            if (![mem read:matrix + 0x18 to:&list size:8]) continue;
+            if (![mem read:matrix + 0x20 to:&idxs size:8]) continue;
+            if (list < 0x100000000ULL || list > 0x800000000ULL ||
+                idxs < 0x100000000ULL || idxs > 0x800000000ULL) continue;
+            float ent48[12];
+            if (![mem read:list + (uint64_t)48 * index to:ent48 size:48])
+                continue;
+            FFVector3 res = { ent48[0], ent48[1], ent48[2] };
+            int32_t ti = 0;
+            if (![mem read:idxs + (uint64_t)4 * index to:&ti size:4]) continue;
+            BOOL okc = YES;
+            int hops = 0;
+            while (ti >= 0 && hops++ < 32) {
+                if (ti > 100000) { okc = NO; break; }
+                float m48[12];
+                if (![mem read:list + (uint64_t)48 * (uint64_t)ti
+                             to:m48 size:48]) { okc = NO; break; }
+                float px = m48[0], py = m48[1], pz = m48[2];
+                float rx = m48[4], ry = m48[5], rz = m48[6], rw = m48[7];
+                float sx = m48[8], sy = m48[9], sz = m48[10];
+                float qn = rx * rx + ry * ry + rz * rz + rw * rw;
+                if (!(qn > 0.5f && qn < 1.5f)) { okc = NO; break; }
+                float sX = res.x * sx, sY = res.y * sy, sZ = res.z * sz;
+                res.x = px + sX
+                      + sX * ((ry * ry * -2.0f) - (rz * rz * 2.0f))
+                      + sY * ((rw * rz * -2.0f) - (ry * rx * -2.0f))
+                      + sZ * ((rz * rx * 2.0f) - (rw * ry * -2.0f));
+                res.y = py + sY
+                      + sX * ((rx * ry * 2.0f) - (rw * rz * -2.0f))
+                      + sY * ((rz * rz * -2.0f) - (rx * rx * 2.0f))
+                      + sZ * ((rw * ry * -2.0f) - (rz * rx * 2.0f));
+                res.z = pz + sZ
+                      + sX * ((rw * rz * 2.0f) - (ry * rx * -2.0f))
+                      + sY * ((rx * rx * 2.0f) - (ry * ry * -2.0f))
+                      + sZ * ((rw * ry * -2.0f) - (rx * rx * 2.0f));
+                int32_t nti = 0;
+                if (![mem read:idxs + (uint64_t)4 * (uint64_t)ti
+                             to:&nti size:4]) { okc = NO; break; }
+                ti = nti;
+            }
+            if (!okc) continue;
+            if (!isfinite(res.x) || !isfinite(res.y) ||
+                !isfinite(res.z)) continue;
+            float dy = res.y - feet.y;
+            float lat = sqrtf((res.x - feet.x) * (res.x - feet.x) +
+                              (res.z - feet.z) * (res.z - feet.z));
+            if (dy < 0.15f || dy > 2.60f || lat > 1.50f) continue;
+            [ms appendFormat:@"%@/m%X:dy%.2f/l%.2f ", tag,
+             (unsigned)mo, dy, lat];
+            toks++;
+        }
+    };
+    // (a) dict bone_Head / bone_Spine01 (JOACEPLLDFP @Player+0x16B8)
+    {
+        uint64_t helper = 0, dict = 0, hn = 0, cn2 = 0, nn2 = 0;
+        NSMutableArray<NSString *> *ks = [NSMutableArray array];
+        if ([mem read:p.address + OFF_PLAYER_BONE_HELPER to:&helper size:8] &&
+            helper > 0x100000000ULL && helper < 0x800000000ULL &&
+            [mem read:helper + OFF_BONE_HELPER_DICT to:&dict size:8] &&
+            dict > 0x100000000ULL && dict < 0x800000000ULL) {
+            [self ffScanBoneDict:dict head:&hn chest:&cn2 neck:&nn2 keys:ks];
+        }
+        if (hn > 0x100000000ULL && hn < 0x800000000ULL) {
+            uint64_t tr = 0;
+            if ([mem read:hn + OFF_NODE_TRANSFORM to:&tr size:8]) {
+                tried++; compose(tr, @"dictHead");
+            }
+        }
+        if (cn2 > 0x100000000ULL && cn2 < 0x800000000ULL) {
+            uint64_t tr = 0;
+            if ([mem read:cn2 + OFF_NODE_TRANSFORM to:&tr size:8]) {
+                tried++; compose(tr, @"dictChest");
+            }
+        }
+    }
+    // (b) the three ITransformNode groups (dump 0x718-0x7B0 = 17,
+    //     0xA80-0xAB0 = 7, 0x2580-0x25C0 = 9) + TransformNode fields
+    {
+        static const uint64_t kGrp[3] = {0x718, 0xA80, 0x2580};
+        static const int kCnt[3] = {17, 7, 9};
+        for (int g = 0; g < 3; g++) {
+            for (int i = 0; i < kCnt[g]; i++) {
+                uint64_t node = 0;
+                if (![mem read:p.address + kGrp[g] + (uint64_t)i * 8
+                        to:&node size:8]) continue;
+                if (node < 0x100000000ULL || node > 0x800000000ULL) continue;
+                uint64_t tr = 0;
+                if ([mem read:node + OFF_NODE_TRANSFORM to:&tr size:8] &&
+                    tr > 0x100000000ULL && tr < 0x800000000ULL) {
+                    tried++;
+                    compose(tr, [NSString stringWithFormat:@"n%llX[%d]",
+                                 (unsigned long long)kGrp[g], i]);
+                }
+            }
+        }
+        static const uint64_t kTN[2] = {0x1C10, 0x1C38};
+        for (int i = 0; i < 2; i++) {
+            uint64_t node = 0;
+            if (![mem read:p.address + kTN[i] to:&node size:8]) continue;
+            if (node < 0x100000000ULL || node > 0x800000000ULL) continue;
+            uint64_t tr = 0;
+            if ([mem read:node + OFF_NODE_TRANSFORM to:&tr size:8] &&
+                tr > 0x100000000ULL && tr < 0x800000000ULL) {
+                tried++;
+                compose(tr, [NSString stringWithFormat:@"tn%llX",
+                             (unsigned long long)kTN[i]]);
+            }
+        }
+    }
+    // (c) direct Transform fields — the backing fields behind
+    //     get_HeadBoneTransform()/get_RootTransform()/... must live
+    //     among these (0x460 is MainCameraTransform, excluded).
+    {
+        static const uint64_t kTF[5] = {0x780, 0xB88, 0x1478, 0x1A00, 0x25C8};
+        for (int i = 0; i < 5; i++) {
+            uint64_t tr = 0;
+            if (![mem read:p.address + kTF[i] to:&tr size:8]) continue;
+            if (tr < 0x100000000ULL || tr > 0x800000000ULL) continue;
+            tried++;
+            compose(tr, [NSString stringWithFormat:@"tf%llX",
+                         (unsigned long long)kTF[i]]);
+        }
+    }
+    // (d) Transform[] @0x1F08 (MJLAKGGGLPH)
+    {
+        uint64_t arr = 0;
+        int32_t len = 0;
+        if ([mem read:p.address + 0x1F08 to:&arr size:8] &&
+            arr > 0x100000000ULL && arr < 0x800000000ULL &&
+            [mem read:arr + OFF_ARRAY_LENGTH to:&len size:4] &&
+            len > 0 && len <= 256) {
+            int lim = len < 24 ? (int)len : 24;
+            for (int i = 0; i < lim; i++) {
+                uint64_t tr = 0;
+                if (![mem read:arr + OFF_ARRAY_DATA + (uint64_t)i * 8
+                             to:&tr size:8]) continue;
+                if (tr < 0x100000000ULL || tr > 0x800000000ULL) continue;
+                tried++;
+                compose(tr, [NSString stringWithFormat:@"T[%d]", i]);
+            }
+        }
+    }
+    [ms appendFormat:@"| tried=%d", tried];
+    [self log:ms];
+    // (e) Player's OWN Vector3 fields: a cached head/chest world
+    //     point (what GetChestPos()/GetHeadOverlayAnchorPosition()
+    //     read from) shows up here as dy 0.8-2.2, lat < 0.8.
+    {
+        NSMutableString *vs = [NSMutableString stringWithFormat:
+            @"bone2V: e=0x%llX ", (unsigned long long)p.address];
+        int vt = 0;
+        uint8_t chunk[256];
+        for (int base = 0x10; base < 0x2900 && vt < 12; base += 256) {
+            if (![mem read:p.address + (uint64_t)base
+                        to:chunk size:sizeof(chunk)]) continue;
+            for (int o = 0; o + 12 <= 256 && vt < 12; o += 4) {
+                float a, b, c2;
+                memcpy(&a, chunk + o, 4);
+                memcpy(&b, chunk + o + 4, 4);
+                memcpy(&c2, chunk + o + 8, 4);
+                if (!isfinite(a) || !isfinite(b) || !isfinite(c2)) continue;
+                if (a == 0.f && b == 0.f && c2 == 0.f) continue;
+                float dy = b - feet.y;
+                float lat = sqrtf((a - feet.x) * (a - feet.x) +
+                                  (c2 - feet.z) * (c2 - feet.z));
+                if (dy < 0.80f || dy > 2.20f || lat > 0.80f) continue;
+                [vs appendFormat:@"V+0x%X:dy%.2f/l%.2f ",
+                 (unsigned)(base + o), dy, lat];
+                vt++;
+            }
+        }
+        if (vt == 0) [vs appendString:@"(none)"];
+        [self log:vs];
+    }
+}
+
 - (BOOL)refreshHeadFor:(FFPlayer *)p {
     if (!p || !p.address) return NO;
+    [self ffBone2Diag:p];   // #244 — self-throttled (10 s) bone probe
     FFVector3 wp = p.worldPos;
     float hh = FFBoneHeadHeightForPose(p.pose);
     float ch = FFBoneChestHeightForPose(p.pose);
@@ -5806,9 +6059,10 @@ static FFLadderCd *ffLadderCdFor(uint64_t ent) {
                 sPoseEnt = p.address; sPoseAt = tP;
                 void (^hp)(NSString *) = self.logHandler;
                 if (hp) hp([NSString stringWithFormat:
-                    @"posePos: %@ e=0x%llX +0x710 head=(%.2f,%.2f,%.2f) dy=%.2f "
+                    @"posePos: %@ e=0x%llX +0x%X>+0x%X head=(%.2f,%.2f,%.2f) dy=%.2f "
                     @"dx=%.2f dz=%.2f %@",
                     p.name.length ? p.name : @"?", (unsigned long long)p.address,
+                    (unsigned)sPoseWinPtr, (unsigned)sPoseWinIn,
                     pp.x, pp.y, pp.z, dy, pp.x - wp.x, pp.z - wp.z,
                     p.stanceDown ? @"DOWN" : @"stand"]);
             }
@@ -6087,7 +6341,8 @@ static FFLadderCd *ffLadderCdFor(uint64_t ent) {
     // ================================================================
     {
         FFVector3 hb;
-        if ([self ffHitBoxHead:p.address feet:wp out:&hb]) {
+        int hbSrc = 0;   // #244
+        if ([self ffHitBoxHead:p.address feet:wp out:&hb srcOut:&hbSrc]) {
             float dy = hb.y - wp.y;
             float dx = hb.x - wp.x, dz = hb.z - wp.z;
             // #233 — column gate 0.60 → 0.90, matching PATH A's lag
@@ -6106,7 +6361,17 @@ static FFLadderCd *ffLadderCdFor(uint64_t ent) {
                 // collider CENTRE sits ~0.2 m above the old head point:
                 // split stand (~1.55) / crouch (~1.15) at 1.35.
                 p.stanceDown = (dy < 1.35f) ? YES : NO;
-                [self ffHeadObserve:p.address head:hb feet:wp pose:p.pose];
+                // #244 — PATH D (src 30-37) is a calibrated capsule
+                // HEIGHT, not a measured head point: feeding it to
+                // ffTrkLatch let the static dy=1.20 overwrite the
+                // measured posePos offset within ticks (build-243:
+                // aimHead off=(0.00,1.20,0.00) on every lock while
+                // posePos measured 1.00-1.42). PATH D still stamps
+                // headMeasAt/headPos above (pick gate + ESP dot), but
+                // only PATH A chain reads (src 10-19 — the same proven
+                // chains ffPosePos watches) may enter the latch.
+                if (hbSrc >= 10 && hbSrc <= 19)
+                    [self ffHeadObserve:p.address head:hb feet:wp pose:p.pose];
                 {
                     FFBoneCache bc = p.bones;
                     bc.pos[0] = p.headPos;
@@ -6126,8 +6391,8 @@ static FFLadderCd *ffLadderCdFor(uint64_t ent) {
                     sHbEnt = p.address; sHbAt = tHb2;
                     void (^hbx)(NSString *) = self.logHandler;
                     if (hbx) hbx([NSString stringWithFormat:
-                        @"headBox HIT: %@ dy=%.2f lat=%.2f head=(%.2f,%.2f,%.2f)",
-                        p.name.length ? p.name : @"?", dy,
+                        @"headBox HIT: %@ src=%d dy=%.2f lat=%.2f head=(%.2f,%.2f,%.2f)",
+                        p.name.length ? p.name : @"?", hbSrc, dy,
                         sqrtf(dx * dx + dz * dz), hb.x, hb.y, hb.z]);
                 }
                 return YES;
@@ -6811,6 +7076,10 @@ static int sPoseFreshN = 0, sPoseCarriedN = 0, sPoseLatN = 0;
         sMemo[slot].f = feet;
         sMemo[slot].t = tNow;
         sMemo[slot].chain = winChain;   // #243
+        if (winChain >= 0 && winChain < kN) {   // #244
+            sPoseWinPtr = kPtr[winChain];
+            sPoseWinIn  = kIn[winChain];
+        }
         ffPoseDyRecord(entity, got.y - feet.y);   // #241 cal source (fresh only, #242)
         if (out) *out = got;
         return YES;
@@ -6847,6 +7116,11 @@ static int sPoseFreshN = 0, sPoseCarriedN = 0, sPoseLatN = 0;
         if (fdx * fdx + fdz * fdz < 625.0f &&      // < 25 m: not a respawn
             mdy > 0.30f && mdy < 2.25f) {
             sPoseCarriedN++;
+            { int wc = sMemo[slot].chain;   // #244
+              if (wc >= 0 && wc < kN) {
+                  sPoseWinPtr = kPtr[wc];
+                  sPoseWinIn  = kIn[wc];
+              } }
             // #242 — do NOT ffPoseDyRecord here: re-recording the carried
             // dy every tick kept a stale stance height alive indefinitely
             // and poisoned PATH D calibration (build-241: cal −0.26→−0.10).
