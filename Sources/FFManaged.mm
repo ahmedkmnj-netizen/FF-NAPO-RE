@@ -350,34 +350,86 @@ static BOOL ffmgr_in_exec(uint64_t cand, const struct mach_header *mh,
     return NO;
 }
 
+/* first executable segment of an image — diagnostics only */
+static BOOL ffmgr_first_exec(const struct mach_header *mh, uint32_t imgIdx,
+                             uint64_t *outStart, uint64_t *outEnd)
+{
+    if (!mh || mh->magic != MH_MAGIC_64) return NO;
+    const struct mach_header_64 *h64 = (const struct mach_header_64 *)mh;
+    const uint8_t *lc = (const uint8_t *)(h64 + 1);
+    const uint8_t *end = lc + h64->sizeofcmds;
+    intptr_t slide = _dyld_get_image_vmaddr_slide(imgIdx);
+    for (uint32_t i = 0; i < h64->ncmds &&
+         lc + sizeof(struct load_command) <= end; i++) {
+        const struct load_command *cmd = (const struct load_command *)lc;
+        if (cmd->cmdsize < sizeof(struct load_command) ||
+            lc + cmd->cmdsize > end) break;
+        if (cmd->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *sg =
+                (const struct segment_command_64 *)cmd;
+            uint64_t start = sg->vmaddr + (uint64_t)slide;
+            if ((sg->initprot & VM_PROT_EXECUTE) && sg->vmsize) {
+                *outStart = start;
+                *outEnd = start + sg->vmsize;
+                return YES;
+            }
+        }
+        lc += cmd->cmdsize;
+    }
+    return NO;
+}
+
 static BOOL ffmgr_resolve_inj(void)
 {
     if (sInjFn) return YES;
     if (sInjState != 0) return NO;
     uint32_t n = _dyld_image_count();
-    if (n > 48) n = 48;
-    for (uint32_t i = 0; i < n; i++) {
-        const struct mach_header *mh = _dyld_get_image_header(i);
-        if (!mh) continue;
-        /* script.json Address = VA − image base; the image base is where
-           the header sits (first segment, fileoff 0 on Mach-O) */
-        uint64_t cand = (uint64_t)mh + FF_SCRIPT_GETPOS_INJ;
-        if (!ffmgr_in_exec(cand, mh, i)) continue;
-        sInjFn = (void *)cand;
-        sInjState = 1;
-        uint32_t pro[4] = { 0, 0, 0, 0 };
-        memcpy(pro, (const void *)cand, sizeof(pro));  // exec seg → readable
-        snprintf(sInjDetail, sizeof(sInjDetail),
-                 "script: rva=0x%llX ptr=0x%llX img=%u exec=1 "
-                 "pro=%08x %08x %08x %08x",
-                 (unsigned long long)FF_SCRIPT_GETPOS_INJ,
-                 (unsigned long long)cand, i, pro[0], pro[1], pro[2], pro[3]);
-        return YES;
+    if (n > 512) n = 512;               // #235: was 48 — iOS loads 60–100+
+    uint64_t rva = FF_SCRIPT_GETPOS_INJ;
+    /* two base theories, every image each:
+       pass1: ptr = image_header + rva   (Address = VA − image base)
+       pass2: ptr = rva + 0x100000000 + slide (dumper hard-coded arm64 base) */
+    for (int pass = 0; pass < 2; pass++) {
+        for (uint32_t i = 0; i < n; i++) {
+            const struct mach_header *mh = _dyld_get_image_header(i);
+            if (!mh) continue;
+            uint64_t cand;
+            if (pass == 0) {
+                cand = (uint64_t)mh + rva;
+            } else {
+                intptr_t sl = _dyld_get_image_vmaddr_slide(i);
+                cand = rva + 0x100000000ULL + (uint64_t)sl;
+            }
+            if (!ffmgr_in_exec(cand, mh, i)) continue;
+            sInjFn = (void *)cand;
+            sInjState = 1;
+            uint32_t pro[4] = { 0, 0, 0, 0 };
+            memcpy(pro, (const void *)cand, sizeof(pro));  // exec → readable
+            const char *nm = _dyld_get_image_name(i);
+            const char *bn = nm ? strrchr(nm, '/') : NULL;
+            bn = bn ? bn + 1 : (nm ? nm : "?");
+            snprintf(sInjDetail, sizeof(sInjDetail),
+                     "script: rva=0x%llX ptr=0x%llX img=%u/%u(%s) pass=%d "
+                     "pro=%08x %08x %08x %08x",
+                     (unsigned long long)rva, (unsigned long long)cand,
+                     i, n, bn, pass + 1, pro[0], pro[1], pro[2], pro[3]);
+            return YES;
+        }
     }
+    /* #235 failure diagnostic: where did cand0 actually land? */
     sInjState = -1;
-    snprintf(sInjDetail, sizeof(sInjDetail),
-             "script: rva=0x%llX no exec segment in %u images",
-             (unsigned long long)FF_SCRIPT_GETPOS_INJ, n);
+    {
+        uint64_t t0s = 0, t0e = 0;
+        const struct mach_header *mh0 = _dyld_get_image_header(0);
+        uint64_t cand0 = mh0 ? (uint64_t)mh0 + rva : 0;
+        BOOL haveT = ffmgr_first_exec(mh0, 0, &t0s, &t0e);
+        long long d = haveT ? (long long)cand0 - (long long)t0s : 0;
+        snprintf(sInjDetail, sizeof(sInjDetail),
+                 "script: rva=0x%llX nimg=%u pass=1+2 fail img0=%s[0x%llX-0x%llX] cand0=0x%llX d=%+lld",
+                 (unsigned long long)rva, n, haveT ? "tx" : "?",
+                 (unsigned long long)t0s, (unsigned long long)t0e,
+                 (unsigned long long)cand0, d);
+    }
     return NO;
 }
 
