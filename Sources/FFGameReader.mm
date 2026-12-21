@@ -5225,6 +5225,12 @@ static uint64_t sAimLockAddr = 0;
 // 1.34 → capsule centre ~1.4–1.55) the frame is body-root; if every
 // triple is ~0.1 or ~25 the rung stays silent and we learn why.
 // ================================================================
+// #240 — PATH D height calibration: capsule CENTRE (raw +0x80 y, stand
+// ≈1.60) minus head POINT (posePos dy, stand 1.34) ≈ +0.26. Learned live
+// from the local player (both truths available there) by the probe below;
+// applied to every body's PATH D height. 0 until first learned.
+static float sPathDCal = 0.f;
+
 - (void)ffNatBoxProbe:(uint64_t)ent tag:(const char *)tag {
     int slot = (tag && tag[0] == 'L') ? 1 : 0;   // separate throttle per tag
     static CFAbsoluteTime sNatAt[2] = {0, 0};
@@ -5255,6 +5261,7 @@ static uint64_t sAimLockAddr = 0;
     }
     NSMutableString *ms = [NSMutableString stringWithFormat:
         @"natBox239 %s e=0x%llX cands=%d ", tag, (unsigned long long)ent, cn];
+    float winY = -999.f;   // #240: tallest in-band raw y (PATH D winner)
     for (int ci = 0; ci < cn; ci++) {
         uint64_t nat = 0;
         if (![mem read:cands[ci] + OFF_MANAGED_CACHED_PTR to:&nat size:8] ||
@@ -5264,9 +5271,31 @@ static uint64_t sAimLockAddr = 0;
         }
         float b6[6] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
         [mem read:nat + 0x80 to:b6 size:24];   // +0x80 centre? + +0x8C extent?
+        // #240: track the PATH D winner (same gates, raw pre-calibration)
+        if (isfinite(b6[0]) && isfinite(b6[1]) && isfinite(b6[2]) &&
+            b6[1] >= 0.45f && b6[1] <= 2.15f &&
+            fabsf(b6[0]) <= 0.60f && fabsf(b6[2]) <= 0.60f && b6[1] > winY)
+            winY = b6[1];
         [ms appendFormat:@"C%d:(%.2f,%.2f,%.2f|%.2f,%.2f,%.2f) ",
                         ci, (double)b6[0], (double)b6[1], (double)b6[2],
                             (double)b6[3], (double)b6[4], (double)b6[5]];
+    }
+    if (slot == 1 && winY > -900.f) {
+        // #240 CALIBRATION: the local player has BOTH truths — the posePos
+        // head point dy (what every other rung aims at) and the PATH D
+        // capsule centre. delta = poseDy − winY converts capsule-centre
+        // heights into head-point heights for every body.
+        FFPosCache pcL = {0};
+        FFVector3 wpL = [self readWorldPosC:ent cache:&pcL];
+        FFVector3 phL = {0.f, 0.f, 0.f};
+        if (isfinite(wpL.x) && wpL.y != 0.f &&
+            [self ffPosePos:ent feet:wpL out:&phL]) {
+            float poseDy = phL.y - wpL.y;
+            float dlt = poseDy - winY;
+            if (dlt > -0.60f && dlt < 0.30f) sPathDCal = dlt;
+            [ms appendFormat:@"poseDy=%.2f winY=%.2f cal=%.2f ",
+                            (double)poseDy, (double)winY, (double)sPathDCal];
+        }
     }
     void (^hn)(NSString *) = self.logHandler;
     if (hn) hn(ms);
@@ -5302,6 +5331,7 @@ static uint64_t sAimLockAddr = 0;
     FFVector3 bestP = {0.f, 0.f, 0.f};
     int bestSrc = 0;   // 1 single, 2 list, 3/4 JNH in-class, 10..19 chain kP[kI]
     float bestExtY = 0.f, bestLat = 0.f;
+    float winBv[3] = {0.f, 0.f, 0.f};   // #240 PATH D winning triple (diag)
     float rawDy[4] = {999.f, 999.f, 999.f, 999.f};
     float rawLat[4] = {999.f, 999.f, 999.f, 999.f};   // #233: why-gated
     int rawN = 0;
@@ -5489,8 +5519,41 @@ static uint64_t sAimLockAddr = 0;
     // is taken; X/Z stay on the live feet column (#198 rule). The
     // natBox239 probe below prints every candidate's triple so the
     // log audits exactly what fired (src 30..37 = PATH D).
+    // #240 — build-239 verdict: PATH D FIRED for ~10 remotes (dy=1.60
+    // stand / 1.25 crouch), seeded the tracker (fresh=99%) and the aim
+    // LOCKED at 26–34 m (err 7.9° → 0.1°) — the far deadlock is broken.
+    // Two accuracy debts from that log, both fixed here:
+    //  * HEIGHT: raw capsule centre (stand 1.60) sits ~0.26 m above the
+    //    posePos head POINT (1.34) — sPathDCal (learned from LOC) shifts
+    //    centre → point. Band widened to [0.45, 2.15] so calibrated
+    //    PRONE heads (~0.7 raw → ~0.44) are covered too; post-cal band
+    //    [0.25, 2.30] re-checked after the shift.
+    //  * LEAN: the point used the feet column (lat=0) — a running head
+    //    leans forward of the feet, which is exactly "ESP head không
+    //    dính đầu thật". bv x/z (body frame: x=right, z=forward) are now
+    //    rotated by this body's travel heading from its feet ring and
+    //    speed-scaled (still body ⇒ no lean), clamped to 0.35 m.
     // ============================================================
     if (bestSrc == 0) {
+        float hUx = 0.f, hUz = 0.f, hScale = 0.f;   // travel heading unit
+        {
+            FFHeadTrk *ts = ffTrkFor(entity);
+            if (ts && ts->n >= 6) {
+                int ia = (ts->head + FF_TRK_RING - 1) % FF_TRK_RING;
+                int ib = (ts->head + FF_TRK_RING - 6) % FF_TRK_RING;
+                float dt = (float)(ts->at[ia] - ts->at[ib]);
+                if (dt > 0.02f && dt < 0.30f) {
+                    float vx = ts->feet[ia].x - ts->feet[ib].x;
+                    float vz = ts->feet[ia].z - ts->feet[ib].z;
+                    float disp = sqrtf(vx * vx + vz * vz);
+                    float spd = disp / dt;
+                    if (spd > 0.05f && spd < 12.f && disp > 1e-4f) {
+                        hUx = vx / disp; hUz = vz / disp;
+                        hScale = spd / 2.5f; if (hScale > 1.f) hScale = 1.f;
+                    }
+                }
+            }
+        }
         for (int ci = 0; ci < cn; ci++) {
             uint64_t nat = 0;
             if (![mem read:cands[ci] + OFF_MANAGED_CACHED_PTR to:&nat size:8])
@@ -5500,12 +5563,24 @@ static uint64_t sAimLockAddr = 0;
             if (![mem read:nat + 0x80 to:bv size:12]) continue;
             if (!isfinite(bv[0]) || !isfinite(bv[1]) || !isfinite(bv[2]))
                 continue;
-            if (bv[1] < 0.85f || bv[1] > 2.15f) continue;   // head band
+            if (bv[1] < 0.45f || bv[1] > 2.15f) continue;   // raw band (prone incl.)
             if (fabsf(bv[0]) > 0.60f || fabsf(bv[2]) > 0.60f) continue;
-            if (bv[1] > bestDy) {               // highest small capsule = head
-                bestDy = bv[1]; bestLat = 0.f; bestExtY = 0.f;
-                bestP = (FFVector3){feet.x, feet.y + bv[1], feet.z};
-                bestSrc = 30 + ci;              // 30..37 = #239 PATH D
+            float yUse = bv[1] + sPathDCal;    // centre → head point (#240)
+            if (yUse < 0.25f || yUse > 2.30f) continue;
+            if (yUse > bestDy) {               // highest small capsule = head
+                bestDy = yUse; bestLat = 0.f; bestExtY = 0.f;
+                winBv[0] = bv[0]; winBv[1] = bv[1]; winBv[2] = bv[2];
+                float lx = 0.f, lz = 0.f;
+                if (hScale > 0.f) {
+                    float leanF = bv[2] * hScale;   // body-frame forward
+                    float leanR = bv[0] * hScale;   // body-frame right
+                    lx = hUx * leanF + hUz * leanR; // right = (hUz, -hUx)
+                    lz = hUz * leanF - hUx * leanR;
+                    float lm = sqrtf(lx * lx + lz * lz);
+                    if (lm > 0.35f) { float k = 0.35f / lm; lx *= k; lz *= k; }
+                }
+                bestP = (FFVector3){feet.x + lx, feet.y + yUse, feet.z + lz};
+                bestSrc = 30 + ci;              // 30..37 = PATH D
             }
         }
     }
@@ -5545,7 +5620,9 @@ static uint64_t sAimLockAddr = 0;
                 (double)rawLat[0], (double)rawLat[1], (double)rawLat[2], (double)rawLat[3],
                 (double)ys[0], (double)ys[1], (double)ys[2], (double)ys[3],
                 (double)ys[4], (double)ys[5], (double)ys[6], (double)ys[7],
-                bestSrc, (double)bestDy, (double)bestLat, (double)bestExtY]);
+                bestSrc, (double)bestDy, (double)bestLat, (double)bestExtY,
+                (double)winBv[0], (double)winBv[1], (double)winBv[2],
+                (double)sPathDCal]);
         }
     }
     // #239 probe (self-throttled 10 s/tag): audit PATH D's raw triples.
@@ -5943,7 +6020,10 @@ static uint64_t sAimLockAddr = 0;
                 static uint64_t sHbEnt = 0;
                 static CFAbsoluteTime sHbAt = 0;
                 CFAbsoluteTime tHb2 = CFAbsoluteTimeGetCurrent();
-                if (sHbEnt != p.address || (tHb2 - sHbAt) > 15.0) {
+                // #240 — global 2 s floor: PATH D fires for every body now,
+                // entity-change alone flooded the log (~10 lines/s).
+                if ((tHb2 - sHbAt) > 2.0 &&
+                    (sHbEnt != p.address || (tHb2 - sHbAt) > 15.0)) {
                     sHbEnt = p.address; sHbAt = tHb2;
                     void (^hbx)(NSString *) = self.logHandler;
                     if (hbx) hbx([NSString stringWithFormat:

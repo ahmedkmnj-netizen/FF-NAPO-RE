@@ -331,18 +331,23 @@ CGPoint FFESPProject(FFGameReader *reader, FFVector3 w, CGFloat VW, CGFloat VH);
             // measured head height, projected by the box's own function:
             // it can only be off the enemy if the box is.
             // ============================================================
-            float hOff = 0.f;
+            // #240 — FULL 3D POINT: draw at the measured head point
+            // itself (lean x/z included), not feet+hOff. The #206
+            // feet-column shortcut left the dot visibly behind a
+            // running head ("esp head không dính đầu thật").
+            FFVector3 hPt = p.headPos;
             BOOL have = NO, meas = NO;
             if (locked) {
                 FFVector3 lh = {0.f, 0.f, 0.f};
                 float age = 0.f;
                 if ([reader ffAimLockHead:&lh ageS:&age] && age < 0.25f) {
-                    hOff = lh.y - p.worldPos.y;      // measured, this body
+                    float hOff = lh.y - p.worldPos.y;   // measured, this body
                     have = (hOff > 0.25f && hOff < 2.10f);
                     meas = have;
+                    if (have) hPt = lh;
                 }
             } else if (p.headBoneOK) {
-                hOff = p.headPos.y - p.worldPos.y;
+                float hOff = p.headPos.y - p.worldPos.y;
                 have = (hOff > 0.25f && hOff < 2.10f);
                 meas = have;
             } else if (cfg.espHeadDot) {
@@ -353,10 +358,10 @@ CGPoint FFESPProject(FFGameReader *reader, FFVector3 w, CGFloat VW, CGFloat VH);
                 // believed to be without it masquerading as a
                 // measurement — solid yellow = measured, hollow = guess.
                 float eOff = p.headPos.y - p.worldPos.y;
-                if (eOff > 0.25f && eOff < 2.10f) { hOff = eOff; have = YES; }
+                if (eOff > 0.25f && eOff < 2.10f) { have = YES; }   // hPt = headPos already
             }
             if (have) {
-                FFVector3 ap = p.worldPos; ap.y += hOff;
+                FFVector3 ap = hPt;   // #240 full 3D head point (was feet+hOff)
                 CGPoint ad = FFESPProject(reader, ap, VW, VH);
                 CGPoint bg = FFESPProject(reader, p.worldPos, VW, VH);
                 if (isfinite(ad.x) && isfinite(ad.y)) {
