@@ -353,3 +353,32 @@ lat 20–56m rác). Khi đo rơi vào → cả pipeline chạy đúng ngay
 Kỳ vọng log sau: `hold[age]` giảm mạnh (thay bằng serve hoặc `col` với
 địch chạy), hết các đoạn aim xoay ngược 155°, `steer held` chỉ xuất hiện
 đúng lúc camera nhảy.
+
+## Build 253 — two aim-coverage bugs the 04:13 log exposed ("chỉ có địch nào giết mình… aim lại ăn lại", "aim bị delay")
+
+The 04:13–04:14 log (build 252) matched the complaint exactly: the head DOT
+ate enemies, but the AIM served exactly one body per fight — the one just
+measured ("thằng địch đấy") — and lagged its own engagements (`steer held` on
+the first tick of every burst).
+
+1. **Rung 8 only ran when the target was ALREADY cached.** The ladder header
+   was `else if (sMeasFind(t.address))` — the whole pump consult
+   (ffAimLockHead) lived INSIDE that condition. The 8-slot cache fills only
+   for bodies you just fought, so for every other enemy the branch fell to
+   the silent final else and the aim held. The `hold[none/age/col/dy]`
+   counters were frozen at 0/0/0/0 because the counting else was INSIDE the
+   never-taken branch. Fix: rung 8 is now the UNCONDITIONAL final else —
+   `FFMeasSlot *ms8 = sMeasFind(...)` may be NULL and the body then consults
+   the pump source (the per-aim tracker's last measured head, age < 15 s,
+   dy 0.28–2.35, column two-tier 0.75/0.60 m). Every hold now counts.
+2. **The torn-pivot guard mis-fired at engagement starts.** The aim idles
+   between bursts (pick/engagement gates return before the pivot sample), so
+   the previous pivot sample was seconds old — a normal walk while idle
+   looked like a 5 m "teleport" and held the first steer tick of every
+   attack (visible delay). Fix: the tear flag is only computed from
+   CONTIGUOUS samples (< 0.15 s apart); across a gap it simply re-seeds.
+
+Also verified from the log: the camera-far gate does `return` (no synth
+steer), `hold[…]` zero at every hold line was branch-frozen (not no-holds),
+and the tear guard DID stop the two real mid-fight teleports
+(`cam moved` 38–72 m) at 04:14:21/23 — that protection stands.

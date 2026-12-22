@@ -1063,7 +1063,20 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                         // ============================================================
                         sTrkSrc = 2;
                         sMeasStore(t.address, t.headPos, wp, nowT);   // #250
-                    } else if (sMeasFind(t.address)) {
+                    } else {
+                        // #253 — UNCONDITIONAL rung 8 (was `else if (sMeasFind(...))`).
+                        // The 04:13 log proved the branch condition was the
+                        // coverage bug: whenever the aim's own 8-slot cache
+                        // had NO entry for the target (most bodies — the
+                        // cache fills only for the one you just fought),
+                        // the pump consult below never ran and the outer
+                        // `else` silently held. "Chỉ có địch nào giết mình
+                        // hồi sinh lại thì thằng địch đấy aim lại ăn lại" —
+                        // exactly the just-cached enemy. The body now ALWAYS
+                        // runs: it consults the tracker/pump source
+                        // (ffAimLockHead) even with no cache entry, and its
+                        // internal else counts every hold
+                        // (hold[none/age/col/dy] was frozen at 0/0/0/0).
                         // #230 — HELD: no rung answered this tick.
                         // #250 — SERVE THE LAST MEASURED HEAD COORDINATE
                         // AS-IS ("aim đưa tâm tới toạ độ đầu"): two sources,
@@ -1153,19 +1166,6 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                                 sTrkSrc = 0;
                             }
                         }
-                    } else {
-                        // ============================================================
-                        // #230 — NO MEASURED HEAD: NO AIM. The stance
-                        // table and the stale seeded offset are DELETED
-                        // (user rule: real coordinates only, otherwise
-                        // "thôi"). Restore the last point and leave
-                        // sTrkSrc=0: the aim gate below holds the camera
-                        // instead of steering at a fixed-height guess.
-                        // ============================================================
-                        t.headPos    = prevHead;
-                        t.chestPos   = prevChest;
-                        t.headBoneOK = prevOK;
-                        sTrkSrc = 0;
                     }
                 }
                 // ============================================================
@@ -1908,13 +1908,23 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
             // one 60 Hz tick (300 m/s) — only teleports and torn reads do.
             {
                 static FFVector3 sPivotPrev = {0.f, 0.f, 0.f};
-                static BOOL sPivotInit = NO;
-                float ppx = aimSrc.x - sPivotPrev.x;
-                float ppy = aimSrc.y - sPivotPrev.y;
-                float ppz = aimSrc.z - sPivotPrev.z;
-                sPivotTorn = sPivotInit &&
-                    (ppx * ppx + ppy * ppy + ppz * ppz) > 25.f;
-                sPivotPrev = aimSrc; sPivotInit = YES;
+                static CFAbsoluteTime sPivotPrevAt = 0;
+                // #253 — only a CONTIGUOUS tick-to-tick jump tears the
+                // pivot. The aim idles between bursts (pick/engagement
+                // gates return before this), so the previous sample can be
+                // seconds old — the 04:13 log showed `steer held` on the
+                // FIRST tick of every engagement (a normal walk while idle
+                // looked like a 5 m teleport) and the aim visibly lagged
+                // its own attacks. Samples ≥ 0.15 s apart just re-seed.
+                if (sPivotPrevAt > 0 && (nowT - sPivotPrevAt) < 0.15) {
+                    float ppx = aimSrc.x - sPivotPrev.x;
+                    float ppy = aimSrc.y - sPivotPrev.y;
+                    float ppz = aimSrc.z - sPivotPrev.z;
+                    sPivotTorn = (ppx * ppx + ppy * ppy + ppz * ppz) > 25.f;
+                } else {
+                    sPivotTorn = NO;
+                }
+                sPivotPrev = aimSrc; sPivotPrevAt = nowT;
             }
         }
         // ============================================================
