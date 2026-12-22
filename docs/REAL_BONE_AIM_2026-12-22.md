@@ -423,3 +423,62 @@ measured heads fine. Chain of causes, outermost first:
 Also in this log: `cam moved` 53 m at 04:32:03 was absorbed with no
 steer (torn-pivot guard now only fires on contiguous ticks — no false
 holds seen), and perf stayed 0.4–4.7 ms / 32–51k reads/s.
+
+## Build 255 — dump.cs decoded: what the pose chains REALLY are (no guessing, no faked points)
+
+Deep re-read of dump.cs (2.2M lines) + BoneOffsets.md against the live
+chain table. Every offset now has a NAME and a TYPE — nothing guessed.
+
+### The Player field map (COW.GamePlay.Player @dump.cs:1336190, TypeDefIndex 34092)
+
+| Offset | Field (obf) | Type | Meaning |
+|---|---|---|---|
+| 0x710 | NPIGAIENJIN | **FollowCamera** | per-player camera controller |
+| 0x720 | HMLALBOMDAL | ITransformNode | GetHeadTF (fast head node) |
+| 0xA98 | AEBHJNEMBIC | ITransformNode | get_HeadBoneTransform = **bone_Head** |
+| 0xBB8 | NKMDDEENOEG | **JNHPMNJDKEN** | hitbox record A |
+| 0xBC8 | GFNAKGHOBJL | **JNHPMNJDKEN** | hitbox record B (never probed before) |
+| 0xBD8 | BNEBOGAOHLN | CapsuleCollider | body capsule (the height-only synth source) |
+| 0xF18 | AHIECPJOJOL | **JNHPMNJDKEN** | hitbox record C |
+| 0xF20 | BDIDJEBPDHD | **JNHPMNJDKEN** | hitbox record D |
+| 0x14B0 | NGEEKNFCEBN | **SkinnedMeshRenderer[]** | mesh renderers (matrix-buffer project) |
+| 0x1AB0 | LGKMHCJIDHA | Animator | animator (GetBoneTransform, HumanBodyBones.Head=10) |
+
+- **FollowCamera (0x104 = LDIEOEOLHGE, 0x114 = FGCHDANKAHH)** — the two
+  camera-controller Vector3s the old chain read = the camera follow point
+  (~head height). Real game data; can follow a FOREIGN body when the
+  camera tracks someone else (one observed cross-read source).
+- **JNHPMNJDKEN : ObjectPoolCallbackBase** — a pooled hitbox record:
+  GameObject@0x18, Collider@0x20, five Vector3s (IOOEGEGOKKM@0x28,
+  FNGPECCEDNC@0x34, DMHAABEHJFF@0x40, **DBLKHBPJNBJ@0x4C**, IDLCMKAOCBK@0x74),
+  **part-name string@0x90**. The empirical dy≈1.29 chain (+0xF18>+0x4C)
+  reads DBLKHBPJNBJ = the record's world centre.
+
+### THE smoking gun: the old "+0x18C/+0x1B4" chains were out-of-object reads
+
+JNHPMNJDKEN ends at 0x90. And 0x18C = 0x140+0x4C, 0x1B4 = 0x140+0x74 —
+**the next pool record's Vector3 fields**: i.e. ANOTHER body's hitbox
+centre. That is exactly the "pooled pose buffer" cross-contamination
+(latRej ~3600 rejected reads/min, heads served on the wrong body). All
+such chains are DROPPED (255); only in-bounds fields run, and each
+record's NAME string is read first: a name containing chest/spine/arm/
+hand/leg/foot/ankle/toe/hip/neck/pelvis/weapon/root/hat/hair is NEVER
+accepted as a head source; head/skull/face names are identity-verified;
+unknown names fall back to the geometry gates (dy band + own-column).
+The verdict + decoded name is logged once (`posePos: hitboxName +0x…`).
+
+### Honesty labels
+
+`headBox` logs now say `MEASURED` (PATH A, src 10–19) vs
+`SYNTH (height-only, NEVER aims)` (PATH D capsule, src ≥ 30) — the
+capsule point the user saw as "headBox HIT" is labelled for what it is.
+
+### Next: the true bone_Head world position (probe shipped)
+
+bone_Head = Player+0xA98 → node+0x10 → managed Transform → +0x10 =
+native Transform. winScan proved the native OBJECT holds no world
+triplet; the candidate is the TransformData block it points to. Build
+255 ships a one-shot layout probe (`tform: … nat:[+0x0]=…` plus up to
+three pointer targets with float views) — the next device log decodes
+the native layout from real bytes instead of guesses, and the exact
+bone_Head compose can then be written from evidence.

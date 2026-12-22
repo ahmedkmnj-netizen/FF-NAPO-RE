@@ -6260,6 +6260,63 @@ static FFLadderCd *ffLadderCdFor(uint64_t ent) {
     if (!isfinite(wp.x) || !isfinite(wp.y) || !isfinite(wp.z)) return NO;
     if (fabsf(wp.x) > 2000.f || fabsf(wp.z) > 2000.f) return NO;
     float feet[3] = { wp.x, wp.y, wp.z };
+    // #255 — one-shot NATIVE TRANSFORM LAYOUT PROBE. The managed
+    // Transform's world position lives on the native side and winScan
+    // found no world triplet in the native OBJECT itself — the next
+    // candidate is the TransformData block the object points to. Dump
+    // the native head bytes + up to 3 pointer targets ONCE per session
+    // so the layout can be decoded from a real log instead of guessed
+    // ("KHÔNG ĐOÁN" — probe, then read the true bone_Head chain).
+    {
+        static BOOL sTfDump = NO;
+        if (!sTfDump) {
+            sTfDump = YES;
+            FFMemory *dmem = [FFMemory shared];
+            uint64_t dnode = 0, dtr = 0, dnat = 0;
+            [dmem read:p.address + 0xA98 to:&dnode size:8];
+            if (dnode > 0x100000000ULL && dnode < 0x800000000ULL)
+                [dmem read:dnode + OFF_NODE_TRANSFORM to:&dtr size:8];
+            if (dtr > 0x100000000ULL && dtr < 0x800000000ULL)
+                [dmem read:dtr + 0x10 to:&dnat size:8];
+            uint8_t nb[0x80] = {0};
+            if (dnat > 0x100000000ULL && dnat < 0x800000000ULL &&
+                [dmem read:dnat to:nb size:0x80]) {
+                NSMutableString *hx = [NSMutableString stringWithFormat:
+                    @"tform: e=0x%llX node=0x%llX tr=0x%llX nat=0x%llX "
+                    @"feet=(%.2f,%.2f,%.2f) nat:",
+                    (unsigned long long)p.address, (unsigned long long)dnode,
+                    (unsigned long long)dtr, (unsigned long long)dnat,
+                    (double)feet[0], (double)feet[1], (double)feet[2]];
+                for (int o = 0; o < 0x80; o += 8) {
+                    uint64_t q; memcpy(&q, nb + o, 8);
+                    [hx appendFormat:@" [%X]=0x%llX", (unsigned)o,
+                        (unsigned long long)q];
+                }
+                [self log:hx];
+                int tp = 0;
+                for (int o = 0; o < 0x80 && tp < 3; o += 8) {
+                    uint64_t q; memcpy(&q, nb + o, 8);
+                    if (q < 0x100000000ULL || q > 0x800000000ULL) continue;
+                    uint8_t tb[0x40] = {0};
+                    if (![dmem read:q to:tb size:0x40]) continue;
+                    NSMutableString *ts = [NSMutableString stringWithFormat:
+                        @"tform: nat+0x%X→0x%llX:", (unsigned)o,
+                        (unsigned long long)q];
+                    for (int w = 0; w < 0x40; w += 8) {
+                        uint64_t q2; memcpy(&q2, tb + w, 8);
+                        [ts appendFormat:@" 0x%llX", (unsigned long long)q2];
+                    }
+                    float ff4[4];
+                    memcpy(ff4, tb, 16);
+                    [ts appendFormat:@" | f0..3=(%.3f,%.3f,%.3f,%.3f)",
+                        (double)ff4[0], (double)ff4[1],
+                        (double)ff4[2], (double)ff4[3]];
+                    [self log:ts];
+                    tp++;
+                }
+            }
+        }
+    }
     FFBoneRealHit rh;
     if (!FFBoneRealSolve(p.address, feet, &rh)) return NO;
     // A stale avatar pointer can survive a respawn — the composed head
@@ -6809,7 +6866,9 @@ static FFLadderCd *ffLadderCdFor(uint64_t ent) {
                     sHbEnt = p.address; sHbAt = tHb2;
                     void (^hbx)(NSString *) = self.logHandler;
                     if (hbx) hbx([NSString stringWithFormat:
-                        @"headBox HIT: %@ src=%d dy=%.2f lat=%.2f head=(%.2f,%.2f,%.2f)",
+                        @"headBox %@: %@ src=%d dy=%.2f lat=%.2f head=(%.2f,%.2f,%.2f)",
+                        (hbSrc >= 30) ? @"SYNTH (height-only, NEVER aims)"
+                                      : @"MEASURED",
                         p.name.length ? p.name : @"?", hbSrc, dy,
                         sqrtf(dx * dx + dz * dz), hb.x, hb.y, hb.z]);
                 }
@@ -7201,6 +7260,68 @@ static int sPoseFreshN = 0, sPoseCarriedN = 0, sPoseLatN = 0;
     return YES;
 }
 
+// ============================================================
+// #255 — HITBOX RECORD IDENTITY (dump.cs: COW.GamePlay.JNHPMNJDKEN).
+// Record fields: GameObject 0x18, Collider 0x20, Vector3 0x28/0x34/
+// 0x40/0x4C/0x74, part-name string 0x90. The NAME is the identity
+// proof — "KHÔNG ĐOÁN": a record naming a chest, arm, leg… is NEVER
+// accepted as a head source however plausible its triple looks; a
+// head-named record is identity-verified. Unknown/undecodable names
+// fall back to the geometry gates only (dy band + own-column).
+// ============================================================
+static int sHbVKey[8], sHbVVal[8], sHbVN = 0;
+
+- (int)ffHitboxVerdictForOffset:(int)ptrOff entity:(uint64_t)entity {
+    for (int i = 0; i < sHbVN; i++)
+        if (sHbVKey[i] == ptrOff) return sHbVVal[i];
+    int v = 0;
+    NSString *nm = nil;
+    FFMemory *mem = [FFMemory shared];
+    uint64_t rec = 0;
+    if ([mem read:entity + (uint64_t)ptrOff to:&rec size:8] &&
+        rec > 0x100000000ULL && rec < 0x800000000ULL) {
+        uint64_t sp = 0;
+        if ([mem read:rec + 0x90 to:&sp size:8] &&
+            sp > 0x100000000ULL && sp < 0x800000000ULL) {
+            nm = [mem readIL2CPPString:sp];
+            if (!(nm.length > 0 && nm.length <= 32)) {
+                uint32_t l16 = 0;
+                uint8_t b16[64] = {0};
+                if ([mem read:sp + 0x10 to:&l16 size:4] && l16 >= 1 && l16 <= 32 &&
+                    [mem read:sp + 0x14 to:b16 size:l16 * 2])
+                    nm = [[NSString alloc] initWithBytes:b16 length:l16 * 2
+                        encoding:NSUTF16LittleEndianStringEncoding];
+            }
+        }
+    }
+    if (nm.length > 0 && nm.length <= 32) {
+        NSString *lc = nm.lowercaseString;
+        if ([lc containsString:@"head"] || [lc containsString:@"skull"] ||
+            [lc containsString:@"face"])
+            v = 1;
+        else if ([lc containsString:@"chest"] || [lc containsString:@"spine"] ||
+                 [lc containsString:@"arm"] || [lc containsString:@"hand"] ||
+                 [lc containsString:@"leg"] || [lc containsString:@"foot"] ||
+                 [lc containsString:@"ankle"] || [lc containsString:@"toe"] ||
+                 [lc containsString:@"hip"] || [lc containsString:@"neck"] ||
+                 [lc containsString:@"pelvis"] || [lc containsString:@"weapon"] ||
+                 [lc containsString:@"root"] || [lc containsString:@"hat"] ||
+                 [lc containsString:@"hair"])
+            v = -1;
+    }
+    if (sHbVN < 8) {
+        sHbVKey[sHbVN] = ptrOff;
+        sHbVVal[sHbVN] = v;
+        sHbVN++;
+        void (^hv)(NSString *) = self.logHandler;
+        if (hv) hv([NSString stringWithFormat:
+            @"posePos: hitboxName +0x%X name='%@' verdict=%d "
+            @"(1=head-verified -1=rejected part 0=unknown)",
+            (unsigned)ptrOff, nm.length ? nm : @"(null)", v]);
+    }
+    return v;
+}
+
 - (BOOL)ffPosePos:(uint64_t)entity feet:(FFVector3)feet out:(FFVector3 *)out {
     if (!entity || entity < 0x100000000ULL || entity > 0x800000000ULL) return NO;
     // #191 — one-entry-per-entity memo. The chain read drops out for a
@@ -7218,25 +7339,42 @@ static int sPoseFreshN = 0, sPoseCarriedN = 0, sPoseLatN = 0;
     // guessing again, run one bounded graph walk for the body and REMEMBER
     // the pair that answered. A learned pair is tried for every entity,
     // because they are all the same class.
-    static int kPtr[12], kIn[12];
+    static int kPtr[16], kIn[16];
     static int kN = 0;
     if (kN == 0) {
-        kPtr[0] = 0x710; kIn[0] = 0x104;   // dy 1.34, lateral 0.00
-        kPtr[1] = 0x710; kIn[1] = 0x114;
-        kPtr[2] = 0xBB8; kIn[2] = 0x18C;   // dy 1.28
-        kPtr[3] = 0xBB8; kIn[3] = 0x1B4;
-        kPtr[4] = 0xF18; kIn[4] = 0x04C;   // dy 1.29
-        // #203 — three more pairs were seen ANSWERING in the 20:58 GRAPH
-        // HUNT on a REMOTE body (何琼英><, 5 hits in 105 objects):
-        //   +0xF20 -> obj+0x04C   (-15.91 / -16.32, dy 1.29)
-        //   +0xF18 -> obj+0x18C    and  -> obj+0x1B4  (dy 1.28)
-        // They were only ever found by the one-shot probe; here they are
-        // permanent candidates, so a remote head can be measured on an
-        // ordinary tick instead of only inside aimProbe.
-        kPtr[5] = 0xF20; kIn[5] = 0x04C;   // dy 1.29
-        kPtr[6] = 0xF18; kIn[6] = 0x18C;   // dy 1.28
-        kPtr[7] = 0xF18; kIn[7] = 0x1B4;
-        kN = 8;
+        // #255 — IN-BOUNDS CHAINS ONLY (dump.cs 2026-12-22,
+        // COW.GamePlay.Player @1336190). The old +0x18C/+0x1B4 pairs were
+        // OUT OF OBJECT: JNHPMNJDKEN ends at 0x90, and
+        //   0x18C = 0x140 + 0x4C,  0x1B4 = 0x140 + 0x74
+        // — the NEXT POOL RECORD's Vector3 fields, i.e. ANOTHER body's
+        // hitbox centre (the "pooled pose buffer" cross-reads that fed
+        // latRej ~3600/min and served the wrong body's head). DROPPED.
+        // In-bounds identities (field names from dump.cs):
+        //   0x710  FollowCamera NPIGAIENJIN
+        //          Vector3 LDIEOEOLHGE@0x104, FGCHDANKAHH@0x114
+        //   0xBB8 NKMDDEENOEG / 0xBC8 GFNAKGHOBJL /
+        //   0xF18 AHIECPJOJOL / 0xF20 BDIDJEBPDHD  =  JNHPMNJDKEN
+        //   hitbox records (GameObject@0x18, Collider@0x20,
+        //   Vector3 IOOEGEGOKKM@0x28 / FNGPECCEDNC@0x34 /
+        //   DMHAABEHJFF@0x40 / DBLKHBPJNBJ@0x4C (proven dy≈1.29),
+        //   part-name string@0x90 — identity check: ffHitboxVerdictForOffset)
+        kPtr[0] = 0x710; kIn[0] = 0x104;   // FollowCamera LDIEOEOLHGE
+        kPtr[1] = 0x710; kIn[1] = 0x114;   // FollowCamera FGCHDANKAHH
+        kPtr[2] = 0xF18; kIn[2] = 0x04C;   // JNHPMNJDKEN.DBLKHBPJNBJ
+        kPtr[3] = 0xF20; kIn[3] = 0x04C;   // JNHPMNJDKEN.DBLKHBPJNBJ
+        kPtr[4] = 0xF18; kIn[4] = 0x028;   // IOOEGEGOKKM
+        kPtr[5] = 0xF20; kIn[5] = 0x028;
+        kPtr[6] = 0xF18; kIn[6] = 0x040;   // DMHAABEHJFF
+        kPtr[7] = 0xF20; kIn[7] = 0x040;
+        kPtr[8] = 0xBB8; kIn[8] = 0x04C;
+        kPtr[9] = 0xBB8; kIn[9] = 0x028;
+        kPtr[10] = 0xBC8; kIn[10] = 0x04C;
+        kPtr[11] = 0xBC8; kIn[11] = 0x028;
+        kPtr[12] = 0xBB8; kIn[12] = 0x040;
+        kPtr[13] = 0xBC8; kIn[13] = 0x040;
+        kPtr[14] = 0xF18; kIn[14] = 0x034; // FNGPECCEDNC
+        kPtr[15] = 0xF20; kIn[15] = 0x034;
+        kN = 16;
     }
     CFAbsoluteTime tNow = CFAbsoluteTimeGetCurrent();
     // #220 — warm this body's feet ring from the PUMP side. The ring
@@ -7266,6 +7404,11 @@ static int sPoseFreshN = 0, sPoseCarriedN = 0, sPoseLatN = 0;
     sPoseWinLate = NO;   // #245
     for (int ci2 = 0; ci2 < kN && !ok; ci2++) {
         int c = (prefChain + ci2) % kN;
+        // #255 — identity gate: a record named Chest/Arm/Leg/… is never
+        // a head source (camera chain 0x710 carries no record name).
+        if (kPtr[c] != 0x710 &&
+            [self ffHitboxVerdictForOffset:kPtr[c] entity:entity] < 0)
+            continue;
         uint64_t obj = 0;
         if (![mem read:entity + (uint64_t)kPtr[c] to:&obj size:8] ||
             obj < 0x100000000ULL || obj > 0x800000000ULL) { if (!missWhy) missWhy = 1; continue; }
