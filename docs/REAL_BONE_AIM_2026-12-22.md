@@ -252,3 +252,40 @@ matrix buffer (Player+0x14B0, v61-retained).
   offset đã đo (`hSrc=8`/`track`), không còn loạt "NO measured head".
 - "aim holds" chỉ khi: thân DI CHUYỂN >0.45 s không có đo mới, hoặc
   quá 5 s đứng yên mà stance đổi (family reject), hoặc chưa từng đo.
+
+---
+
+## Build 250 — tọa độ đầu THẬT là toạ độ aim (theo yêu cầu 22:19), feed pump
+
+**Yêu cầu mới của user (22:19, log 22:19–22:26):** *"aim phải hoạt động nhiều
+lần hơn, hiện nay toàn bộ là lỗi aim ko hoạt động… tôi muốn aim đưa tâm tới
+toạ độ đầu chứ ko phải đo độ lệch xong tuỳ chỉnh head point cho aim"*.
+
+**Hai lỗi mà log 22:19 chỉ mặt:**
+
+1. **Cache trống** — mọi `posePos HIT` (đo đầu thật, dy 1.28/1.34/1.02/1.11…)
+   là của ESP pump (30 Hz, mọi thực thể) nhưng chỉ thang aim tự gọi rung mới
+   ghi `sMeasCache` → lock vào body chưa-được-thang-aim-đo ⇒ rung 8 không có
+   gì để giữ ⇒ `NO measured head — aim holds` hàng loạt (22:19:22–22:20:15).
+   Trong khi đó **mọi đường đo của reader đều đi qua `ffHeadObserve`**
+   (posePos #P/#R, hitbox PATH A) — per-entity `sTrk[].lastHead` đã giữ toạ
+   độ đo được từ lâu (`ffAimLockHead`), thang aim không hề dùng.
+2. **Lead cộng vào điểm aim** — `tgt += lead·dt` (EMA vận tốc) đẩy toạ độ
+   đầu sang trước mặt địch = "tuỳ chỉnh head point" mà user cấm.
+
+**Thay đổi (FFCheat.mm):**
+
+- `FFMeasSlot` → lưu **toạ độ đầu** (`head`, `feet` kèm theo chỉ để phát
+  hiện thân di chuyển) — không còn offset. `sMeasStore(ent, head, feet, at)`
+  ở cả 5 site (rung 0/1/5/chain/loose) + guard nhảy (lưu `sHjFeet`).
+- **Rung 8 viết lại**: nguồn = `sMeasCache` ∪ `ffAimLockHead` (pump),
+  lấy MỚI NHẤT, phục vụ **nguyên toạ độ** (`t.headPos = hh8`, không re-anchor).
+  Hợp lệ = tuổi < 5 s + cột thân (|lat| < 0.75 m với chân HIỆN TẠI — thân
+  di chuyển thì toạ độ cũ tự rớt khỏi cột ⇒ hold) + dy 0.28–2.35 + family.
+  Bỏ estimator tốc độ (cột chính là detector drift). Không bao giờ cao cố định.
+- **Bỏ lead khỏi điểm aim** (`tgt += lx…` xoá) — `aimT = headBest` đúng
+  nghĩa đen; EMA vận tốc giữ lại chỉ để log `lead=(…)`.
+
+Kỳ vọng log sau: `NO measured head` giảm mạnh (mọi đo pump đều tới được
+thang aim), `err` = sai số THẬT tới tọa độ đầu (không còn lead), aim giữ
+nguyên toạ độ game cho tới khi có đo mới hơn.

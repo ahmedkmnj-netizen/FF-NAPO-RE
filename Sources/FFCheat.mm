@@ -320,36 +320,37 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
 }
 
 // ============================================================
-// #249 — PER-ENTITY MEASURED-OFFSET CACHE (the aim's own memory).
-// #248 kept ONE slot (sAmHead/sAmOff/…), so any lock switch overwrote
-// the previous target's measurement: come back to a still body a few
-// seconds later and the aim held although it had measured that head
-// itself moments before (21:53 log: THỎBẢYMÀU measured 21:53:20,
-// locked again 21:53:24 at spd=0.0 → "NO measured head" ×3). 8 slots
-// keyed by entity keep every recently-measured body's head-minus-feet
-// offset, so the still-body hold (and the jump guard) survive target
-// switches. The offset is MEASURED per body per stance — this cache is
-// not a table and cannot serve a body that was never measured.
+// #250 — PER-ENTITY LAST MEASURED HEAD *COORDINATE*.
+// "tôi muốn aim đưa tâm tới toạ độ đầu chứ ko phải đo độ lệch xong
+// tuỳ chỉnh head point cho aim": the cache keeps the COORDINATE the
+// game reported — the crosshair is steered AT that point, never at a
+// point rebuilt from an offset re-anchored on fresh feet. `feet` is
+// kept only to detect that the body has moved since the measurement
+// (the stored coordinate then falls off the body's column and the
+// aim holds instead of serving a point that no longer belongs to it).
 // ============================================================
 typedef struct {
     uint64_t ent;
-    FFVector3 off;        // measured head − feet at measurement time
+    FFVector3 head;       // the measured head coordinate, exactly as read
+    FFVector3 feet;       // feet at the measurement time (drift check)
     CFAbsoluteTime at;
 } FFMeasSlot;
 
 #define FFMEAS_SLOTS 8
 static FFMeasSlot sMeasCache[FFMEAS_SLOTS];
 
-static void sMeasStore(uint64_t ent, FFVector3 off, CFAbsoluteTime at) {
+static void sMeasStore(uint64_t ent, FFVector3 head, FFVector3 feet,
+                       CFAbsoluteTime at) {
     int slot = -1, oldest = 0;
     for (int i = 0; i < FFMEAS_SLOTS; i++) {
         if (sMeasCache[i].ent == ent) { slot = i; break; }
         if (sMeasCache[i].at < sMeasCache[oldest].at) oldest = i;
     }
     if (slot < 0) slot = oldest;
-    sMeasCache[slot].ent = ent;
-    sMeasCache[slot].off = off;
-    sMeasCache[slot].at  = at;
+    sMeasCache[slot].ent  = ent;
+    sMeasCache[slot].head = head;
+    sMeasCache[slot].feet = feet;
+    sMeasCache[slot].at   = at;
 }
 
 static FFMeasSlot *sMeasFind(uint64_t ent) {
@@ -932,8 +933,7 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                         sTrkHave = NO; sTrkLag = 0.f;
                         sTrkSrc = 9;
                         t.headMeasAt = nowT;
-                        sMeasStore(t.address, (FFVector3){
-                            rbh.x - wp.x, rbh.y - wp.y, rbh.z - wp.z }, nowT);
+                        sMeasStore(t.address, rbh, wp, nowT);   // #250
                         sPrimeAddr = t.address;
                     } else if ([reader ffHeadTrackTick:t outHead:&th outVel:&tv outLagS:&tlag]) {
                         t.headPos    = th;
@@ -948,8 +948,7 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                         sTrkHave = YES; sTrkLag = tlag;
                         sTrkSrc = 1;
                         t.headMeasAt = nowT;   // #230
-                        sMeasStore(t.address, (FFVector3){
-                            th.x - wp.x, th.y - wp.y, th.z - wp.z }, nowT);
+                        sMeasStore(t.address, th, wp, nowT);   // #250
                         sPrimeAddr = t.address;
                     } else if ([reader ffPosePos:t.address feet:wp
                                               out:&chainHead] &&
@@ -982,9 +981,7 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                             wp.z + (chainHead.z - wp.z) * 0.72f };
                         sTrkSrc = 5;
                         t.headMeasAt = nowT;   // #230
-                        sMeasStore(t.address, (FFVector3){
-                            chainHead.x - wp.x, chainHead.y - wp.y,
-                            chainHead.z - wp.z }, nowT);
+                        sMeasStore(t.address, chainHead, wp, nowT);   // #250
                     } else if ([reader ffPoseHeadLoose:t.address feet:wp
                                                     out:&looseHead lat:&looseLat] &&
                                // #223 — the phantom family: a loose dy of
@@ -1030,9 +1027,7 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                         t.stanceDown = (dyL < 1.15f) ? YES : NO;
                         t.chestPos   = (FFVector3){wp.x, wp.y + dyL * 0.72f, wp.z};
                         sTrkSrc = 6;
-                        sMeasStore(t.address, (FFVector3){
-                            looseHead.x - wp.x, looseHead.y - wp.y,
-                            looseHead.z - wp.z }, nowT);
+                        sMeasStore(t.address, looseHead, wp, nowT);   // #250
                     } else if ([reader refreshHeadFor:t] && t.headBoneOK &&
                                // #230 — FRESHNESS: a TRUE rung must have
                                // stamped headMeasAt DURING this call.
@@ -1050,66 +1045,66 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                         // still a MEASURED point, not a table row.
                         // ============================================================
                         sTrkSrc = 2;
-                        sMeasStore(t.address, (FFVector3){
-                            t.headPos.x - wp.x, t.headPos.y - wp.y,
-                            t.headPos.z - wp.z }, nowT);
+                        sMeasStore(t.address, t.headPos, wp, nowT);   // #250
                     } else if (sMeasFind(t.address)) {
                         // #230 — HELD: no rung answered this tick.
-                        // #248 — HOLD THE MEASURED OFFSET, re-anchored on
-                        // the live feet, and extend the window to 5.0 s
-                        // while the body is STANDING STILL. The 20:56 log
-                        // shows the aim holding on motionless targets
-                        // (spd=0.0 m/s) whose head had been measured one
-                        // second earlier — the chains drop for stretches
-                        // and the tracker declines stale samples, so the
-                        // camera sat still ("aim chả làm gì") even though
-                        // the measurement was still exact (the body never
-                        // moved). #249: the cache is per-entity now, so
-                        // the hold survives lock switches (21:53 log), and
-                        // the window is 5 s — the family gate below
-                        // rejects any stance change, so a stale offset can
-                        // never aim at the wrong height. The held point is
-                        // the MEASURED per-body offset (lean included)
-                        // re-anchored on live feet — never a fixed height:
-                        // past 0.45 s the hold is gated on speed < 0.5 m/s.
-                        // A moving body past 0.45 s ⇒ hold the camera.
+                        // #250 — SERVE THE LAST MEASURED HEAD COORDINATE
+                        // AS-IS ("aim đưa tâm tới toạ độ đầu"): two sources,
+                        // the aim's own per-entity cache (sMeasCache — tracker
+                        // and rung measurements) and the ESP pump's published
+                        // lastHead (ffHeadObserve: every measured path in the
+                        // reader funnels through it). The freshest one wins
+                        // and is used EXACTLY as the game produced it — no
+                        // offset re-anchor, no synthesized point. Validity is
+                        // the body's own geometry: the coordinate must still
+                        // sit on the live column (|lat| < 0.75 m — a moved
+                        // body drops its own old coordinate), in the dy band
+                        // 0.28–2.35 and in the pose family. Window 5.0 s for
+                        // a body that has not drifted; the column check is
+                        // the drift detector. NEVER a fixed height.
                         {
                             FFMeasSlot *ms8 = sMeasFind(t.address);
-                            static uint64_t sHsEnt = 0;
-                            static FFVector3 sHsPrev = {0.f, 0.f, 0.f};
-                            static CFAbsoluteTime sHsAt = 0;
-                            static float sHsSpd = 0.f;
-                            if (sHsEnt != t.address) {
-                                sHsEnt = t.address; sHsPrev = wp;
-                                sHsAt = nowT; sHsSpd = 0.f;
-                            } else {
-                                float dtHs = (float)(nowT - sHsAt);
-                                if (dtHs > 0.15f) {
-                                    float sdx = wp.x - sHsPrev.x;
-                                    float sdz = wp.z - sHsPrev.z;
-                                    sHsSpd = sqrtf(sdx * sdx + sdz * sdz)
-                                           / dtHs;
-                                    sHsPrev = wp; sHsAt = nowT;
-                                }
+                            FFVector3 lh8; float lg8 = 0.f;
+                            BOOL hasL = [reader ffAimLockHead:&lh8
+                                                        ageS:&lg8];
+                            // freshest MEASURED coordinate for this body:
+                            // the aim's own cache first, else the ESP
+                            // pump's published lastHead (every measured
+                            // path — posePos #P/#R, hitbox PATH A, the
+                            // rungs — funnels through ffHeadObserve).
+                            FFVector3 hh8; CFAbsoluteTime at8 = 0;
+                            BOOL has8 = NO;
+                            if (ms8 && ms8->at > at8) {
+                                hh8 = ms8->head; at8 = ms8->at; has8 = YES;
                             }
-                            float age8 = (float)(nowT - ms8->at);
-                            BOOL hold8 = (age8 < 0.45f) ||
-                                         (age8 < 5.0f && sHsSpd < 0.5f);
-                            FFVector3 hh8 = { wp.x + ms8->off.x,
-                                              wp.y + ms8->off.y,
-                                              wp.z + ms8->off.z };
+                            if (hasL) {
+                                CFAbsoluteTime la8 = nowT - (CFAbsoluteTime)lg8;
+                                if (la8 > at8) { hh8 = lh8; at8 = la8; has8 = YES; }
+                            }
+                            float age8 = has8 ? (float)(nowT - at8) : 99.f;
                             float d8 = hh8.y - wp.y;
                             float l8 = sqrtf((hh8.x - wp.x) * (hh8.x - wp.x) +
                                              (hh8.z - wp.z) * (hh8.z - wp.z));
-                            if (hold8 && d8 > 0.28f && d8 < 2.35f &&
+                            // Serving the COORDINATE AS-IS, validated by
+                            // the body's own column: if the body moved
+                            // since the measurement the coordinate falls
+                            // off the column (|lat| grows past 0.75 m)
+                            // and the aim holds — no re-anchor, no speed
+                            // estimator, the game's own geometry decides.
+                            // A still body keeps a valid coordinate up to
+                            // 5.0 s (chains drop in stretches — the
+                            // 22:19 log shows posePos probing every few
+                            // seconds per body).
+                            if (has8 && age8 < 5.0f &&
+                                d8 > 0.28f && d8 < 2.35f &&
                                 l8 < 0.75f && FFHeadHeightInFamily(d8, t)) {
                                 t.headPos    = hh8;
                                 t.headHeight = d8;
                                 t.headBoneOK = YES;
                                 t.chestPos   = (FFVector3){
-                                    wp.x + ms8->off.x * 0.72f,
-                                    wp.y + ms8->off.y * 0.72f,
-                                    wp.z + ms8->off.z * 0.72f};
+                                    wp.x + (hh8.x - wp.x) * 0.72f,
+                                    wp.y + (hh8.y - wp.y) * 0.72f,
+                                    wp.z + (hh8.z - wp.z) * 0.72f};
                                 sTrkSrc = 8;
                             } else {
                                 t.headPos    = prevHead;
@@ -1142,7 +1137,7 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                 // ============================================================
                 static uint64_t sHjEnt = 0;
                 static FFVector3 sHjPrev = {0.f, 0.f, 0.f};
-                static FFVector3 sHjPrevOff = {0.f, 0.f, 0.f};   // #248
+                static FFVector3 sHjFeet = {0.f, 0.f, 0.f};       // #250
                 static CFAbsoluteTime sHjAt = 0;
                 if (sTrkSrc > 0) {
                     BOOL hjJump = NO;
@@ -1157,8 +1152,8 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                         t.headPos    = sHjPrev;
                         t.headBoneOK = NO;
                         sTrkSrc = 0;
-                        // #249: keep the cache on the last GOOD point
-                        sMeasStore(t.address, sHjPrevOff, sHjAt);
+                        // #250: keep the cache on the last GOOD coordinate
+                        sMeasStore(t.address, sHjPrev, sHjFeet, sHjAt);
                         static CFAbsoluteTime sHjLog = 0;
                         if (nowT - sHjLog > 4.0) {
                             sHjLog = nowT;
@@ -1168,9 +1163,7 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                         }
                     } else {
                         sHjPrev = t.headPos; sHjAt = nowT; sHjEnt = t.address;
-                        sHjPrevOff = (FFVector3){ t.headPos.x - wp.x,
-                                                  t.headPos.y - wp.y,
-                                                  t.headPos.z - wp.z };
+                        sHjFeet = wp;   // #250
                     }
                 }
             }
@@ -1482,7 +1475,13 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                 // of a sprinting enemy (6.4 m/s).
                 float lm = sqrtf(lx * lx + ly * ly + lz * lz);
                 if (lm > 0.45f) { float k = 0.45f / lm; lx *= k; ly *= k; lz *= k; }
-                tgt.x += lx; tgt.y += ly; tgt.z += lz;
+                // #250 — THE AIM POINT IS THE HEAD COORDINATE, PERIOD.
+                // "aim đưa tâm tới toạ độ đầu chứ ko phải đo độ lệch xong
+                // tuỳ chỉnh head point cho aim": no lead offset is added
+                // to the target. The velocity EMA above stays for the log
+                // (`lead=(…)` diagnostics only) — the crosshair is driven
+                // onto the measured head coordinate itself; prediction
+                // belongs to the player, not to the aim point.
             }
         }
 
