@@ -143,6 +143,16 @@ float FFPlayerChestHeight(FFPlayer *p);
                     out:(FFVector3 *)out lat:(float *)lat;
 - (BOOL)refreshHeadFor:(FFPlayer *)p;
 
+// #246 — REAL BONE READ (BoneOffsets.md 2026-12-22). Resolves the head
+// (and optionally the chest) from the symbol-verified Player fields:
+//   Player+0xA98 AEBHJNEMBIC = get_HeadBoneTransform → rig bone_Head
+//   Player+0x720 HMLALBOMDAL = GetHeadTF (alias)
+// node+0x10 → managed Transform → native compose (Fl0rk walk with the
+// bone's OWN matrix entry; root-anchored layout latch). This is the
+// animated skull the game registers hits on — the aim's target point
+// comes straight from here (src=9), every older rung is a proxy.
+- (BOOL)ffRealBoneFor:(FFPlayer *)p head:(FFVector3 *)h chest:(FFVector3 *)c;
+
 // #232 — one 10 s field-inventory line for a body the aim pick just
 // rejected as unmeasurable (meas-rej): every pointer that could still
 // hold its real head, as dy/lat against its own feet. aimProbe only

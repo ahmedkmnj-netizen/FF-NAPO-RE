@@ -334,7 +334,7 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
         // `aimHead:` line, which sits above it, now prints the lead.
         static float sLeadLastA[3] = {0.f, 0.f, 0.f};
         static uint64_t sPrimeAddr = 0;   // #204: body whose head ring stays warm
-        static int sTrkSrc = 0;           // #230: 1 tracker, 2 refreshHeadFor (pose/dict/nodes/hitbox), 5 chain, 6 chainY, 8 held — reset to 0 at every refresh; 0 = no measured head = aim holds (no table, no seed)
+        static int sTrkSrc = 0;           // #230: 1 tracker, 2 refreshHeadFor (pose/dict/nodes/hitbox), 5 chain, 6 chainY, 8 held, 9 REAL BONE (BoneOffsets.md, Player+0xA98 bone_Head) — reset to 0 at every refresh; 0 = no measured head = aim holds (no table, no seed)
         // #230 — the aim's OWN last measured head. refreshFrame rewrites
         // p.headPos with the stance TABLE on every failed scan cycle, so
         // the grace window must hold THIS cache, not the object's field.
@@ -845,6 +845,9 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                     // DELETED — they are the "aim cố định vào đâu đó"
                     // the user banned. Default every tick to "no head":
                     // if no rung answers, the gate below holds the aim.
+                    // #246 — rung 0 (real bone, src=9) is tried FIRST;
+                    // the rungs below only run when the bone fields are
+                    // momentarily unreadable (spawn / avatar swap).
                     // prevHead: refreshHeadFor's entry write puts the
                     // TABLE into headPos before its own rungs run, so a
                     // failed ladder must restore the last measured point
@@ -853,7 +856,44 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                     BOOL prevOK = t.headBoneOK;
                     CFAbsoluteTime measBefore = t.headMeasAt;   // #230: rung-2 fresh-stamp test (double — a float cannot hold an absolute time)
                     sTrkSrc = 0;
-                    if ([reader ffHeadTrackTick:t outHead:&th outVel:&tv outLagS:&tlag]) {
+                    // ============================================================
+                    // #246 — RUNG 0: THE REAL HEAD BONE (BoneOffsets.md
+                    // 2026-12-22, symbol-verified — "KHÔNG ĐOÁN").
+                    //   Player+0xA98 AEBHJNEMBIC = get_HeadBoneTransform()
+                    //                   → rig "bone_Head"
+                    //   Player+0x720 HMLALBOMDAL = GetHeadTF() (alias)
+                    // node+0x10 → managed Transform → world via the bone's
+                    // OWN native matrix entry (root-anchored layout latch).
+                    // This is the skull the game registers hits on. Every
+                    // rung below is a proxy that can lag (pose buffers),
+                    // alias a neighbour (graph pairs) or synthesise a
+                    // height (tables) — the classic "aim về một chỗ khác
+                    // hoàn toàn với vị trí đầu thật". Real bone wins;
+                    // src=9.
+                    // ============================================================
+                    FFVector3 rbh = {0.f, 0.f, 0.f}, rbc = {0.f, 0.f, 0.f};
+                    BOOL realBone = [reader ffRealBoneFor:t head:&rbh chest:&rbc];
+                    if (realBone) {
+                        t.headPos    = rbh;
+                        t.headHeight = rbh.y - wp.y;
+                        t.headBoneOK = YES;         // measured bone, not a table row
+                        t.stanceDown = (t.headHeight < 1.15f) ? YES : NO;
+                        if (rbc.x != 0.f || rbc.y != 0.f || rbc.z != 0.f) {
+                            t.chestPos = rbc;       // the real chest node too
+                        } else {
+                            t.chestPos = (FFVector3){
+                                wp.x + (rbh.x - wp.x) * 0.72f,
+                                wp.y + (rbh.y - wp.y) * 0.72f,
+                                wp.z + (rbh.z - wp.z) * 0.72f };
+                        }
+                        // fresh same-tick read: nothing to lag-compensate
+                        sTrkVel[0] = sTrkVel[1] = sTrkVel[2] = 0.f;
+                        sTrkHave = NO; sTrkLag = 0.f;
+                        sTrkSrc = 9;
+                        t.headMeasAt = nowT;
+                        sAmHead = rbh; sAmAt = nowT; sAmEnt = t.address;
+                        sPrimeAddr = t.address;
+                    } else if ([reader ffHeadTrackTick:t outHead:&th outVel:&tv outLagS:&tlag]) {
                         t.headPos    = th;
                         t.headHeight = th.y - wp.y;
                         t.headBoneOK = YES;         // measured, not a table row

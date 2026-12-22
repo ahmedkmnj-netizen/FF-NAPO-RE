@@ -20,6 +20,7 @@ NAPOESP_FILES = \
     Sources/FFAntiDetect.mm \
     Sources/FFBone.mm \
     Sources/FFBoneSolver.mm \
+    Sources/FFBoneReal.mm \
     Sources/FFManaged.mm \
     Sources/FFAimCore.mm \
     Sources/FFFeatures.mm \

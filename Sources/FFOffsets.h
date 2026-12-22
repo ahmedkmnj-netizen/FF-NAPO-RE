@@ -419,3 +419,32 @@
 #define FF_BONE_HEAD_NAME               "bone_Head"
 #define FF_BONE_NECK_NAME               "bone_Neck"
 #define FF_BONE_CHEST_NAME              "bone_Spine01"
+
+// ============================================================
+// 2026-12-22 — SYMBOL-VERIFIED BONE NODE FIELDS (BoneOffsets.md,
+// dump.cs Player :1336190 — getter→field mapping verified against
+// UnityFramework symbols, "KHÔNG ĐOÁN").
+// Every entry is a `protected ITransformNode` on Player whose getter
+// name was recovered from the binary:
+//   get_HeadBoneTransform() reads AEBHJNEMBIC @0xA98  (rig: bone_Head)
+//   GetHeadTF()             reads HMLALBOMDAL @0x720  (alias, fast path)
+//   get_NeckBone()          reads KLKFBKEJOCK @0x25C0 (rig: bone_Neck)
+//   GetChestPos(bool)       reads KNJOKBDGPMN @0x730  (chest node)
+//   get_HipsBoneTransform() reads DNHGJONNPIJ @0xAA0  (rig: bone_Hips)
+//   RootTF()/get_RootTransform() read AAPGFKBKNCI @0x748 (rig: bone_Root)
+// Node layout (TransformNode / ADMNGLOGIDL / GCommon.TransformNode —
+// all dump-verified): <transform>k__BackingField @+0x10 → managed
+// UnityEngine.Transform → m_CachedPtr @+0x10 → native Transform.
+// These replace every guessed "bone head offset": the old scans
+// (#163-#173, sHeadNodeOff, node-group sweeps) never had the map and
+// could only latch geometry, not identity.
+#define OFF_PLAYER_HEADNODE_GETTER      0xA98  // AEBHJNEMBIC get_HeadBoneTransform → bone_Head
+#define OFF_PLAYER_HEADNODE_GETHEADTF   0x720  // HMLALBOMDAL GetHeadTF (same head, alias field)
+#define OFF_PLAYER_NECKNODE_GETTER      0x25C0 // KLKFBKEJOCK get_NeckBone → bone_Neck
+#define OFF_PLAYER_CHESTNODE_GETTER     0x730  // KNJOKBDGPMN GetChestPos(bool) reads it
+#define OFF_PLAYER_SHOULDERNODE_GETTER  0xA88  // CNLGKDEADPG get_ShoulderBoneTransform → bone_Spine1
+#define OFF_PLAYER_SPINENODE_GETTER     0xA80  // LJIGGAOOHDF get_SpineBoneTransform → bone_Spine
+#define OFF_PLAYER_HIPSNODE_GETTER      0xAA0  // DNHGJONNPIJ get_HipsBoneTransform → bone_Hips
+#define OFF_PLAYER_ROOTNODE_ROOTTF      0x748  // AAPGFKBKNCI RootTF() → bone_Root
+#define OFF_PLAYER_ROOTNODE_BONEROOT    0x750  // DPLNKFDAHPP get_BoneRootTransform
+#define OFF_PLAYER_ANIMATOR             0x1AB0 // (runtime map, BoneOffsets.md §5)

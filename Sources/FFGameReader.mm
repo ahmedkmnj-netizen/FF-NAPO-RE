@@ -6,6 +6,7 @@
 #import "FFOffsets.h"
 #import "FFBone.h"
 #import "FFBoneSolver.h"
+#import "FFBoneReal.h"
 #import "FFManaged.h"
 #import <UIKit/UIKit.h>
 #include <math.h>
@@ -6154,6 +6155,50 @@ static FFLadderCd *ffLadderCdFor(uint64_t ent) {
     }
 }
 
+// ============================================================
+// #246 — REAL BONE via the symbol-verified Player fields
+// (BoneOffsets.md 2026-12-22). Thin wrapper over FFBoneRealSolve:
+// reads Player+0xA98 (get_HeadBoneTransform → bone_Head) / +0x720
+// (GetHeadTF) and composes the world position from the bone's own
+// native matrix entry. Self-throttled diagnostic line (1 / 10 s
+// per entity) so the device log shows the winning field + layout.
+// ============================================================
+- (BOOL)ffRealBoneFor:(FFPlayer *)p head:(FFVector3 *)h chest:(FFVector3 *)c {
+    if (!p || !p.address) return NO;
+    FFVector3 wp = p.worldPos;
+    if (!isfinite(wp.x) || !isfinite(wp.y) || !isfinite(wp.z)) return NO;
+    if (fabsf(wp.x) > 2000.f || fabsf(wp.z) > 2000.f) return NO;
+    float feet[3] = { wp.x, wp.y, wp.z };
+    FFBoneRealHit rh;
+    if (!FFBoneRealSolve(p.address, feet, &rh)) return NO;
+    // A stale avatar pointer can survive a respawn — the composed head
+    // must sit on this body's own column (the solve already band-checks,
+    // re-check against the feet THIS caller is using).
+    float dy = rh.head[1] - feet[1];
+    float dx = rh.head[0] - feet[0], dz = rh.head[2] - feet[2];
+    if (dy < 0.28f || dy > 2.35f || sqrtf(dx * dx + dz * dz) > 1.25f)
+        return NO;
+    if (h) { h->x = rh.head[0]; h->y = rh.head[1]; h->z = rh.head[2]; }
+    if (c && rh.hasChest) {
+        float cdy = rh.chest[1] - feet[1];
+        if (cdy > 0.15f && cdy < 2.0f) {
+            c->x = rh.chest[0]; c->y = rh.chest[1]; c->z = rh.chest[2];
+        }
+    }
+    static CFAbsoluteTime sRlAt = 0;
+    static uint64_t sRlEnt = 0;
+    CFAbsoluteTime tRl = CFAbsoluteTimeGetCurrent();
+    if (sRlEnt != p.address ? (tRl - sRlAt > 3.0) : (tRl - sRlAt > 10.0)) {
+        sRlEnt = p.address; sRlAt = tRl;
+        [self log:[NSString stringWithFormat:
+            @"headReal: %@ e=0x%llX head=(%.2f,%.2f,%.2f) dy=%.2f src=0x%X %@",
+            p.name.length ? p.name : @"?", (unsigned long long)p.address,
+            rh.head[0], rh.head[1], rh.head[2], (double)dy,
+            (unsigned)rh.headField, FFBoneRealStatus()]];
+    }
+    return YES;
+}
+
 - (BOOL)refreshHeadFor:(FFPlayer *)p {
     if (!p || !p.address) return NO;
     [self ffBone2Diag:p];   // #244 — self-throttled (10 s) bone probe
@@ -6173,6 +6218,59 @@ static FFLadderCd *ffLadderCdFor(uint64_t ent) {
     // #193 — head-source success counters (file scope, shared by the block
     // below and by the next block).
     static int sPoseOK = 0, sPoseAll = 0;
+
+    // ================================================================
+    // #246 — HEAD SOURCE #R: THE SYMBOL-VERIFIED BONE FIELDS
+    // (BoneOffsets.md 2026-12-22, dump.cs Player :1336190).
+    // Player+0xA98 AEBHJNEMBIC = get_HeadBoneTransform() → rig
+    // "bone_Head"; alias Player+0x720 HMLALBOMDAL = GetHeadTF().
+    // The node's managed Transform (node+0x10) is composed to world
+    // space through the bone's OWN native matrix entry (root-anchored
+    // layout latch inside FFBoneReal). This is the game's real,
+    // animated skull — everything below is a proxy for it. Fronted,
+    // not merged: on success the ladder ends here.
+    // ================================================================
+    {
+        FFVector3 rh = {0, 0, 0}, rc = {0, 0, 0};
+        if ([self ffRealBoneFor:p head:&rh chest:&rc]) {
+            float dy = rh.y - wp.y;
+            p.headPos     = rh;
+            p.headHeight  = dy;
+            p.headBoneOK  = YES;
+            p.headMeasAt  = CFAbsoluteTimeGetCurrent();   // true measurement
+            if (rc.y != 0.f || rc.x != 0.f || rc.z != 0.f) {
+                float cdy = rc.y - wp.y;
+                if (cdy > 0.15f && cdy < 2.0f) p.chestPos = rc;
+                else p.chestPos = (FFVector3){ wp.x, wp.y + dy * 0.72f, wp.z };
+            } else {
+                p.chestPos = (FFVector3){ wp.x + (rh.x - wp.x) * 0.72f,
+                                          wp.y + dy * 0.72f,
+                                          wp.z + (rh.z - wp.z) * 0.72f };
+            }
+            p.stanceDown = (dy < 1.15f);
+            {   // struct property → copy-out / copy-back
+                FFBoneCache bc = p.bones;
+                bc.pos[0] = p.headPos;
+                bc.pos[1] = p.chestPos;
+                bc.ok[0]  = 1;
+                bc.ok[1]  = 1;
+                bc.ref    = wp;
+                p.bones   = bc;
+            }
+            // Teach the stance table (family-gated, like the pose rung):
+            // this is a TRUE measurement of this pose's head height.
+            {
+                int lp2 = (p.pose >= 0) ? p.pose
+                                        : (p.knocked ? POSE_KNOCKDOWN
+                                                     : POSE_STANDING);
+                float eH2 = FFBoneHeadHeightForPose(lp2);
+                if (eH2 <= 0.2f || fabsf(dy - eH2) <= 0.30f)
+                    FFBoneLearnHeadHeight(p.pose, dy);
+            }
+            [self ffHeadObserve:p.address head:rh feet:wp pose:p.pose];
+            return YES;
+        }
+    }
 
     // ================================================================
     // #190 — HEAD SOURCE #P: THE ANIMATED POSE OBJECT (Player+0x710)
