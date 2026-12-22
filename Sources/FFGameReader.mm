@@ -5197,6 +5197,25 @@ static uint64_t sAimLockAddr = 0;
     return NO;
 }
 
+// #251 — LAST MEASURED HEAD COORDINATE FOR ANY BODY (the ESP dot).
+// The overlay's head marker must show the head the GAME produced —
+// "head pos cứ ở giữa box esp" was the estimate dot sitting at the
+// stance height on the body column. Every measured path (posePos #P/#R,
+// hitbox PATH A, the aim's rungs) funnels through ffHeadObserve, so this
+// returns the freshest true coordinate for any entity; callers decide
+// how stale is still worth drawing (and draw NOTHING when there is none).
+- (BOOL)ffLastHeadFor:(uint64_t)addr head:(FFVector3 *)out ageS:(float *)age {
+    if (!addr) return NO;
+    for (int i = 0; i < FF_TRK_SLOTS; i++) {
+        if (sTrk[i].ent != addr) continue;
+        if (sTrk[i].lastSrc == 0) return NO;
+        if (out)  *out  = sTrk[i].lastHead;
+        if (age)  *age  = (float)(CFAbsoluteTimeGetCurrent() - sTrk[i].lastAt);
+        return YES;
+    }
+    return NO;
+}
+
 // ============================================================
 // #211 — SEEDED HEAD OFFSET FOR ANY BODY.
 // The 22:42 log shows the rig path DOES return a remote head
@@ -5455,7 +5474,18 @@ static BOOL ffPoseDyLookup(uint64_t ent, float *dy) {
         uint64_t nat = 0;
         if (![mem read:cands[ci] + OFF_MANAGED_CACHED_PTR to:&nat size:8]) continue;
         if (nat < 0x100000000ULL || nat > 0x800000000ULL) continue;
+        // #251 — THE PERF KILLER: the window sweep below cost ~94 reads
+        // PER CANDIDATE, EVERY call, for every body, forever — the latch
+        // never fired (`aabb=+0x0` on every log line across builds
+        // #231–#250) and the sweep was the single largest source of the
+        // 250k reads/s / 40 ms update (device log 22:47: `perf:
+        // up=50.20ms reads=250374/s`). ONE sweep per process now; every
+        // later candidate skips the capsule path exactly as before
+        // (sweep never latched). PATH A / +0x80 carry the function.
+        static BOOL sAabbSwept = NO;
+        if (!sAabbOff && sAabbSwept) continue;
         if (!sAabbOff) {
+            sAabbSwept = YES;
             // #231 — window widened to +0x260 and a SECOND pattern is
             // accepted: some builds store Aabb as min/max corners, not
             // centre/extent (build-230's `aabb=+0x0` proved the

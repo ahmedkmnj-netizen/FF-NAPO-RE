@@ -335,30 +335,31 @@ CGPoint FFESPProject(FFGameReader *reader, FFVector3 w, CGFloat VW, CGFloat VH);
             // itself (lean x/z included), not feet+hOff. The #206
             // feet-column shortcut left the dot visibly behind a
             // running head ("esp head không dính đầu thật").
+            // ============================================================
+            // #251 — THE DOT IS A MEASURED COORDINATE OR NOTHING.
+            // "head pos tôi thấy … cứ ở giữa box esp": the old hollow
+            // ESTIMATE dot sat at the stance height on the body column
+            // whenever no measurement existed — a synthesized head the
+            // user read as the real one. The marker now shows ONLY a
+            // coordinate the game actually produced (pump/rung
+            // measurements via ffHeadObserve): solid = fresh (<2.5 s),
+            // hollow = stale (2.5–5 s), ABSENT = never measured. No
+            // estimate is ever drawn — the same rule the aim obeys.
             FFVector3 hPt = p.headPos;
             BOOL have = NO, meas = NO;
-            if (locked) {
+            {
                 FFVector3 lh = {0.f, 0.f, 0.f};
-                float age = 0.f;
-                if ([reader ffAimLockHead:&lh ageS:&age] && age < 0.25f) {
+                float age = 999.f;
+                BOOL got = locked
+                    ? [reader ffAimLockHead:&lh ageS:&age]
+                    : [reader ffLastHeadFor:p.address head:&lh ageS:&age];
+                if (got && age < 5.0f) {
                     float hOff = lh.y - p.worldPos.y;   // measured, this body
-                    have = (hOff > 0.25f && hOff < 2.10f);
-                    meas = have;
-                    if (have) hPt = lh;
+                    if (hOff > 0.25f && hOff < 2.10f) {
+                        have = YES; hPt = lh;
+                        meas = (age < 2.5f);   // solid fresh / hollow stale
+                    }
                 }
-            } else if (p.headBoneOK) {
-                float hOff = p.headPos.y - p.worldPos.y;
-                have = (hOff > 0.25f && hOff < 2.10f);
-                meas = have;
-            } else if (cfg.espHeadDot) {
-                // #239 — ESP HEAD BONE for every enemy (user ask). No
-                // measured head this frame: show the ESTIMATE (the
-                // table/carry height sitting in headPos) as a hollow
-                // yellow dot, so the user can SEE where the head is
-                // believed to be without it masquerading as a
-                // measurement — solid yellow = measured, hollow = guess.
-                float eOff = p.headPos.y - p.worldPos.y;
-                if (eOff > 0.25f && eOff < 2.10f) { have = YES; }   // hPt = headPos already
             }
             if (have) {
                 FFVector3 ap = hPt;   // #240 full 3D head point (was feet+hOff)
@@ -416,16 +417,20 @@ CGPoint FFESPProject(FFGameReader *reader, FFVector3 w, CGFloat VW, CGFloat VH);
     CGContextAddPath(ctx, hpR);
     CGContextFillPath(ctx);
 
-    [[UIColor colorWithRed:1 green:0 blue:0 alpha:0.85] setStroke];
-    CGContextSetLineWidth(ctx, 2.0);
+    // #251 — WHITE SLIM THEME (user: "esp line và box thon gọn mà chuyển
+    // sang màu trắng"): enemy boxes + snaplines pure white 1.2 px,
+    // knocked dimmer white, dead faint white. The yellow head dot and
+    // the HP bar keep their colours (status, not decoration).
+    [[UIColor colorWithRed:1 green:1 blue:1 alpha:0.95] setStroke];
+    CGContextSetLineWidth(ctx, 1.2);
     CGContextAddPath(ctx, red);
     CGContextStrokePath(ctx);
     [[UIColor colorWithRed:0 green:0.45 blue:1 alpha:0.85] setStroke];
     CGContextAddPath(ctx, blue);
     CGContextStrokePath(ctx);
-    // #155 prone enemy — orange (distinct from the red regular enemy)
-    [[UIColor colorWithRed:1 green:0.55 blue:0 alpha:0.9] setStroke];
-    CGContextSetLineWidth(ctx, 2.0);
+    // knocked enemy — dim white (still distinct from the alive box)
+    [[UIColor colorWithRed:1 green:1 blue:1 alpha:0.65] setStroke];
+    CGContextSetLineWidth(ctx, 1.2);
     CGContextAddPath(ctx, orange);
     CGContextStrokePath(ctx);
     [[UIColor colorWithRed:1 green:1 blue:0 alpha:0.95] setFill];
@@ -437,9 +442,9 @@ CGPoint FFESPProject(FFGameReader *reader, FFVector3 w, CGFloat VW, CGFloat VH);
     CGContextAddPath(ctx, headEst);
     CGContextStrokePath(ctx);
 
-    // #155 dead enemy — dim grey (distinct from alive)
-    [[UIColor colorWithRed:0.45 green:0.45 blue:0.45 alpha:0.8] setStroke];
-    CGContextSetLineWidth(ctx, 1.5);
+    // dead enemy — faint white (distinct from alive, all-white theme)
+    [[UIColor colorWithRed:1 green:1 blue:1 alpha:0.35] setStroke];
+    CGContextSetLineWidth(ctx, 1.0);
     CGContextAddPath(ctx, dead);
     CGContextStrokePath(ctx);
 

@@ -289,3 +289,37 @@ toạ độ đầu chứ ko phải đo độ lệch xong tuỳ chỉnh head poin
 Kỳ vọng log sau: `NO measured head` giảm mạnh (mọi đo pump đều tới được
 thang aim), `err` = sai số THẬT tới tọa độ đầu (không còn lead), aim giữ
 nguyên toạ độ game cho tới khi có đo mới hơn.
+
+---
+
+## Build 251 — hết lag (sweep 250k reads/s), ESP trắng thon, dot = toạ độ đo, aim luôn với đầu thật
+
+Log 22:47 (build 250) chỉ mặt 4 vấn đề:
+
+**1. LAG — `perf: up=39–50ms reads=218k–252k/s`.** Thủ phạm: window sweep
+`native+0x18..0x260` trong `ffHitBoxHead` (FFGameReader.mm) — ~94 reads ×
+mọi ứng viên hitbox × mọi entity × mọi frame, **không bao giờ latch**
+(`aabb=+0x0` trên mọi log line từ build 231→250). Fix: quét đúng MỘT lần
+/process (`sAabbSwept`); sau đó mọi ứng viên đi nhánh tắt y hệt kết quả
+cũ (sweep never latched). PATH A (10 chain proven) + +0x80 gánh hàm.
+
+**2. "head pos cứ ở giữa box esp"** — dot cũ vẽ ước lượng (stance height
+trên trục thân) khi không có đo; nhánh hollow-estimate xoá. Dot giờ CHỈ
+vẽ toạ độ game đã đo (`ffLastHeadFor` mới — per-entity lastHead qua
+`ffHeadObserve`): đặc = đo < 2.5 s, rỗng = 2.5–5 s, không có = không vẽ.
+`aimHead`/aim dùng cùng nguồn. Ưu tiên `ffAimLockHead` cho mục tiêu khoá.
+
+**3. "aim lúc được lúc không"** — hai gate quá chặt:
+- Pick gate `headMeasAt` 0.8 s → **5.0 s** (pump đo mỗi body ~2–4 s ⇒
+  lock không thể thành hình ~70% thời gian với cửa 0.8 s).
+- Rung 8 bỏ **pose-family gate** — nó từ chối đầu thật ngồi/nằm
+  (dy 0.77–1.10) khi pose byte còn đứng; toạ độ đo được trên cột THẬT là
+  đầu, đúng yêu cầu "aim đầu thật vị trí thật". Giữ dy band 0.28–2.35 +
+  cột |lat|<0.75 + tuổi <5 s.
+- Hold line giờ in lý do: `hold[none/age/col/dy]=…`.
+
+**4. ESP trắng thon** (user): box + snapline trắng 1.2 px (alive 0.95 /
+knocked 0.65 / dead 0.35 alpha), dot vàng giữ nguyên, HP bar giữ màu.
+
+An toàn không đổi: không toạ độ đo ⇒ giữ nguyên tâm (không fallback cao
+cố định); aimT = toạ độ đầu (không lead, không re-anchor).

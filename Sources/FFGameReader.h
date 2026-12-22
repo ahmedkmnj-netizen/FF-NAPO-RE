@@ -189,6 +189,7 @@ float FFPlayerChestHeight(FFPlayer *p);
 - (void)ffSetAimLock:(uint64_t)addr;
 - (uint64_t)ffAimLockAddr;
 - (BOOL)ffAimLockHead:(FFVector3 *)out ageS:(float *)ageS;
+- (BOOL)ffLastHeadFor:(uint64_t)addr head:(FFVector3 *)out ageS:(float *)age;   // #251 any-body dot
 - (const char *)ffHeadSrcName;   // "meas" | "held" | "none"
 - (int)ffHeadTrackStat:(float *)freshPct outLagMs:(float *)lagMs;
 // JKLBHBEFFAI physx pose (-1 = unknown this frame).

@@ -338,6 +338,9 @@ typedef struct {
 
 #define FFMEAS_SLOTS 8
 static FFMeasSlot sMeasCache[FFMEAS_SLOTS];
+// #251 — rung-8 hold diagnostics: WHY the measured coordinate was
+// refused (age/column/dy) or whether there was none at all.
+static int sRjNone8 = 0, sRjAge8 = 0, sRjCol8 = 0, sRjDy8 = 0;
 
 static void sMeasStore(uint64_t ent, FFVector3 head, FFVector3 feet,
                        CFAbsoluteTime at) {
@@ -604,7 +607,15 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
             // the user's explicit rule ("lấy được toạ độ thì aim, không
             // được thì thôi"), never a fixed-height guess.
             // ============================================================
-            if (!(p.headMeasAt > 0) || (nowT - p.headMeasAt) > 0.80) {
+            // #251 — pick reach 0.8 s → 5.0 s: the pump measures each
+            // body every ~2–4 s (device log 22:47), so the old 0.8 s
+            // window made the lock impossible ~70 % of the time
+            // ("aim lúc được lúc không") even though rung 8 can serve
+            // the measured coordinate for 5 s. The ladder's column
+            // check still refuses a coordinate that no longer sits on
+            // the body — the reach window only decides WHO can be
+            // locked, never WHERE the aim points.
+            if (!(p.headMeasAt > 0) || (nowT - p.headMeasAt) > 5.0) {
                 rNoMeas++;
                 // #238: remember the closest meas-rejected body (its
                 // headPos may still be the scan-time table value — the
@@ -1095,9 +1106,15 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                             // 5.0 s (chains drop in stretches — the
                             // 22:19 log shows posePos probing every few
                             // seconds per body).
+                            // #251 — the pose-family gate is GONE: a
+                            // measured on-column coordinate IS the head
+                            // whatever the stance (the family check
+                            // rejected real crouch/prone heads dy
+                            // 0.77–1.10 while the pose byte lagged —
+                            // exactly "ko aim được vào head thật").
                             if (has8 && age8 < 5.0f &&
                                 d8 > 0.28f && d8 < 2.35f &&
-                                l8 < 0.75f && FFHeadHeightInFamily(d8, t)) {
+                                l8 < 0.75f) {
                                 t.headPos    = hh8;
                                 t.headHeight = d8;
                                 t.headBoneOK = YES;
@@ -1107,6 +1124,10 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                                     wp.z + (hh8.z - wp.z) * 0.72f};
                                 sTrkSrc = 8;
                             } else {
+                                if (!has8)            sRjNone8++;
+                                else if (age8 >= 5.0f) sRjAge8++;
+                                else if (d8 < 0.28f || d8 > 2.35f) sRjDy8++;
+                                else                   sRjCol8++;
                                 t.headPos    = prevHead;
                                 t.chestPos   = prevChest;
                                 t.headBoneOK = prevOK;
@@ -1288,9 +1309,10 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                     sNoMLog = nowT;
                     void (^hnm)(NSString *) = reader.logHandler;
                     if (hnm) hnm([NSString stringWithFormat:
-                        @"aim(245): NO measured head (hSrc=none meas-rej=%d) — "
+                        @"aim(245): NO measured head (hSrc=none pick-rej=%d "
+                        @"hold[none/age/col/dy]=%d/%d/%d/%d) — "
                         @"aim holds, nothing written (no fixed-height fallback)",
-                        rNoMeas]);
+                        rNoMeas, sRjNone8, sRjAge8, sRjCol8, sRjDy8]);
                 }
                 return;
             }
