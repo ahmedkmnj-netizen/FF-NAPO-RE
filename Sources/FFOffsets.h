@@ -375,6 +375,14 @@
 #define OFF_PLAYER_HITBOX_LIST         0xC00   // List<CapsuleCollider> BMEAMHAFOJP @0xC00
 #define OFF_PLAYER_COLLIDER_A          0xBB8   // JNHPMNJDKEN NKMDDEENOEG (bounds wrapper)
 #define OFF_PLAYER_COLLIDER_B          0xF18   // JNHPMNJDKEN (second wrapper)
+// #257 — DanceGroupHitbox (dump.cs 1337059 + 1495229): Player+0x10D8
+// PEKMILBONFD : DanceGroupHitbox (MonoBehaviour). Two CapsuleColliders;
+// the class's own get_HeadCollider() proves ONE of them is the HEAD
+// capsule, and DanceGroupHitbox.Update() re-places both on the animated
+// skeleton EVERY FRAME — the game's own headshot capsule.
+#define OFF_PLAYER_DANCE_HB            0x10D8  // DanceGroupHitbox PEKMILBONFD
+#define OFF_DANCE_CAP_A                0x28    // IMDNCALKGBP CapsuleCollider
+#define OFF_DANCE_CAP_B                0x30    // AAAEIOPIKLM CapsuleCollider
 // JNHPMNJDKEN (dump 1490124) in-class Vector3 cluster, 12 B apart:
 #define OFF_JNH_V0                     0x28    // IOOEGEGOKKM
 #define OFF_JNH_V1                     0x34    // FNGPECCEDNC

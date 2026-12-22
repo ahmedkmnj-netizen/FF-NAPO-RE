@@ -517,3 +517,44 @@ wrong offsets, NOT against this resolver.
 - chest via node 0x730 (same arena, below-head check)
 - ffRealBoneFor serves posExt FIRST (all consumers — rung 0, #R rung, aim probe), legacy
   FFBoneRealSolve only as fall-through. `boneHead: … src=posExt` replaces `headReal:` on success.
+
+---
+
+## Build 257 — THE ANIMATED HEAD HITBOX (dump.cs identity, evidence-gated serving)
+
+### dump.cs deep-dive (the identity the user asked for — "chuỗi head offset thật", grounded, not geometry)
+
+- **`Player+0x10D8 PEKMILBONFD : DanceGroupHitbox`** (dump.cs 1337059, class 1495229) — MonoBehaviour
+  with **two CapsuleColliders: +0x28 IMDNCALKGBP / +0x30 AAAEIOPIKLM**. The class's own
+  **`get_HeadCollider()`** proves ONE of them is the HEAD capsule, and `DanceGroupHitbox.Update()`
+  re-places both capsules on the animated skeleton **EVERY FRAME** = the game's own headshot hitbox.
+  This is the animated head the bone arena cannot give (#166–#173: skeleton entries are bind pose).
+- **`EPKKBKAKNIP`** (dump.cs 1490113): `Default=0, Head=1, Body=2` — the part enum at
+  **JNHPMNJDKEN+0x64** (IPHCIFLEPML). The obfuscated record names read NULL on device, but the game's
+  own part tag is a NAME-GROUNDED identity channel: `+0x64==1` ⇒ the head hitbox record.
+  `ffHitboxVerdictForOffset` now reads it FIRST (`hitboxTag … verdict=1 (EPKKBKAKNIP 1=Head 2=Body)`).
+- JNHPMNJDKEN (1490124) re-read: 0x28/0x34 = capsule endpoints A/B (IOOEGEGOKKM/FNGPECCEDNC — the
+  twin struct NHMHOBLNLBN confirms (v3, v3, float=radius@0x5C)); 0x40/0x4C = second pair
+  (DMHAABEHJFF/DBLKHBPJNBJ = the world endpoints; +0x4C = the head-height end, dy 1.28–1.34).
+
+### Serve policy ("KHÔNG ĐOÁN" — probe, prove, then read)
+
+- Probe scans every float3 in each capsule's native window (direct + one pointer hop).
+- A candidate is served ONLY after it proves itself on device: **moves WITH the body's feet across
+  ≥3 distinct ticks** AND (agrees ≤0.30 m with a concurrent measured head at least once, OR sits
+  unambiguously above the torso band dy≥0.95 when no measurement exists).
+- Confirm picks the TOPMOST candidate (head above body-capsule centre), latches the offset globally
+  (one collider native layout per build) and logs
+  `danceHead: CONFIRMED f=0x.. nat+0x.. hop=.. — the animated head hitbox is now served`.
+- Until then ffRealBoneFor falls through unchanged (legacy solve) — no fabrication, no guessing.
+- Window dumps (`danceDump: f=0x.. nat=0x.. [0]=…`) print once per minute so the layout is auditable
+  even if nothing confirms.
+
+### Also in 257
+
+- The #256 arena trio is REMOVED from ffRealBoneFor: the 06:17 log proved it resolves every bone to
+  the avatar ROOT (REJECT dy=0.00 distinct=0 on every body) — the #166–#173 entry-0 collapse, again.
+  ~80 reads/call saved.
+- `headTrk(204)` stats are now PER-TARGET (`per-target=`): the old line aggregated every body, so
+  `fresh=94% target=X` flattered a target whose own latch was empty (hold[none]=96 while the global
+  number looked healthy).

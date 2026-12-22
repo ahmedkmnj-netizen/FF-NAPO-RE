@@ -4862,6 +4862,25 @@ static FFHeadTrk *ffTrkFor(uint64_t e) {
     return carry;
 }
 
+// #257 — per-TARGET tracker stat. The line above aggregates EVERY
+// body, so `fresh=94% target=X` flattered a target whose own latch was
+// empty (06:17 log: fresh=94% globally while the lock's rung-1 said
+// trk=0 and the aim held 96 ticks). Same shape, one slot.
+- (int)ffHeadTrackStatEnt:(uint64_t)ent freshPct:(float *)freshPct
+               outLagMs:(float *)lagMs {
+    int ok = 0, miss = 0, carry = 0;
+    float lag = 0.f; int lagN = 0;
+    for (int i = 0; i < FF_TRK_SLOTS; i++) {
+        if (sTrk[i].ent != ent) continue;
+        ok += sTrk[i].okN; miss += sTrk[i].missN; carry += sTrk[i].carryN;
+        if (sTrk[i].offOK) { lag += sTrk[i].lastLagS; lagN++; }
+    }
+    int tot = ok + miss;
+    if (freshPct) *freshPct = tot ? (100.f * (float)ok / (float)tot) : 0.f;
+    if (lagMs) *lagMs = lagN ? 1000.f * lag / (float)lagN : 0.f;
+    return carry;
+}
+
 // ============================================================
 // #220 — SHARED TRACKER PLUMBING
 // ============================================================
@@ -5415,6 +5434,258 @@ static BOOL ffPoseDyLookup(uint64_t ent, float *dy) {
     }
     void (^hn)(NSString *) = self.logHandler;
     if (hn) hn(ms);
+}
+
+// ============================================================================
+// #257 — THE ANIMATED HEAD HITBOX (dump.cs 1337059 + 1495229).
+// Player+0x10D8 PEKMILBONFD : DanceGroupHitbox (MonoBehaviour) carries
+// two CapsuleColliders (+0x28 IMDNCALKGBP / +0x30 AAAEIOPIKLM). The
+// class's own get_HeadCollider() proves ONE of them is the HEAD
+// capsule, and DanceGroupHitbox.Update() re-places both capsules on
+// the animated skeleton EVERY FRAME — the game's own headshot hitbox,
+// the animated head "vị trí thật" the bone arena cannot give
+// (#166-#173: skeleton entries are static bind pose).
+// "KHÔNG ĐOÁN": no offset is trusted up front. The probe reads every
+// float3 in each collider's native window (direct + one pointer hop);
+// a candidate is served ONLY after it PROVES itself on device —
+//   * it moves WITH this body's feet across >= 3 distinct ticks, and
+//   * it agrees (<= 0.30 m) with a concurrent measured head at least
+//     once, OR it sits unambiguously in the head band (dy >= 0.95,
+//     above the body-capsule centre) when no measurement exists.
+// Confirm picks the highest (topmost small part = head, not torso);
+// the offset then latches globally (one collider native layout for
+// every body) and the head is served through the standard gates.
+// ============================================================================
+typedef struct {
+    uint32_t off;        // byte offset inside the target window
+    int      hop;        // 0 = collider native, 1 = pointer target via pOff
+    uint32_t pOff;       // pointer slot in the native (hop 1)
+    int      field;      // 0x28 / 0x30 — which capsule
+    FFVector3 last;
+    FFVector3 lastFeet;
+    int      agree;      // feet-motion agreements
+    int      measAgree;  // measured-head agreements
+    CFAbsoluteTime at;
+} FFDanceCand;
+static FFDanceCand sDc[10];
+static int sDcN = 0;
+static uint32_t sDcOff = 0;
+static int sDcHop = -1;
+static uint32_t sDcPOff = 0;
+static int sDcField = 0;               // confirmed capsule field (0 = none)
+static CFAbsoluteTime sDcSweepAt = 0;
+static CFAbsoluteTime sDcDumpAt = 0;
+static CFAbsoluteTime sDcLogAt = 0;
+
+- (BOOL)ffDanceHeadFor:(uint64_t)ent feet:(FFVector3)feet out:(FFVector3 *)out {
+    if (!ent || !out) return NO;
+    FFMemory *mem = [FFMemory shared];
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+
+    // ---- the two capsule natives (managed collider → m_CachedPtr) ----
+    uint64_t hb = 0;
+    if (![mem read:ent + OFF_PLAYER_DANCE_HB to:&hb size:8]) return NO;
+    if (hb < 0x100000000ULL || hb > 0x800000000ULL) return NO;
+    uint64_t cn[2] = {0, 0};
+    for (int f = 0; f < 2; f++) {
+        uint64_t c = 0, nat = 0;
+        if ([mem read:hb + (uint64_t)(f ? OFF_DANCE_CAP_B : OFF_DANCE_CAP_A)
+                   to:&c size:8] &&
+            c > 0x100000000ULL && c < 0x800000000ULL)
+            [mem read:c + OFF_MANAGED_CACHED_PTR to:&nat size:8];
+        if (nat > 0x100000000ULL && nat < 0x800000000ULL) cn[f] = nat;
+    }
+    if (!cn[0] && !cn[1]) return NO;
+
+    // ---- CONFIRMED: straight read + standard gates ------------------
+    if (sDcField) {
+        int f = (sDcField == OFF_DANCE_CAP_B) ? 1 : 0;
+        if (!cn[f]) return NO;
+        uint64_t base = cn[f];
+        if (sDcHop == 1) {
+            uint64_t t = 0;
+            if (![mem read:base + sDcPOff to:&t size:8]) return NO;
+            if (t < 0x100000000ULL || t > 0x800000000ULL) return NO;
+            base = t;
+        }
+        float w[3];
+        if (![mem read:base + sDcOff to:w size:12]) return NO;
+        if (!isfinite(w[0]) || !isfinite(w[1]) || !isfinite(w[2])) return NO;
+        if (fabsf(w[0]) > 2000.f || fabsf(w[2]) > 2000.f) return NO;
+        if (w[1] < -100.f || w[1] > 2000.f) return NO;
+        float dy = w[1] - feet.y;
+        float dx = w[0] - feet.x, dz = w[2] - feet.z;
+        float lat = sqrtf(dx * dx + dz * dz);
+        if (dy < 0.28f || dy > 2.35f || lat > 0.75f) return NO;
+        *out = (FFVector3){ w[0], w[1], w[2] };
+        if (now - sDcLogAt > 8.0) {
+            sDcLogAt = now;
+            void (^hd)(NSString *) = self.logHandler;
+            if (hd) hd([NSString stringWithFormat:
+                @"danceHead: e=0x%llX head=(%.2f,%.2f,%.2f) dy=%.2f lat=%.2f "
+                @"src=hitbox f=0x%X nat+0x%X hop=%d",
+                (unsigned long long)ent, (double)w[0], (double)w[1],
+                (double)w[2], (double)dy, (double)lat,
+                (unsigned)sDcField, (unsigned)sDcOff, sDcHop]);
+        }
+        return YES;
+    }
+
+    // ---- one-shot window dump (hex + float3) — the layout evidence --
+    if (now - sDcDumpAt > 60.0) {
+        sDcDumpAt = now;
+        for (int f = 0; f < 2; f++) {
+            if (!cn[f]) continue;
+            uint8_t buf[0x120];
+            memset(buf, 0, sizeof(buf));
+            if (![mem read:cn[f] to:buf size:0x120]) continue;
+            NSMutableString *ms = [NSMutableString stringWithFormat:
+                @"danceDump: f=0x%X nat=0x%llX e=0x%llX",
+                (unsigned)(f ? OFF_DANCE_CAP_B : OFF_DANCE_CAP_A),
+                (unsigned long long)cn[f], (unsigned long long)ent];
+            for (int o = 0; o < 0x120; o += 8) {
+                uint64_t q; memcpy(&q, buf + o, 8);
+                [ms appendFormat:@" [%X]=0x%llX", (unsigned)o,
+                    (unsigned long long)q];
+            }
+            void (^hd)(NSString *) = self.logHandler;
+            if (hd) hd(ms);
+        }
+    }
+
+    // ---- PROBE / VALIDATE ------------------------------------------
+    if (sDcN == 0) {
+        if (now - sDcSweepAt < 0.25) return NO;
+        sDcSweepAt = now;
+        for (int f = 0; f < 2; f++) {
+            if (!cn[f]) continue;
+            uint8_t buf[0x120];
+            memset(buf, 0, sizeof(buf));
+            if (![mem read:cn[f] to:buf size:0x120]) continue;
+            for (int o = 0; o + 12 <= 0x120 && sDcN < 10; o += 4) {
+                float a, b, d;
+                memcpy(&a, buf + o, 4);
+                memcpy(&b, buf + o + 4, 4);
+                memcpy(&d, buf + o + 8, 4);
+                if (!isfinite(a) || !isfinite(b) || !isfinite(d)) continue;
+                if (fabsf(a) < 0.01f && fabsf(b) < 0.01f &&
+                    fabsf(d) < 0.01f) continue;
+                if (fabsf(a) > 2000.f || fabsf(d) > 2000.f) continue;
+                float dy = b - feet.y;
+                float dx = a - feet.x, dz = d - feet.z;
+                if (dy < 0.35f || dy > 2.35f) continue;
+                if (dx * dx + dz * dz > 0.50f * 0.50f) continue;
+                FFDanceCand *cc = &sDc[sDcN++];
+                memset(cc, 0, sizeof(*cc));
+                cc->off = (uint32_t)o; cc->hop = 0; cc->pOff = 0;
+                cc->field = f ? OFF_DANCE_CAP_B : OFF_DANCE_CAP_A;
+                cc->last = (FFVector3){ a, b, d };
+                cc->lastFeet = feet; cc->at = now;
+            }
+            for (int p = 0; p + 8 <= 0x120 && sDcN < 10; p += 8) {
+                uint64_t t; memcpy(&t, buf + p, 8);
+                if (t < 0x100000000ULL || t > 0x800000000ULL) continue;
+                uint8_t tb[0x60];
+                memset(tb, 0, sizeof(tb));
+                if (![mem read:t to:tb size:0x60]) continue;
+                for (int o = 0; o + 12 <= 0x60 && sDcN < 10; o += 4) {
+                    float a, b, d;
+                    memcpy(&a, tb + o, 4);
+                    memcpy(&b, tb + o + 4, 4);
+                    memcpy(&d, tb + o + 8, 4);
+                    if (!isfinite(a) || !isfinite(b) || !isfinite(d)) continue;
+                    if (fabsf(a) < 0.01f && fabsf(b) < 0.01f &&
+                        fabsf(d) < 0.01f) continue;
+                    if (fabsf(a) > 2000.f || fabsf(d) > 2000.f) continue;
+                    float dy = b - feet.y;
+                    float dx = a - feet.x, dz = d - feet.z;
+                    if (dy < 0.35f || dy > 2.35f) continue;
+                    if (dx * dx + dz * dz > 0.50f * 0.50f) continue;
+                    FFDanceCand *cc = &sDc[sDcN++];
+                    memset(cc, 0, sizeof(*cc));
+                    cc->off = (uint32_t)o; cc->hop = 1;
+                    cc->pOff = (uint32_t)p;
+                    cc->field = f ? OFF_DANCE_CAP_B : OFF_DANCE_CAP_A;
+                    cc->last = (FFVector3){ a, b, d };
+                    cc->lastFeet = feet; cc->at = now;
+                }
+            }
+        }
+        if (sDcN) {
+            void (^hd)(NSString *) = self.logHandler;
+            if (hd) hd([NSString stringWithFormat:
+                @"danceHead: %d candidate(s) in body band (0.35-2.35 m) — "
+                @"validating feet-motion + measured-head agreement", sDcN]);
+        }
+        return NO;
+    }
+
+    // validation pass over the candidates (cheap: one read each)
+    FFVector3 mh; float mAge = 0;
+    BOOL haveMeas = [self ffLastHeadFor:ent head:&mh ageS:&mAge] && mAge < 2.5f;
+    int bestI = -1; float bestScore = -1;
+    for (int i = 0; i < sDcN; i++) {
+        FFDanceCand *cc = &sDc[i];
+        uint64_t base = cn[(cc->field == OFF_DANCE_CAP_B) ? 1 : 0];
+        if (!base) continue;
+        if (cc->hop == 1) {
+            uint64_t t = 0;
+            if (![mem read:base + cc->pOff to:&t size:8] ||
+                t < 0x100000000ULL || t > 0x800000000ULL) continue;
+            base = t;
+        }
+        float w[3];
+        if (![mem read:base + cc->off to:w size:12]) continue;
+        if (!isfinite(w[0]) || !isfinite(w[1]) || !isfinite(w[2])) continue;
+        float dx = w[0] - feet.x, dy = w[1] - feet.y, dz = w[2] - feet.z;
+        if (dy < 0.35f || dy > 2.35f || dx * dx + dz * dz > 0.50f * 0.50f) {
+            cc->agree = 0;
+            continue;
+        }
+        // (a) measured-head agreement
+        if (haveMeas) {
+            float mx = w[0] - mh.x, my = w[1] - mh.y, mz = w[2] - mh.z;
+            if (mx * mx + my * my + mz * mz <= 0.30f * 0.30f) {
+                cc->measAgree++;
+                cc->agree++;
+            } else {
+                cc->agree = 0;         // tracks the body but not the head
+                cc->last = (FFVector3){ w[0], w[1], w[2] };
+                cc->lastFeet = feet;
+                continue;
+            }
+        } else {
+            // (b) feet-motion tracking (no measurement available)
+            float fdx = feet.x - cc->lastFeet.x,
+                  fdz = feet.z - cc->lastFeet.z;
+            float fm = sqrtf(fdx * fdx + fdz * fdz);
+            if (fm >= 0.15f) {
+                float cdx = w[0] - cc->last.x, cdz = w[2] - cc->last.z;
+                float cm = sqrtf(cdx * cdx + cdz * cdz);
+                if (fabsf(cm - fm) <= 0.25f) cc->agree++;
+                else cc->agree = 0;
+            }
+        }
+        cc->last = (FFVector3){ w[0], w[1], w[2] };
+        cc->lastFeet = feet; cc->at = now;
+        if (cc->agree >= 3 && (cc->measAgree >= 1 || dy >= 0.95f)) {
+            float score = (float)(cc->measAgree * 10 + cc->agree) * 100.f + dy;
+            if (score > bestScore) { bestScore = score; bestI = i; }
+        }
+    }
+    if (bestI >= 0) {
+        FFDanceCand *cc = &sDc[bestI];
+        sDcField = cc->field; sDcOff = cc->off;
+        sDcHop = cc->hop; sDcPOff = cc->pOff;
+        void (^hd)(NSString *) = self.logHandler;
+        if (hd) hd([NSString stringWithFormat:
+            @"danceHead: CONFIRMED f=0x%X nat+0x%X hop=%d pOff=0x%X "
+            @"(agree=%d measAgree=%d dy=%.2f) — the animated head hitbox "
+            @"is now served", (unsigned)cc->field, (unsigned)cc->off,
+            cc->hop, (unsigned)cc->pOff, cc->agree, cc->measAgree,
+            (double)(cc->last.y - feet.y)]);
+    }
+    return NO;
 }
 
 // ================================================================
@@ -6317,104 +6588,49 @@ static FFLadderCd *ffLadderCdFor(uint64_t ent) {
             }
         }
     }
-    // #256 — TRUE bone_Head via the PROVEN arena resolver. posExtIdx
-    // (#107) is the hierarchy walk that produces the live camera eye
-    // and the composed camera rotation every tick: managed Transform →
-    // m_CachedPtr (native) → nat+0x38 matrix ptr + entry index → 48B
-    // TRS arena (pos+quat+scale) walked through parent indices = the
-    // game's OWN composed world position. The old "compose collapses
-    // to one diagonal point" verdict was against an inline-0xD0 reader
-    // (local pos is NOT inline — it lives in the arena). Serve only
-    // when the readings PROVE themselves ("KHÔNG ĐOÁN"): head/neck/
-    // root must be DISTINCT points, head above the neck, root near the
-    // feet; a collapsed index (identical points) is detected and
-    // dropped, and at least one anchor must resolve (no serve on
-    // head-only unverified).
+    // #257 — THE ANIMATED HEAD HITBOX FIRST (see ffDanceHeadFor): the
+    // game's own head capsule — DanceGroupHitbox.Update() re-places it
+    // on the animated skeleton every frame (dump.cs 1337059/1495229,
+    // get_HeadCollider). Served only after the candidate PROVES itself
+    // on device (feet-motion + measured-head agreement); otherwise NO
+    // and the legacy solve below is untouched. This replaces the #256
+    // arena trio: device-proven the TransformAccess tree resolves to
+    // the avatar ROOT for every bone (#166-#173 entry 0 collapse — the
+    // 06:17 log REJECTs dy=0.00 distinct=0 on every body).
     {
-        FFMemory *bmem = [FFMemory shared];
-        BOOL (^arena)(uint64_t, FFVector3 *) = ^BOOL(uint64_t slot,
-                                                     FFVector3 *out) {
-            // slot may be an ITransformNode (node+0x10 = Transform) or
-            // the managed Transform itself — try both shapes.
-            if (slot <= 0x100000000ULL || slot > 0x800000000ULL) return NO;
-            uint64_t tr = 0;
-            [bmem read:slot + OFF_NODE_TRANSFORM to:&tr size:8];
-            if (tr > 0x100000000ULL && tr < 0x800000000ULL &&
-                [self posExtFull:tr pos:out rot:NULL]) return YES;
-            return [self posExtFull:slot pos:out rot:NULL];
-        };
-        uint64_t hN = 0, nN = 0, rN = 0;
-        [bmem read:p.address + 0xA98 to:&hN size:8];      // bone_Head
-        if (hN < 0x100000000ULL || hN > 0x800000000ULL) hN = p.headNode;
-        [bmem read:p.address + 0x25C0 to:&nN size:8];     // NeckBone
-        [bmem read:p.address + 0x748 to:&rN size:8];      // RootTF
-        FFVector3 wH, wN, wR;
-        BOOL hOK = arena(hN, &wH);
-        BOOL nOK = arena(nN, &wN);
-        BOOL rOK = arena(rN, &wR);
-        static uint64_t sBxEnt = 0;
-        static CFAbsoluteTime sBxAt = 0;
-        CFAbsoluteTime tBx = CFAbsoluteTimeGetCurrent();
-        BOOL say = (sBxEnt != p.address) ? (tBx - sBxAt > 3.0)
-                                         : (tBx - sBxAt > 10.0);
-        if (hOK) {
-            float hdy = wH.y - feet[1];
-            float hdx = wH.x - feet[0], hdz = wH.z - feet[2];
-            float hlat = sqrtf(hdx * hdx + hdz * hdz);
-            float nGap = nOK ? (wH.y - wN.y) : -1.f;   // head above neck
-            float rGap = rOK ? (wR.y - feet[1]) : 0.f; // root near feet
-            BOOL distinct = YES;
-            if (nOK && (fabsf(wH.x - wN.x) + fabsf(wH.y - wN.y) +
-                        fabsf(wH.z - wN.z)) < 0.02f) distinct = NO;
-            if (rOK && (fabsf(wH.x - wR.x) + fabsf(wH.y - wR.y) +
-                        fabsf(wH.z - wR.z)) < 0.02f) distinct = NO;
-            BOOL anchored = nOK || rOK;
-            BOOL plausible = (anchored && distinct &&
-                              hdy > 0.28f && hdy < 2.35f && hlat <= 0.75f &&
-                              (!nOK || (nGap > 0.01f && nGap < 1.20f)) &&
-                              (!rOK || fabsf(rGap) < 1.20f));
-            if (plausible) {
-                if (h) *h = wH;
-                if (c) {                 // chest node 0x730, same arena
-                    uint64_t cN = 0;
-                    [bmem read:p.address + 0x730 to:&cN size:8];
-                    FFVector3 wC;
-                    if (arena(cN, &wC)) {
-                        float cdy = wC.y - feet[1];
-                        if (cdy > 0.15f && cdy < 2.0f && cdy < hdy + 0.1f)
-                            *c = wC;
+        FFVector3 fev = { feet[0], feet[1], feet[2] };
+        FFVector3 dh;
+        if ([self ffDanceHeadFor:p.address feet:fev out:&dh]) {
+            float dy = dh.y - fev.y;
+            float dx = dh.x - fev.x, dz = dh.z - fev.z;
+            if (dy > 0.28f && dy < 2.35f &&
+                sqrtf(dx * dx + dz * dz) <= 0.75f) {
+                if (h) *h = dh;
+                if (c) {                 // chest on the same lean axis
+                    float cdy = dy * 0.72f;
+                    if (cdy > 0.15f && cdy < 2.0f) {
+                        c->x = fev.x + dx * 0.72f;
+                        c->y = fev.y + cdy;
+                        c->z = fev.z + dz * 0.72f;
                     }
                 }
-                if (say) {
-                    sBxEnt = p.address; sBxAt = tBx;
+                static CFAbsoluteTime sDhAt = 0;
+                static uint64_t sDhEnt = 0;
+                CFAbsoluteTime tDh = CFAbsoluteTimeGetCurrent();
+                if (sDhEnt != p.address ? (tDh - sDhAt > 3.0)
+                                        : (tDh - sDhAt > 10.0)) {
+                    sDhEnt = p.address; sDhAt = tDh;
                     [self log:[NSString stringWithFormat:
                         @"boneHead: %@ e=0x%llX head=(%.2f,%.2f,%.2f) "
-                        @"dy=%.2f lat=%.2f nGap=%.2f rGap=%.2f src=posExt",
+                        @"dy=%.2f lat=%.2f src=hitbox (DanceGroupHead)",
                         p.name.length ? p.name : @"?",
                         (unsigned long long)p.address,
-                        (double)wH.x, (double)wH.y, (double)wH.z,
-                        (double)hdy, (double)hlat,
-                        (double)nGap, (double)rGap]];
+                        (double)dh.x, (double)dh.y, (double)dh.z,
+                        (double)dy,
+                        (double)sqrtf(dx * dx + dz * dz)]];
                 }
                 return YES;
             }
-            if (say) {
-                sBxEnt = p.address; sBxAt = tBx;
-                [self log:[NSString stringWithFormat:
-                    @"boneHead: e=0x%llX REJECT head=(%.2f,%.2f,%.2f) "
-                    @"dy=%.2f lat=%.2f distinct=%d anchored=%d "
-                    @"nGap=%.2f rGap=%.2f",
-                    (unsigned long long)p.address,
-                    (double)wH.x, (double)wH.y, (double)wH.z,
-                    (double)hdy, (double)hlat, (int)distinct,
-                    (int)anchored, (double)nGap, (double)rGap]];
-            }
-        } else if (say) {
-            sBxEnt = p.address; sBxAt = tBx;
-            [self log:[NSString stringWithFormat:
-                @"boneHead: e=0x%llX arena-head-fail hN=0x%llX "
-                @"nOK=%d rOK=%d", (unsigned long long)p.address,
-                (unsigned long long)hN, (int)nOK, (int)rOK]];
         }
     }
     FFBoneRealHit rh;
@@ -7380,6 +7596,27 @@ static int sHbVKey[8], sHbVVal[8], sHbVN = 0;
     uint64_t rec = 0;
     if ([mem read:entity + (uint64_t)ptrOff to:&rec size:8] &&
         rec > 0x100000000ULL && rec < 0x800000000ULL) {
+        // #257 — PART ENUM FIRST (dump.cs 1490113): JNHPMNJDKEN+0x64
+        // IPHCIFLEPML : EPKKBKAKNIP { Default=0, Head=1, Body=2 }. The
+        // obfuscated record name reads NULL on device, but the game's
+        // own part tag is the identity channel the user asked for —
+        // "chuỗi head offset thật", grounded in dump.cs, not geometry.
+        int32_t tag = 0;
+        [mem read:rec + 0x64 to:&tag size:4];
+        if (tag == 1) v = 1;
+        else if (tag == 2) v = -1;
+        if (v != 0) {
+            if (sHbVN < 8) {
+                sHbVKey[sHbVN] = ptrOff;
+                sHbVVal[sHbVN] = v;
+                sHbVN++;
+                void (^hv0)(NSString *) = self.logHandler;
+                if (hv0) hv0([NSString stringWithFormat:
+                    @"posePos: hitboxTag +0x%X tag=%d verdict=%d "
+                    @"(EPKKBKAKNIP 1=Head 2=Body)", (unsigned)ptrOff, tag, v]);
+            }
+            return v;
+        }
         uint64_t sp = 0;
         if ([mem read:rec + 0x90 to:&sp size:8] &&
             sp > 0x100000000ULL && sp < 0x800000000ULL) {

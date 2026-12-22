@@ -192,6 +192,7 @@ float FFPlayerChestHeight(FFPlayer *p);
 - (BOOL)ffLastHeadFor:(uint64_t)addr head:(FFVector3 *)out ageS:(float *)age;   // #251 any-body dot
 - (const char *)ffHeadSrcName;   // "meas" | "held" | "none"
 - (int)ffHeadTrackStat:(float *)freshPct outLagMs:(float *)lagMs;
+- (int)ffHeadTrackStatEnt:(uint64_t)ent freshPct:(float *)freshPct outLagMs:(float *)lagMs;   // #257 per-target
 // JKLBHBEFFAI physx pose (-1 = unknown this frame).
 - (int)poseFor:(uint64_t)player;
 // One-shot: dump every bone key of the local/selected entity (lets the

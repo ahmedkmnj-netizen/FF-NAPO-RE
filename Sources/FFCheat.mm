@@ -1263,11 +1263,12 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                     // measured point? fresh% = reads that matched the body's
                     // own feet ring; lag = how far behind the head chain is.
                     float fp = 0.f, lm = 0.f;
-                    int carried = [reader ffHeadTrackStat:&fp outLagMs:&lm];
+                    int carried = [reader ffHeadTrackStatEnt:t.address
+                                                  freshPct:&fp outLagMs:&lm];
                     void (^ht)(NSString *) = reader.logHandler;
                     if (ht) ht([NSString stringWithFormat:
                         @"headTrk(204): fresh=%.0f%% carried=%d lag=%.0fms "
-                        @"ring=240@60Hz target=%@",
+                        @"ring=240@60Hz per-target=%@",
                         (double)fp, carried, (double)lm,
                         t.name.length ? t.name : @"?"]);
                 }
