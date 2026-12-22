@@ -482,3 +482,38 @@ triplet; the candidate is the TransformData block it points to. Build
 three pointer targets with float views) — the next device log decodes
 the native layout from real bytes instead of guesses, and the exact
 bone_Head compose can then be written from evidence.
+
+---
+
+## Build 256 — THE HEAD SOLVED: the real bone_Head comes from the game's OWN transform arena (posExtIdx)
+
+### The discovery (05:23 log line `posExt layout: nat+0x38/+0x40 OK (68.2,11.4,17.4)`)
+
+`posExtIdx` (#107) is the repo's managed-Transform → **world position resolver that ALREADY WORKS** — it
+produces the live camera eye and the composed camera rotation every tick. Its access chain:
+
+    managed Transform → m_CachedPtr@0x10 (native) → nat+0x38: matrix ptr, nat+0x40: entry index
+      → matrix+0x18 = TRS arena list, matrix+0x20 = parent-index array
+      → entry i = 48B {pos(3f), quat(4f), scale(3f)}   → walk parent indices composing TRS = WORLD pos
+
+**This is why every inline probe failed**: the local position is NOT stored inline in the native Transform
+(the old dead-0xD0/localPos saga) — it lives in the shared **arena**, reached through the matrix indirection.
+The old "Fl0rk compose collapses all bones to one diagonal point" verdict was against an inline reader with
+wrong offsets, NOT against this resolver.
+
+### The chain (dump.cs)
+
+    Player+0xA98 AEBHJNEMBIC (bone_Head node; dict p.headNode via 0x16B8 fallback)
+      → node+0x10 = managed Transform (TransformNode.<transform>k__BackingField — verified)
+      → posExtIdx(arena walk) = the true animated skull world position
+    + 0x25C0 NeckBone, 0x748 RootTF, 0x730 chest node — verification anchors
+
+### Serve policy ("KHÔNG ĐOÁN" — the readings must prove themselves)
+
+- head/neck/root resolved through the arena must be DISTINCT points (identical ⇒ collapsed index ⇒ drop)
+- head above neck 0.01–1.20 m; root within 1.2 m of feet; head dy 0.28–2.35; lat ≤ 0.75
+- at least ONE anchor (neck or root) must resolve — no head-only unverified serve
+- REJECT lines log the full diagnostic (dy/lat/distinct/anchored/nGap/rGap) at 3–10 s cadence
+- chest via node 0x730 (same arena, below-head check)
+- ffRealBoneFor serves posExt FIRST (all consumers — rung 0, #R rung, aim probe), legacy
+  FFBoneRealSolve only as fall-through. `boneHead: … src=posExt` replaces `headReal:` on success.

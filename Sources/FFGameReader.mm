@@ -6317,6 +6317,106 @@ static FFLadderCd *ffLadderCdFor(uint64_t ent) {
             }
         }
     }
+    // #256 — TRUE bone_Head via the PROVEN arena resolver. posExtIdx
+    // (#107) is the hierarchy walk that produces the live camera eye
+    // and the composed camera rotation every tick: managed Transform →
+    // m_CachedPtr (native) → nat+0x38 matrix ptr + entry index → 48B
+    // TRS arena (pos+quat+scale) walked through parent indices = the
+    // game's OWN composed world position. The old "compose collapses
+    // to one diagonal point" verdict was against an inline-0xD0 reader
+    // (local pos is NOT inline — it lives in the arena). Serve only
+    // when the readings PROVE themselves ("KHÔNG ĐOÁN"): head/neck/
+    // root must be DISTINCT points, head above the neck, root near the
+    // feet; a collapsed index (identical points) is detected and
+    // dropped, and at least one anchor must resolve (no serve on
+    // head-only unverified).
+    {
+        FFMemory *bmem = [FFMemory shared];
+        BOOL (^arena)(uint64_t, FFVector3 *) = ^BOOL(uint64_t slot,
+                                                     FFVector3 *out) {
+            // slot may be an ITransformNode (node+0x10 = Transform) or
+            // the managed Transform itself — try both shapes.
+            if (slot <= 0x100000000ULL || slot > 0x800000000ULL) return NO;
+            uint64_t tr = 0;
+            [bmem read:slot + OFF_NODE_TRANSFORM to:&tr size:8];
+            if (tr > 0x100000000ULL && tr < 0x800000000ULL &&
+                [self posExtFull:tr pos:out rot:NULL]) return YES;
+            return [self posExtFull:slot pos:out rot:NULL];
+        };
+        uint64_t hN = 0, nN = 0, rN = 0;
+        [bmem read:p.address + 0xA98 to:&hN size:8];      // bone_Head
+        if (hN < 0x100000000ULL || hN > 0x800000000ULL) hN = p.headNode;
+        [bmem read:p.address + 0x25C0 to:&nN size:8];     // NeckBone
+        [bmem read:p.address + 0x748 to:&rN size:8];      // RootTF
+        FFVector3 wH, wN, wR;
+        BOOL hOK = arena(hN, &wH);
+        BOOL nOK = arena(nN, &wN);
+        BOOL rOK = arena(rN, &wR);
+        static uint64_t sBxEnt = 0;
+        static CFAbsoluteTime sBxAt = 0;
+        CFAbsoluteTime tBx = CFAbsoluteTimeGetCurrent();
+        BOOL say = (sBxEnt != p.address) ? (tBx - sBxAt > 3.0)
+                                         : (tBx - sBxAt > 10.0);
+        if (hOK) {
+            float hdy = wH.y - feet[1];
+            float hdx = wH.x - feet[0], hdz = wH.z - feet[2];
+            float hlat = sqrtf(hdx * hdx + hdz * hdz);
+            float nGap = nOK ? (wH.y - wN.y) : -1.f;   // head above neck
+            float rGap = rOK ? (wR.y - feet[1]) : 0.f; // root near feet
+            BOOL distinct = YES;
+            if (nOK && (fabsf(wH.x - wN.x) + fabsf(wH.y - wN.y) +
+                        fabsf(wH.z - wN.z)) < 0.02f) distinct = NO;
+            if (rOK && (fabsf(wH.x - wR.x) + fabsf(wH.y - wR.y) +
+                        fabsf(wH.z - wR.z)) < 0.02f) distinct = NO;
+            BOOL anchored = nOK || rOK;
+            BOOL plausible = (anchored && distinct &&
+                              hdy > 0.28f && hdy < 2.35f && hlat <= 0.75f &&
+                              (!nOK || (nGap > 0.01f && nGap < 1.20f)) &&
+                              (!rOK || fabsf(rGap) < 1.20f));
+            if (plausible) {
+                if (h) *h = wH;
+                if (c) {                 // chest node 0x730, same arena
+                    uint64_t cN = 0;
+                    [bmem read:p.address + 0x730 to:&cN size:8];
+                    FFVector3 wC;
+                    if (arena(cN, &wC)) {
+                        float cdy = wC.y - feet[1];
+                        if (cdy > 0.15f && cdy < 2.0f && cdy < hdy + 0.1f)
+                            *c = wC;
+                    }
+                }
+                if (say) {
+                    sBxEnt = p.address; sBxAt = tBx;
+                    [self log:[NSString stringWithFormat:
+                        @"boneHead: %@ e=0x%llX head=(%.2f,%.2f,%.2f) "
+                        @"dy=%.2f lat=%.2f nGap=%.2f rGap=%.2f src=posExt",
+                        p.name.length ? p.name : @"?",
+                        (unsigned long long)p.address,
+                        (double)wH.x, (double)wH.y, (double)wH.z,
+                        (double)hdy, (double)hlat,
+                        (double)nGap, (double)rGap]];
+                }
+                return YES;
+            }
+            if (say) {
+                sBxEnt = p.address; sBxAt = tBx;
+                [self log:[NSString stringWithFormat:
+                    @"boneHead: e=0x%llX REJECT head=(%.2f,%.2f,%.2f) "
+                    @"dy=%.2f lat=%.2f distinct=%d anchored=%d "
+                    @"nGap=%.2f rGap=%.2f",
+                    (unsigned long long)p.address,
+                    (double)wH.x, (double)wH.y, (double)wH.z,
+                    (double)hdy, (double)hlat, (int)distinct,
+                    (int)anchored, (double)nGap, (double)rGap]];
+            }
+        } else if (say) {
+            sBxEnt = p.address; sBxAt = tBx;
+            [self log:[NSString stringWithFormat:
+                @"boneHead: e=0x%llX arena-head-fail hN=0x%llX "
+                @"nOK=%d rOK=%d", (unsigned long long)p.address,
+                (unsigned long long)hN, (int)nOK, (int)rOK]];
+        }
+    }
     FFBoneRealHit rh;
     if (!FFBoneRealSolve(p.address, feet, &rh)) return NO;
     // A stale avatar pointer can survive a respawn — the composed head
