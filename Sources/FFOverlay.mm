@@ -185,6 +185,7 @@ CGPoint FFESPProject(FFGameReader *reader, FFVector3 w, CGFloat VW, CGFloat VH);
     float                    _dotDy;
     float                    _dotDx;
     int                      _dotN;
+    int                      _dotAllN;   // #254: every drawn dot (locked + untracked)
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -372,6 +373,7 @@ CGPoint FFESPProject(FFGameReader *reader, FFVector3 w, CGFloat VW, CGFloat VH);
                     CGFloat r = locked ? 5.f : (meas ? 3.f : 2.5f);
                     CGPathAddEllipseInRect(meas ? headDot : headEst, NULL,
                         CGRectMake(ad.x - r, ad.y - r, r * 2.f, r * 2.f));
+                    _dotAllN++;   // #254: count every drawn dot (was locked-only)
                     if (locked && isfinite(bg.x) && isfinite(bg.y) &&
                         ad.x > -1000 && ad.x < VW + 1000 &&
                         ad.y > -1000 && ad.y < VH + 1000) {   // #243: behind-camera projections explode to ±1e4 px (finite!) — not a dot offset
@@ -748,9 +750,10 @@ CGPoint FFESPHipProject(FFGameReader *reader, FFVector3 w,
             (double)[reader camEyeY], [reader camEyeBoneSource] ? 1 : 0,
             (unsigned long long)[reader vpNat], (unsigned int)[reader vpOff],
             (VW > 1 && VH > 1) ? (VW * 0.5f) : 0.f, (VW > 1 && VH > 1) ? (VH * 0.5f) : 0.f,
-            (double)(_dotN ? _dotDy : 0.f), (double)(_dotN ? _dotDx : 0.f), _dotN]);   // #243: never print the stale offset when n=0
+            (double)(_dotN ? _dotDy : 0.f), (double)(_dotN ? _dotDx : 0.f), _dotAllN]);   // #254 n = all drawn dots; offset prints only for the lock (#243)
         if (_dotN == 0) { _dotDx = 0.f; _dotDy = 0.f; }   // #239: no stale lock offset
         _dotN = 0;
+        _dotAllN = 0;
         {   // #157: makes the scope compensation auditable from the log
             float m0 = 0.f, m5 = 0.f;
             BOOL terms = [reader vpFocalRowsR0:&m0 r1:&m5];

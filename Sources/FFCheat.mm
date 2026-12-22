@@ -286,7 +286,18 @@ static CFAbsoluteTime sSteerAt = 0;
 - (void)aimTick {
     if (!_running) return;
     FFConfig *cfg = [FFConfig shared];
-    if (!cfg.aimEnabled) return;
+    if (!cfg.aimEnabled) {
+        // #254 — say WHY the aim is silent (was: silent return; the 04:31
+        // log could not tell "toggle off" from "aim dead").
+        static CFAbsoluteTime sOffLog = 0;
+        CFAbsoluteTime tOff = CFAbsoluteTimeGetCurrent();
+        if (tOff - sOffLog > 3.0) {
+            sOffLog = tOff;
+            void (^hOff)(NSString *) = [FFGameReader shared].logHandler;
+            if (hOff) hOff(@"aim(254): aim toggle OFF — aimTick gated");
+        }
+        return;
+    }
     // #130: single-flight guard — drop the tick if the previous one is
     // still running instead of queueing a backlog.
     static atomic_int sAimBusy;
@@ -478,13 +489,18 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                          (nowT - sLastFireAt) <= (CFAbsoluteTime)holdS);
         BOOL engage = trigFire || holdFire || (cfg.aimOnAds && trigAim != 0);
         if (!engage) {
-            // Idle: aim is hard-gated while the trigger is dead. Log a
-            // throttled idle line so the user can see the probe state.
-            if (sSawTrigger && (nowT - sAimIdleLog > 1.0)) {
+            // #254 — ALWAYS log the idle gate at cadence (was: only after
+            // the first trigger sample ever seen). The 04:31 session
+            // produced ZERO aim lines for 100 s and the log could not say
+            // whether the aim was off, gated, or dead — this line now
+            // always answers, and names the fireDiag consequence.
+            if (nowT - sAimIdleLog > 2.5) {
                 sAimIdleLog = nowT;
                 void (^h)(NSString *) = reader.logHandler;
                 if (h) h([NSString stringWithFormat:
-                    @"aim idle: fire=%d ads=%d hold=%d (gated)",
+                    @"aim(254) idle: fire=%d ads=%d hold=%d — trigger gates "
+                    @"hold (fire stuck 0 while you shoot ⇒ trigger source "
+                    @"dead — see fireDiag)",
                     trigFire, trigAim, holdFire ? 1 : 0]);
             }
             return;

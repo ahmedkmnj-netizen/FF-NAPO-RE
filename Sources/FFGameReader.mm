@@ -2821,7 +2821,7 @@ void FFDiagLog(NSString *fmt, ...) {
         CFAbsoluteTime tK = CFAbsoluteTimeGetCurrent();
         if (tK - sFdK > 5.0) {
             sFdK = tK;
-            [self log:@"fireDiag: klass=0 (classScan retrying 2s)"];
+            [self log:@"fireDiag: klass=0 (classScan retrying 2s) — fire/ADS undetectable, aim cannot engage"];
         }
         return NO;
     }
@@ -5217,6 +5217,67 @@ static uint64_t sAimLockAddr = 0;
 }
 
 // ============================================================
+// #254 — FOREIGN-HEAD CREDIT RING. ffPosePos rejects an off-column
+// read ("latRej") even when the point IS a real head — just another
+// body's: the pooled pose buffer answers with whoever the animator
+// last processed (04:31 session: 3666 rejected reads while only 4 of
+// 14 bodies ever got a measurement). A rejected read is offered to the
+// body it IS over (unique column match ≤ 0.50 m — the same envelope
+// ffHeadObserve enforces). Real coordinates only; the credit never
+// synthesises a point, and an ambiguous column (two bodies) drops it.
+typedef struct { FFVector3 head; uint64_t from; CFAbsoluteTime at; } FFForeignHead;
+static FFForeignHead sForeign[12];
+static int sForeignNext = 0;
+static int sPoseCreditN = 0, sPoseForeignN = 0;
+
+// ============================================================
+// #254 — FOREIGN-HEAD CREDIT: "chỉ 4/14 địch có đầu đo được" while
+// latRej threw away 3666 real reads per minute. A pooled pose buffer
+// answers with ANOTHER body's head; the column gates correctly refuse
+// to attribute it to the wrapper's owner — but the coordinate is still
+// a real head the game produced and it belongs to the body it sits
+// over. Offer it there: UNIQUE column match (≤ 0.50 m, the same
+// envelope ffHeadObserve enforces), plausible dy, alive enemy. Two
+// bodies sharing the column → drop (ambiguous), never guess.
+- (void)ffCreditForeignHeads:(NSArray<FFPlayer *> *)players {
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    for (int i = 0; i < 12; i++) {
+        FFForeignHead *f = &sForeign[i];
+        if (f->at <= 0) continue;
+        if ((now - f->at) > 1.0) { f->at = 0; continue; }
+        f->at = 0;
+        FFPlayer *match = nil;
+        int nMatch = 0;
+        for (FFPlayer *b in players) {
+            if (!b.alive || b.isTeammate) continue;
+            float dx = f->head.x - b.worldPos.x;
+            float dz = f->head.z - b.worldPos.z;
+            if (dx * dx + dz * dz > 0.50f * 0.50f) continue;
+            float dy = f->head.y - b.worldPos.y;
+            if (dy <= 0.30f || dy >= 2.25f) continue;
+            nMatch++;
+            match = b;
+        }
+        if (nMatch != 1 || !match) continue;
+        [self ffHeadObserve:match.address head:f->head
+                      feet:match.worldPos pose:match.pose];
+        sPoseCreditN++;
+        static CFAbsoluteTime sCrLogAt = 0;
+        if (now - sCrLogAt > 2.0) {
+            sCrLogAt = now;
+            void (^hc)(NSString *) = self.logHandler;
+            if (hc) hc([NSString stringWithFormat:
+                @"posePos: CREDIT head=(%.2f,%.2f,%.2f) → %@ dy=%.2f "
+                @"(credited=%d foreign=%d)",
+                (double)f->head.x, (double)f->head.y, (double)f->head.z,
+                match.name.length ? match.name : @"?",
+                (double)(f->head.y - match.worldPos.y),
+                sPoseCreditN, sPoseForeignN]);
+        }
+    }
+}
+
+// ============================================================
 // #211 — SEEDED HEAD OFFSET FOR ANY BODY.
 // The 22:42 log shows the rig path DOES return a remote head
 // (`posePos: TrìnhqanwHai +0x710 head=(6.58,13.60,82.96) dy=1.34 dx=0.00
@@ -6416,11 +6477,13 @@ static FFLadderCd *ffLadderCdFor(uint64_t ent) {
                     @"posePos: %d/%d entity ticks got a head — fresh=%d "
                     @"carried=%d (stance height only, ≤3 s, X/Z re-read "
                     @"every tick) fallback=%d latRej=%d (head not over its "
-                    @"own body)", sPoseOK, sPoseAll,
+                    @"own body) foreign=%d credited=%d", sPoseOK, sPoseAll,
                     sPoseFreshN, sPoseCarriedN,
-                    sPoseAll - sPoseFreshN - sPoseCarriedN, sPoseLatN]);
+                    sPoseAll - sPoseFreshN - sPoseCarriedN, sPoseLatN,
+                    sPoseForeignN, sPoseCreditN]);
                 sPoseOK = 0; sPoseAll = 0;
                 sPoseFreshN = 0; sPoseCarriedN = 0; sPoseLatN = 0;
+                sPoseForeignN = 0; sPoseCreditN = 0;
             }
             return YES;
         }
@@ -7089,6 +7152,8 @@ void FFDeathLatchClearAll(void) {
 // carried measurement, or the pose table. Reported together so "measured"
 // can never quietly mean "guessed".
 static int sPoseFreshN = 0, sPoseCarriedN = 0, sPoseLatN = 0;
+// #254 — the foreign-head credit ring is declared above
+// ffCreditForeignHeads (this line's neighbours keep their #219 names).
 
 // ============================================================
 // #216 — LOOSE POSE READ (no lateral filter, no LEARN, no logging).
@@ -7263,6 +7328,13 @@ static int sPoseFreshN = 0, sPoseCarriedN = 0, sPoseLatN = 0;
             } else {
                 sPoseLatN++;                    // #199: off-column head
                 if (!missWhy) missWhy = 3;
+                // #254 — offer the read to the body it IS over (see the
+                // foreign-head credit ring + ffCreditForeignHeads).
+                sForeign[sForeignNext].head = (FFVector3){ v[0], v[1], v[2] };
+                sForeign[sForeignNext].from = entity;
+                sForeign[sForeignNext].at   = tNow;
+                sForeignNext = (sForeignNext + 1) % 12;
+                sPoseForeignN++;
                 continue;
             }
         }
@@ -8350,6 +8422,9 @@ int FFRosterDeadForEntity(uint64_t addr);
         // transient read failure → keep last position (scan will drop
         // entries that stay invalid)
     }
+    // #254 — hand pooled-buffer "foreign" head reads to the bodies they
+    // actually sit over (see ffCreditForeignHeads).
+    [self ffCreditForeignHeads:players];
 }
 
 // ============================================================
@@ -8378,6 +8453,44 @@ static uint64_t sRosterScene = 0;
 // the ns list), while the resolve's GameFacade name-scan proves this
 // path works: string-heap addr → memmem for class->name pointer →
 // validate class+nameOff+8 == class->namespaze (+ image ptr sanity).
+// #254 — ALL exact occurrences of a C string in the #Strings region.
+// Duplicate strings in the metadata heap are the recurring classScan
+// failure class: the tdef points at one occurrence of the name/ns and
+// the runtime Il2CppClass at another, so a single-needle scan can never
+// hit the class (04:31 session: 2320 hits, 0 verified pairs — fire/ADS
+// detection dead the whole session). Every occurrence becomes a needle.
+static int ffStrAll(FFMemory *mem, uint64_t strTable, uint32_t strSz,
+                    const char *s, uint64_t *out, int maxN) {
+    size_t sl = strlen(s);
+    if (!sl || sl + 1 > 200 || !strSz || maxN < 1) return 0;
+    int n = 0;
+    size_t chunk = 256 * 1024;
+    uint8_t *buf = (uint8_t *)malloc(chunk);
+    if (!buf) return 0;
+    uint64_t at = 0;
+    while (at < strSz && n < maxN) {
+        vm_size_t outSize = 0;
+        size_t want = (strSz - at > chunk) ? chunk : (size_t)(strSz - at);
+        if (vm_read_overwrite(mem.targetTask, strTable + at, want,
+                              (vm_address_t)buf, &outSize) != KERN_SUCCESS ||
+            outSize < sl + 1) { at += want; continue; }
+        uint8_t *p = buf;
+        size_t remain = (size_t)outSize;
+        while (n < maxN && remain > sl) {
+            uint8_t *h = (uint8_t *)memmem(p, remain, s, sl + 1);   // exact (with NUL)
+            if (!h) break;
+            out[n++] = strTable + at + (uint64_t)(h - buf);
+            size_t adv = (size_t)(h - buf) + sl + 1;
+            if (adv >= (size_t)outSize) break;
+            p = h + sl + 1;
+            remain = (size_t)outSize - adv;
+        }
+        at += (outSize > sl) ? (uint64_t)(outSize - sl) : want;   // overlap for boundary hits
+    }
+    free(buf);
+    return n;
+}
+
 - (uint64_t)classScan:(const char *)cname ns:(const char *)cns {
     FFMemory *mem = [FFMemory shared];
     uint64_t md = _metadataBase;
@@ -8450,6 +8563,14 @@ static uint64_t sRosterScene = 0;
     uint64_t nameStrAddr = strTable + (uint64_t)nIdxUse;
     uint64_t nsStrAddr = strTable + (uint64_t)xiUse;
     uint8_t needle[8];
+    // #254 — every exact occurrence of the name/ns strings is a needle
+    // (see ffStrAll): whichever copy the runtime class points at, one
+    // of the needles hits it.
+    uint64_t nameOcc[4] = {0}, nsOcc[4] = {0};
+    int nameOccN = ffStrAll(mem, strTable, strSz, cname, nameOcc, 4);
+    int nsOccN   = ffStrAll(mem, strTable, strSz, cns, nsOcc, 4);
+    if (nameOccN <= 0) { nameOcc[0] = nameStrAddr; nameOccN = 1; }
+    if (nsOccN <= 0)   { nsOcc[0] = nsStrAddr; nsOccN = 1; }
     memcpy(needle, &nameStrAddr, 8);
     uint64_t ranges[4][2] = {
         {0x100000000ULL, 0x140000000ULL},
@@ -8478,6 +8599,8 @@ static uint64_t sRosterScene = 0;
     // trigAim → engage=false every tick → the aimbot is dead the whole
     // match — "aim bot ko có tác dụng" — so this gate is critical.)
     // ============================================================
+    for (int occ = 0; occ < nameOccN && !found; occ++) {
+    memcpy(needle, &nameOcc[occ], 8);   // #254 occurrence needle
     for (int r = 0; r < 4 && !found; r++) {
         uint64_t scanStart = ranges[r][0], scanEnd = ranges[r][1];
         uint64_t chunkNo = 0;
@@ -8496,23 +8619,32 @@ static uint64_t sRosterScene = 0;
                 hitCount++;
                 uint64_t hitAddr = addr + (uint64_t)(hit - buf);
                 if (!fwdFirstHit) fwdFirstHit = hitAddr;
-                uint64_t ns = 0;
+                // #254 — WINDOWED partner check: name and namespaze are
+                // not guaranteed adjacent (the 04:31 session had the real
+                // class among 2319 namespace-needle hits yet every fixed
+                // `-8` name check failed). Probe ±32 bytes of pointer
+                // slots and accept when ANY slot's string content is the
+                // namespace (content compare tolerates duplicate strings).
                 BOOL nsOK = NO;
-                if ([mem read:hitAddr + 8 to:&ns size:8]) {
-                    if (ns == nsStrAddr) {
-                        nsOK = YES;
-                    } else if (ns >= 0x100000000ULL &&
-                               ns < 0x800000000ULL) {
+                for (int off2 = -32; off2 <= 32 && !nsOK; off2 += 8) {
+                    if (off2 == 0) continue;
+                    uint64_t sl3 = (off2 >= 0) ? (hitAddr + (uint64_t)off2)
+                                               : (hitAddr - (uint64_t)(-off2));
+                    if (sl3 < 0x100000000ULL) continue;
+                    uint64_t ns = 0;
+                    if (![mem read:sl3 to:&ns size:8]) continue;
+                    if (ns == nsStrAddr) { nsOK = YES; break; }
+                    if (ns >= 0x100000000ULL && ns < 0x800000000ULL) {
                         char nsb[64] = {0};
                         size_t xl = strlen(cns);
                         if (xl < sizeof(nsb) &&
                             [mem read:ns to:nsb size:xl + 1] &&
                             memcmp(nsb, cns, xl) == 0 && nsb[xl] == 0)
-                            nsOK = YES;   // duplicate string, same text
+                            { nsOK = YES; break; }
                     }
                 }
                 if (nsOK) nsMatch++;
-                for (int nameOff = 8; nameOff <= 32 && !found; nameOff += 8) {
+                for (int nameOff = 8; nameOff <= 48 && !found; nameOff += 8) {
                     uint64_t K = hitAddr - (uint64_t)nameOff;
                     if (K < 0x100000000ULL) continue;
                     if (nsOK) {
@@ -8532,6 +8664,7 @@ static uint64_t sRosterScene = 0;
             if ((++chunkNo & 0xF) == 0) usleep(200);
         }
     }
+    }   // #254 name-occurrence needle loop
     // ============================================================
     // #222 — PHASE 2 (only when phase 1 missed): needle = the class
     // NAMESPACE string address. Every class in the namespace carries
@@ -8542,8 +8675,9 @@ static uint64_t sRosterScene = 0;
     // than the tdef's — the phase-1 needle then never hits the class
     // struct at all (its only hits are references to the tdef copy).
     // ============================================================
+    for (int occ2 = 0; occ2 < nsOccN && !found; occ2++) {   // #254
     if (!found) {
-        memcpy(needle, &nsStrAddr, 8);
+        memcpy(needle, &nsOcc[occ2], 8);
         size_t nl = strlen(cname);
         for (int r = 0; r < 4 && !found; r++) {
             uint64_t scanStart = ranges[r][0], scanEnd = ranges[r][1];
@@ -8563,18 +8697,32 @@ static uint64_t sRosterScene = 0;
                     hitCount++;
                     revHits++;
                     uint64_t hitAddr = addr + (uint64_t)(hit - buf);
-                    uint64_t namePtr = 0;
-                    if ([mem read:hitAddr - 8 to:&namePtr size:8] &&
-                        namePtr >= 0x100000000ULL &&
-                        namePtr < 0x800000000ULL) {
+                    // #254 — windowed name check (name not guaranteed at
+                    // ns-8 in this layout; content compare tolerates
+                    // duplicate name strings).
+                    BOOL nameOK = NO;
+                    uint64_t nameSlot = 0;
+                    for (int off = -32; off <= 32 && !nameOK; off += 8) {
+                        uint64_t sl2 = (off >= 0) ? (hitAddr + (uint64_t)off)
+                                                  : (hitAddr - (uint64_t)(-off));
+                        if (sl2 < 0x100000000ULL) continue;
+                        uint64_t namePtr = 0;
+                        if (![mem read:sl2 to:&namePtr size:8]) continue;
+                        if (namePtr < 0x100000000ULL ||
+                            namePtr >= 0x800000000ULL) continue;
                         char nb[64] = {0};
                         if (nl < sizeof(nb) &&
                             [mem read:namePtr to:nb size:nl + 1] &&
                             memcmp(nb, cname, nl) == 0 && nb[nl] == 0) {
+                            nameOK = YES;
+                            nameSlot = sl2;
+                        }
+                    }
+                    if (nameOK) {
                             nsMatch++;     // name content verified
-                            for (int nameOff = 8; nameOff <= 32 && !found;
+                            for (int nameOff = 8; nameOff <= 48 && !found;
                                  nameOff += 8) {
-                                uint64_t K = hitAddr - 8 - (uint64_t)nameOff;
+                                uint64_t K = nameSlot - (uint64_t)nameOff;
                                 if (K < 0x100000000ULL) continue;
                                 uint64_t image = 0;
                                 [mem read:K to:&image size:8];
@@ -8585,7 +8733,6 @@ static uint64_t sRosterScene = 0;
                                     break;
                                 }
                             }
-                        }
                     }
                     p = hit + 1;
                     remain = (size_t)outSize - (size_t)(p - buf);
@@ -8594,6 +8741,7 @@ static uint64_t sRosterScene = 0;
             }
         }
     }
+    }   // #254 ns-occurrence needle loop
     // #222 — failure diag: what did the FIRST name-needle hit carry at
     // its namespace slot? (address + first 16 chars, sanitized) — one
     // line decides the next step if both phases still miss.

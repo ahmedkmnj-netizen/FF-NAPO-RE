@@ -382,3 +382,44 @@ Also verified from the log: the camera-far gate does `return` (no synth
 steer), `hold[…]` zero at every hold line was branch-frozen (not no-holds),
 and the tear guard DID stop the two real mid-fight teleports
 (`cam moved` 38–72 m) at 04:14:21/23 — that protection stands.
+
+## Build 254 — the session where the aim logged NOTHING (04:31 log), plus the coverage ceiling
+
+The 04:31–04:33 log (100 s) contained ZERO aim lines while `posePos`
+measured heads fine. Chain of causes, outermost first:
+
+1. **Trigger pipeline dead ⇒ aim can never engage.** `readFireState`
+   hard-returns NO while the `UIBaseScene` klass is unresolved
+   (`fireDiag: klass=0` every 5 s this whole session) — trigFire AND
+   trigAim stay 0, the engagement gate returns every tick, and the idle
+   line itself required a previous trigger sample, so the aim logged
+   NOTHING at all. The classScan found 2320 needle hits yet verified 0
+   pairs (`firstNs=".Ln"` garbage): the runtime Il2CppClass points at a
+   DIFFERENT #Strings occurrence of "UIBaseScene"/"GCommon" than the
+   tdef does (duplicate strings), and the fixed `name@hit-8` layout
+   assumption missed the real class among 2319 namespace hits. Fixes:
+   ffStrAll enumerates EVERY exact occurrence of the name/ns strings as
+   scan needles (≤4 each), and the partner-field check probes ±32 bytes
+   of pointer slots BY CONTENT instead of one fixed offset. This same
+   failure killed the roster (`rosterDiag k=0x0`) — both consumers
+   revive together.
+2. **Silence is now impossible.** `aim(254) idle:` prints every 2.5 s
+   regardless of trigger history (names the fireDiag consequence),
+   `aim(254): aim toggle OFF` prints when the master toggle gates the
+   tick, and fireDiag's klass=0 line names the consequence outright.
+3. **Coverage ceiling: 4 of 14 bodies measured.** The pooled pose buffer
+   answers with ANOTHER body's head; the column gates correctly refuse
+   to attribute it to the wrapper's owner and `latRej` (3666 reads/min)
+   threw the real coordinates away while the cluster enemies only had
+   the capsule synth (src=30, never aimable). Build 254's foreign-head
+   credit: an off-column read is offered to the body it SITS OVER —
+   unique column match ≤ 0.50 m (the ffHeadObserve envelope), plausible
+   dy, alive enemy; two bodies sharing the column ⇒ drop, never guess.
+   Real coordinates only — the credit synthesises nothing.
+4. `espDraw n=` now counts EVERY drawn head dot (was: only the aim
+   lock's dot), so `n=0` finally means "no dots on screen" instead of
+   "no lock".
+
+Also in this log: `cam moved` 53 m at 04:32:03 was absorbed with no
+steer (torn-pivot guard now only fires on contiguous ticks — no false
+holds seen), and perf stayed 0.4–4.7 ms / 32–51k reads/s.
