@@ -221,3 +221,34 @@ matrix buffer (Player+0x14B0, v61-retained).
 - Không bao giờ `aimT` = feet+hằng số khi `hSrc=none`.
 - `aim(245): NO measured head — aim holds` chỉ khi mục tiêu DI CHUYỂN
   quá 0.45 s mà không có đo mới — đúng luật.
+
+---
+
+# Build 249 — chẩn đoán log 21:53–21:54 và vá
+
+## 248 đã hoạt động (log xác nhận)
+
+- Still-body hold: `Minhbikhung?` lock giữ, aim hội tụ
+  err 6.3°→4.5°→1.6°→0.6°, `tgtHeadH=0.94` (ngồi — đo thật
+  `hSrc=track`), 5 lock-line liên tục không rơi.
+- Không leak bảng; tracker late-match chuẩn (`tLag=3.67` bù đúng —
+  posePos đối chiếu khớp aimT trong 4 cm).
+
+## Lỗ còn lại → vá
+
+1. **Cache đo một chỗ (sAm) bị lock-switch ghi đè**: THỎBẢYMÀU đo
+   21:53:20, quay lại 21:53:24 (spd=0.0) → hold 3 tick vì cache đã là
+   của target khác. Vá #249: **sMeasCache per-entity 8 slot**
+   (ent → offset đo + thời điểm) — still-body hold và jump-guard sống
+   sót qua đổi target; không bao giờ phục vụ thân chưa từng đo.
+2. **Cửa sổ still-body 2.5 → 5.0 s** — family-gate (|dy−expected|≤0.35)
+   đã bảo vệ đổi stance nên offset cũ không thể lái sai chiều cao.
+3. `hOK=0` cạnh `hSrc=track` (21:53:47): điểm đúng (posePos xác nhận),
+   không cản lái (gate là sTrkSrc) — để lại theo dõi, chưa vá.
+
+## Kỳ vọng log 249
+
+- Đổi lock qua lại giữa vài mục tiêu đứng yên: aim bám lại ngay bằng
+  offset đã đo (`hSrc=8`/`track`), không còn loạt "NO measured head".
+- "aim holds" chỉ khi: thân DI CHUYỂN >0.45 s không có đo mới, hoặc
+  quá 5 s đứng yên mà stance đổi (family reject), hoặc chưa từng đo.

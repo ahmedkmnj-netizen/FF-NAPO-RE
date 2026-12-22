@@ -319,6 +319,46 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
     return fabsf(dy - expH) <= 0.35f;
 }
 
+// ============================================================
+// #249 — PER-ENTITY MEASURED-OFFSET CACHE (the aim's own memory).
+// #248 kept ONE slot (sAmHead/sAmOff/…), so any lock switch overwrote
+// the previous target's measurement: come back to a still body a few
+// seconds later and the aim held although it had measured that head
+// itself moments before (21:53 log: THỎBẢYMÀU measured 21:53:20,
+// locked again 21:53:24 at spd=0.0 → "NO measured head" ×3). 8 slots
+// keyed by entity keep every recently-measured body's head-minus-feet
+// offset, so the still-body hold (and the jump guard) survive target
+// switches. The offset is MEASURED per body per stance — this cache is
+// not a table and cannot serve a body that was never measured.
+// ============================================================
+typedef struct {
+    uint64_t ent;
+    FFVector3 off;        // measured head − feet at measurement time
+    CFAbsoluteTime at;
+} FFMeasSlot;
+
+#define FFMEAS_SLOTS 8
+static FFMeasSlot sMeasCache[FFMEAS_SLOTS];
+
+static void sMeasStore(uint64_t ent, FFVector3 off, CFAbsoluteTime at) {
+    int slot = -1, oldest = 0;
+    for (int i = 0; i < FFMEAS_SLOTS; i++) {
+        if (sMeasCache[i].ent == ent) { slot = i; break; }
+        if (sMeasCache[i].at < sMeasCache[oldest].at) oldest = i;
+    }
+    if (slot < 0) slot = oldest;
+    sMeasCache[slot].ent = ent;
+    sMeasCache[slot].off = off;
+    sMeasCache[slot].at  = at;
+}
+
+static FFMeasSlot *sMeasFind(uint64_t ent) {
+    for (int i = 0; i < FFMEAS_SLOTS; i++)
+        if (sMeasCache[i].ent == ent && sMeasCache[i].at > 0)
+            return &sMeasCache[i];
+    return NULL;
+}
+
 - (void)aimTickWork {
     FFConfig *cfg = [FFConfig shared];
     @autoreleasepool {
@@ -338,13 +378,10 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
         // #230 — the aim's OWN last measured head. refreshFrame rewrites
         // p.headPos with the stance TABLE on every failed scan cycle, so
         // the grace window must hold THIS cache, not the object's field.
-        static FFVector3 sAmHead = {0.f, 0.f, 0.f};
-        static CFAbsoluteTime sAmAt = 0;
-        static uint64_t sAmEnt = 0;
-        // #248 — the MEASURED head-minus-feet offset of that same
-        // measurement. The hold rung re-anchors it onto the live feet so
-        // a held point follows the body instead of lagging behind it.
-        static FFVector3 sAmOff = {0.f, 0.f, 0.f};
+        // #249 — the single-slot sAm cache is GONE: every measurement goes
+        // to the per-entity sMeasCache (FFMeasSlot / sMeasStore above), and
+        // the hold rung + jump guard read it back per body. Nothing here
+        // can serve a body that was never measured.
         static int sVpMoved = 0, sVpStill = 0, sVpTurnN = 0;
         static float sVpTurnSum = 0.f;
         // #209 — closed-loop VIEW gain: how much of the commanded quaternion
@@ -895,9 +932,8 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                         sTrkHave = NO; sTrkLag = 0.f;
                         sTrkSrc = 9;
                         t.headMeasAt = nowT;
-                        sAmHead = rbh; sAmAt = nowT; sAmEnt = t.address;
-                        sAmOff = (FFVector3){ rbh.x - wp.x, rbh.y - wp.y,
-                                              rbh.z - wp.z };
+                        sMeasStore(t.address, (FFVector3){
+                            rbh.x - wp.x, rbh.y - wp.y, rbh.z - wp.z }, nowT);
                         sPrimeAddr = t.address;
                     } else if ([reader ffHeadTrackTick:t outHead:&th outVel:&tv outLagS:&tlag]) {
                         t.headPos    = th;
@@ -912,9 +948,8 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                         sTrkHave = YES; sTrkLag = tlag;
                         sTrkSrc = 1;
                         t.headMeasAt = nowT;   // #230
-                        sAmHead = th; sAmAt = nowT; sAmEnt = t.address;
-                        sAmOff = (FFVector3){ th.x - wp.x, th.y - wp.y,
-                                              th.z - wp.z };
+                        sMeasStore(t.address, (FFVector3){
+                            th.x - wp.x, th.y - wp.y, th.z - wp.z }, nowT);
                         sPrimeAddr = t.address;
                     } else if ([reader ffPosePos:t.address feet:wp
                                               out:&chainHead] &&
@@ -947,10 +982,9 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                             wp.z + (chainHead.z - wp.z) * 0.72f };
                         sTrkSrc = 5;
                         t.headMeasAt = nowT;   // #230
-                        sAmHead = chainHead; sAmAt = nowT; sAmEnt = t.address;
-                        sAmOff = (FFVector3){ chainHead.x - wp.x,
-                                              chainHead.y - wp.y,
-                                              chainHead.z - wp.z };
+                        sMeasStore(t.address, (FFVector3){
+                            chainHead.x - wp.x, chainHead.y - wp.y,
+                            chainHead.z - wp.z }, nowT);
                     } else if ([reader ffPoseHeadLoose:t.address feet:wp
                                                     out:&looseHead lat:&looseLat] &&
                                // #223 — the phantom family: a loose dy of
@@ -996,10 +1030,9 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                         t.stanceDown = (dyL < 1.15f) ? YES : NO;
                         t.chestPos   = (FFVector3){wp.x, wp.y + dyL * 0.72f, wp.z};
                         sTrkSrc = 6;
-                        sAmHead = looseHead; sAmAt = nowT; sAmEnt = t.address;
-                        sAmOff = (FFVector3){ looseHead.x - wp.x,
-                                              looseHead.y - wp.y,
-                                              looseHead.z - wp.z };
+                        sMeasStore(t.address, (FFVector3){
+                            looseHead.x - wp.x, looseHead.y - wp.y,
+                            looseHead.z - wp.z }, nowT);
                     } else if ([reader refreshHeadFor:t] && t.headBoneOK &&
                                // #230 — FRESHNESS: a TRUE rung must have
                                // stamped headMeasAt DURING this call.
@@ -1017,14 +1050,13 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                         // still a MEASURED point, not a table row.
                         // ============================================================
                         sTrkSrc = 2;
-                        sAmHead = t.headPos; sAmAt = nowT; sAmEnt = t.address;
-                        sAmOff = (FFVector3){ t.headPos.x - wp.x,
-                                              t.headPos.y - wp.y,
-                                              t.headPos.z - wp.z };
-                    } else if (sAmEnt == t.address && (nowT - sAmAt) < 2.5) {
+                        sMeasStore(t.address, (FFVector3){
+                            t.headPos.x - wp.x, t.headPos.y - wp.y,
+                            t.headPos.z - wp.z }, nowT);
+                    } else if (sMeasFind(t.address)) {
                         // #230 — HELD: no rung answered this tick.
                         // #248 — HOLD THE MEASURED OFFSET, re-anchored on
-                        // the live feet, and extend the window to 2.5 s
+                        // the live feet, and extend the window to 5.0 s
                         // while the body is STANDING STILL. The 20:56 log
                         // shows the aim holding on motionless targets
                         // (spd=0.0 m/s) whose head had been measured one
@@ -1032,14 +1064,17 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                         // and the tracker declines stale samples, so the
                         // camera sat still ("aim chả làm gì") even though
                         // the measurement was still exact (the body never
-                        // moved). The held point is the MEASURED per-body
-                        // offset (lean included) re-anchored on live feet
-                        // — never a fixed height: past 0.45 s the hold is
-                        // gated on speed < 0.5 m/s, re-validated on the
-                        // body's own column (dy 0.28–2.35, lat < 0.75) and
-                        // in the pose family. A moving body past 0.45 s
-                        // ⇒ hold the camera (nothing written).
+                        // moved). #249: the cache is per-entity now, so
+                        // the hold survives lock switches (21:53 log), and
+                        // the window is 5 s — the family gate below
+                        // rejects any stance change, so a stale offset can
+                        // never aim at the wrong height. The held point is
+                        // the MEASURED per-body offset (lean included)
+                        // re-anchored on live feet — never a fixed height:
+                        // past 0.45 s the hold is gated on speed < 0.5 m/s.
+                        // A moving body past 0.45 s ⇒ hold the camera.
                         {
+                            FFMeasSlot *ms8 = sMeasFind(t.address);
                             static uint64_t sHsEnt = 0;
                             static FFVector3 sHsPrev = {0.f, 0.f, 0.f};
                             static CFAbsoluteTime sHsAt = 0;
@@ -1057,12 +1092,12 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                                     sHsPrev = wp; sHsAt = nowT;
                                 }
                             }
-                            float age8 = (float)(nowT - sAmAt);
+                            float age8 = (float)(nowT - ms8->at);
                             BOOL hold8 = (age8 < 0.45f) ||
-                                         (age8 < 2.5f && sHsSpd < 0.5f);
-                            FFVector3 hh8 = { wp.x + sAmOff.x,
-                                              wp.y + sAmOff.y,
-                                              wp.z + sAmOff.z };
+                                         (age8 < 5.0f && sHsSpd < 0.5f);
+                            FFVector3 hh8 = { wp.x + ms8->off.x,
+                                              wp.y + ms8->off.y,
+                                              wp.z + ms8->off.z };
                             float d8 = hh8.y - wp.y;
                             float l8 = sqrtf((hh8.x - wp.x) * (hh8.x - wp.x) +
                                              (hh8.z - wp.z) * (hh8.z - wp.z));
@@ -1072,9 +1107,9 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                                 t.headHeight = d8;
                                 t.headBoneOK = YES;
                                 t.chestPos   = (FFVector3){
-                                    wp.x + sAmOff.x * 0.72f,
-                                    wp.y + sAmOff.y * 0.72f,
-                                    wp.z + sAmOff.z * 0.72f};
+                                    wp.x + ms8->off.x * 0.72f,
+                                    wp.y + ms8->off.y * 0.72f,
+                                    wp.z + ms8->off.z * 0.72f};
                                 sTrkSrc = 8;
                             } else {
                                 t.headPos    = prevHead;
@@ -1122,8 +1157,8 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                         t.headPos    = sHjPrev;
                         t.headBoneOK = NO;
                         sTrkSrc = 0;
-                        sAmHead = sHjPrev;   // keep the cache on the last GOOD point
-                        sAmOff  = sHjPrevOff;   // #248: keep the pair consistent
+                        // #249: keep the cache on the last GOOD point
+                        sMeasStore(t.address, sHjPrevOff, sHjAt);
                         static CFAbsoluteTime sHjLog = 0;
                         if (nowT - sHjLog > 4.0) {
                             sHjLog = nowT;
@@ -1133,7 +1168,9 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                         }
                     } else {
                         sHjPrev = t.headPos; sHjAt = nowT; sHjEnt = t.address;
-                        sHjPrevOff = sAmOff;   // #248
+                        sHjPrevOff = (FFVector3){ t.headPos.x - wp.x,
+                                                  t.headPos.y - wp.y,
+                                                  t.headPos.z - wp.z };
                     }
                 }
             }
