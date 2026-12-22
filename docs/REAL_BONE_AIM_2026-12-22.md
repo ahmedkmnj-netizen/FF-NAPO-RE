@@ -100,3 +100,70 @@ khi push. CI `.github/workflows/build.yml` chạy đúng lệnh đó.
 - `Sources/FFGameReader.h/.mm` — `ffRealBoneFor:head:chest:` + rung #R.
 - `Sources/FFCheat.mm` — rung 0 (src=9) của thang aim.
 - `Makefile` — thêm `FFBoneReal.mm`.
+
+---
+
+# Build 247 (v2) — chẩn đoán từ log máy 20:29–20:30
+
+## Hai lỗi thật trong log
+
+### Lỗi 1 — compose Fl0rk cho BONE bị collapse (junk hình học)
+
+Mọi bone trong log đều ra **cùng một đường chéo dy≈lat**:
+
+```
+headReal: PTL=))) head=(29.51,9.40,62.48) dy=1.05   idx=42
+bone2: dictHead/m38:dy1.05/l1.05  dictChest/m38:dy1.08/l1.09
+       n718[8]LeftAnkle/m38:dy0.89  n718[12]LeftToe/m38:dy1.19
+```
+
+Cổ chân dy=0.89, mũi chân dy=1.19 — **giải phẫu không thể**. Mo=0x38
+đã latch vì band cũ (head lat ≤ 1.25) không phân biệt được "đầu nghiêng"
+và "junk đường chéo". Bản chất: entry compose của native bone Transform
+không trả world pos từng bone — mọi bone dồn về một điểm. **Không re-tune
+compose** — chỉ có validation đa-bone mới chặn được, không thì phải im.
+
+### Lỗi 2 — aim vẫn lao vào điểm tổng hợp `feet+1.60`
+
+```
+aimHead … off=(0.00,1.60,0.00) tgtHeadH=1.60 …
+```
+
+Hitbox PATH D (hbSrc 30–37) = **chiều cao capsule hiệu chuẩn (hằng số
+1.60)**, bị `p.headBoneOK=YES` vô điều kiện (FFGameReader:6641) nên
+qua cửa rung 4 (`t.headBoneOK && fresh`) — đúng triệu chứng "aim vào
+chỗ khác hoàn toàn". Nguồn đầu THẬT trong log là posePos chains
+(`+0x710>+0x104` dx=0.00 dy=1.28–1.34 đứng / 1.10–1.17 ngồi,
+`+0xF18>+0x4C`) — chúng tiếp tục là nguồn aim chính.
+
+## Sửa (build 247)
+
+1. **FFBoneReal v2 — validation sai phân, anchor bắt buộc**:
+   `head−root dy ∈ [0.35,1.95]`, `root dy ∈ [−0.4,0.6]` (root phải ở
+   bàn chân) HOẶC `head−hips dy ∈ [0.15,1.30]`; `|head−chest| ∈
+   [0.08,1.10]`, head ≥ chest−0.15; **head lat ≤ 0.75**, chest/hips
+   lat ≤ 0.8. Junk collapse (mọi bone một điểm) trượt mọi differential
+   ⇒ không mo nào latch được ⇒ module im lặng, thang pose/tracker gánh.
+   Latch chỉ nhận layout qua full validation; cache per-Transform chỉ
+   dùng mo đã latch; chưa latch → NO nhanh (thử latch rate 0.5 s).
+   `FFBoneRealStatus` in mo hex + dy/lat + anchor.
+2. **Tách PATH D khỏi "measured"**: `p.headBoneOK = (hbSrc 10–19)` —
+   chỉ chain đọc thật mới được đánh dấu đo; PATH D vẫn lấp headPos
+   (dot ESP, v61) + stamp headMeasAt (giữ lock reach cho pick gate/dwell)
+   nhưng **không bao giờ lái aim** (cửa rung 4 đã đòi headBoneOK).
+3. **Cửa sổ hold 0.45 s per-target** (`sMeasOkEnt`): trước đây grace là
+   toàn cục — đo target A xong quay sang B (đầu = hằng số PATH D) vẫn
+   qua cửa 0.45 s và aim vào đầu tổng hợp của B. Grace chỉ để sống sót
+   qua source flapping của CÙNG một thân.
+4. **Perf**: rung #R trong refreshHeadFor sample 10 Hz/body (8-slot);
+   rung 0 của aim gọi thẳng full-rate. Compose ~70 reads × 30 Hz ×
+   mọi body là phí vô nghĩa (#243/#245).
+
+## Kỳ vọng log build 247
+
+- `aimHead … src=9 … dy=1.2–1.4` (hoặc rung 5/6 posePos) — **không bao
+  giờ `off=(0.00,1.60,0.00)` trong off=/tgtHeadH của aimHead nữa**.
+- `real:` chỉ hiện khi geometry đa-bone khớp; nếu compose vẫn collapse
+  → im lặng, `FFBoneRealStatus` = "real: not tried"/latch fail nhàng.
+- `aim(245): NO measured head … aim holds` khi cả thang trượt — đúng
+  luật "không lấy được toạ độ thì thôi".

@@ -6173,10 +6173,12 @@ static FFLadderCd *ffLadderCdFor(uint64_t ent) {
     if (!FFBoneRealSolve(p.address, feet, &rh)) return NO;
     // A stale avatar pointer can survive a respawn — the composed head
     // must sit on this body's own column (the solve already band-checks,
-    // re-check against the feet THIS caller is using).
+    // re-check against the feet THIS caller is using). v2: lat tightened
+    // 1.25 → 0.75 (the collapsed junk lives at lat 0.5–1.2; measured
+    // leans in the device log top out at 0.46).
     float dy = rh.head[1] - feet[1];
     float dx = rh.head[0] - feet[0], dz = rh.head[2] - feet[2];
-    if (dy < 0.28f || dy > 2.35f || sqrtf(dx * dx + dz * dz) > 1.25f)
+    if (dy < 0.28f || dy > 2.35f || sqrtf(dx * dx + dz * dz) > 0.75f)
         return NO;
     if (h) { h->x = rh.head[0]; h->y = rh.head[1]; h->z = rh.head[2]; }
     if (c && rh.hasChest) {
@@ -6232,7 +6234,26 @@ static FFLadderCd *ffLadderCdFor(uint64_t ent) {
     // ================================================================
     {
         FFVector3 rh = {0, 0, 0}, rc = {0, 0, 0};
-        if ([self ffRealBoneFor:p head:&rh chest:&rc]) {
+        // v2 perf gate — the differential solve composes up to four
+        // bones (~70 reads); running it for every rostered body at the
+        // 30 Hz refresh rate would add tens of thousands of reads/s
+        // (exactly what the #243/#245 perf work fought). Sample the real
+        // bone at ~10 Hz per body here (8-slot hash); the pose rung
+        // below covers the gap at pointer-read cost, and the AIM's own
+        // rung 0 calls ffRealBoneFor directly at full rate for the
+        // locked target. Unlatched solves are already rate-limited to
+        // 0.5 s inside FFBoneReal.
+        BOOL tryReal = YES;
+        {
+            static uint64_t sRrEnt[8] = {0};
+            static CFAbsoluteTime sRrAt[8] = {0};
+            CFAbsoluteTime tRr = CFAbsoluteTimeGetCurrent();
+            int slot = (int)(p.address & 7);
+            if (sRrEnt[slot] == p.address && (tRr - sRrAt[slot]) < 0.10)
+                tryReal = NO;
+            else { sRrEnt[slot] = p.address; sRrAt[slot] = tRr; }
+        }
+        if (tryReal && [self ffRealBoneFor:p head:&rh chest:&rc]) {
             float dy = rh.y - wp.y;
             p.headPos     = rh;
             p.headHeight  = dy;
@@ -6638,8 +6659,20 @@ static FFLadderCd *ffLadderCdFor(uint64_t ent) {
                 (dx * dx + dz * dz) < 0.90f * 0.90f) {
                 p.headPos    = hb;
                 p.headHeight = dy;
-                p.headBoneOK = YES;
-                p.headMeasAt = CFAbsoluteTimeGetCurrent();   // #230
+                // #247 (2026-12-22 device log) — headBoneOK is reserved
+                // for MEASURED points. PATH D (src 30-37) is the
+                // calibrated capsule HEIGHT (feet+1.60 constant): the aim
+                // steered at exactly that synthetic point
+                // (aimHead off=(0.00,1.60,0.00) src=2, tgtHeadH=1.60)
+                // through the unconditional headBoneOK stamp below, which
+                // satisfied the ladder's rung-4 test. v2: only the PATH A
+                // chain reads (src 10-19 — the same proven chains
+                // ffPosePos watches) mark the head measurable. PATH D
+                // still fills headPos/headBox (ESP dot, v61) and stamps
+                // headMeasAt (the pick gate + dwell keep their lock
+                // reach), but a height constant can never steer the aim.
+                p.headBoneOK = (hbSrc >= 10 && hbSrc <= 19) ? YES : NO;
+                p.headMeasAt = CFAbsoluteTimeGetCurrent();   // #230 (lock reach)
                 p.chestPos   = (FFVector3){ wp.x + dx * 0.72f,
                                             wp.y + dy * 0.72f,
                                             wp.z + dz * 0.72f };

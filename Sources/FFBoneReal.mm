@@ -4,12 +4,43 @@
 #import "FFOffsets.h"
 #include <string.h>
 #include <math.h>
+#include <stdio.h>
 
 // ============================================================
-// FFBoneReal — implementation
+// FFBoneReal — implementation  (v2, 2026-12-22 device-log verdict)
 // ============================================================
+// Build-log autopsy (20:29–20:30 session):
+//
+//   headReal: PTL=))) head=(29.51,9.40,62.48) dy=1.05 … idx=42
+//   bone2: PTL=))) dictHead/m38:dy1.05/l1.05 dictChest/m38:dy1.08/l1.09
+//          n718[8](LeftAnkle)/m38:dy0.89 n718[12](LeftToe)/m38:dy1.19
+//
+// The node→Transform chain is RIGHT (idx 42 = the head slot of the rig,
+// identical across avatars), but the Fl0rk entry compose at every mo
+// COLLAPSES every bone of a body onto one diagonal point (dy≈lat, ankle
+// at 0.89 m, toe at 1.19 m — anatomically impossible). The old bands
+// (head lat ≤ 1.25) could not tell that junk from a leaning head, so it
+// latched and served. v2 therefore never trusts a single bone:
+//
+//   * an ANCHOR is mandatory — bone_Root must sit at the feet
+//     (dy −0.40…0.60) or bone_Hips in its band, AND
+//   * the DIFFERENTIALS must be anatomical:
+//       head−root dy ∈ [0.35, 1.95],  head−hips dy ∈ [0.15, 1.30],
+//       |head−chest| ∈ [0.08, 1.10], head ≥ chest − 0.15
+//   * the head stays on the body column (lat ≤ 0.75; measured leans in
+//     the device log top out at 0.46).
+//
+// The collapsed junk produces head≈chest≈hips≈root, so every differential
+// fails and no layout can latch — the module simply stays silent and the
+// pose-chain/tracker rungs (the only REAL heads in the log) carry the aim.
+// If a layout DOES latch, the geometry proof says it is the real skeleton.
 
 static char sStatus[192] = "real: not tried";
+
+// global matrix-offset latch state (used by the compose helpers below)
+static int sMoLatched_ = 0;
+static int sMoValue = 0;
+static int sFailRun = 0;
 
 static BOOL ffbr_ptr(uint64_t p) {
     return (p > 0x100000000ULL && p < 0x800000000ULL);
@@ -21,25 +52,29 @@ static uint64_t ffbr_r64(uint64_t a) {
     return v;
 }
 
+static float ffbr_lat(const float a[3], const float feet[3]) {
+    float dx = a[0] - feet[0], dz = a[2] - feet[2];
+    return sqrtf(dx * dx + dz * dz);
+}
+
 // ---- role bands (metres above / lateral from the entity's feet) --------
-// A composed point is only accepted as a bone when it lands in the
-// body column. These bands are the oracle that keeps the avatar root
-// (dy ≈ 0), props (dy > 2.6) and neighbouring bodies (lat > 1.25) out.
-// The head floor is 0.28 m: the lowest real head in this build's device
-// logs is a knocked-flat 0.32 m (FFBone.mm #201), while the "returns the
-// avatar root for every bone" failure lands at dy 0.00–0.10.
+// Latitudes tightened in v2: the only measured head lean in the device
+// log is ≤ 0.46 m; the collapsed compose junk lives at lat ≈ 0.5–1.2.
 #define FFBR_HEAD_DY_LO   0.28f
 #define FFBR_HEAD_DY_HI   2.35f
+#define FFBR_HEAD_LAT     0.75f
 #define FFBR_CHEST_DY_LO  0.20f
 #define FFBR_CHEST_DY_HI  1.95f
+#define FFBR_CHEST_LAT    0.80f
 #define FFBR_NECK_DY_LO   0.25f
 #define FFBR_NECK_DY_HI   2.15f
+#define FFBR_NECK_LAT     0.80f
 #define FFBR_HIPS_DY_LO   0.15f
 #define FFBR_HIPS_DY_HI   1.45f
-#define FFBR_ROOT_DY_LO  -0.35f
-#define FFBR_ROOT_DY_HI   0.55f
-#define FFBR_LAT_MAX      1.25f
-#define FFBR_ROOT_LAT_MAX 0.90f
+#define FFBR_HIPS_LAT     0.80f
+#define FFBR_ROOT_DY_LO  -0.40f
+#define FFBR_ROOT_DY_HI   0.60f
+#define FFBR_ROOT_LAT_MAX 0.60f
 
 enum { FFBR_ROLE_HEAD = 0, FFBR_ROLE_CHEST, FFBR_ROLE_NECK,
        FFBR_ROLE_HIPS, FFBR_ROLE_ROOT };
@@ -48,16 +83,16 @@ static BOOL ffbr_band(float dy, float lat, int role) {
     switch (role) {
         case FFBR_ROLE_HEAD:
             return (dy >= FFBR_HEAD_DY_LO && dy <= FFBR_HEAD_DY_HI &&
-                    lat <= FFBR_LAT_MAX);
+                    lat <= FFBR_HEAD_LAT);
         case FFBR_ROLE_CHEST:
             return (dy >= FFBR_CHEST_DY_LO && dy <= FFBR_CHEST_DY_HI &&
-                    lat <= FFBR_LAT_MAX);
+                    lat <= FFBR_CHEST_LAT);
         case FFBR_ROLE_NECK:
             return (dy >= FFBR_NECK_DY_LO && dy <= FFBR_NECK_DY_HI &&
-                    lat <= FFBR_LAT_MAX);
+                    lat <= FFBR_NECK_LAT);
         case FFBR_ROLE_HIPS:
             return (dy >= FFBR_HIPS_DY_LO && dy <= FFBR_HIPS_DY_HI &&
-                    lat <= FFBR_LAT_MAX);
+                    lat <= FFBR_HIPS_LAT);
         case FFBR_ROLE_ROOT:
             return (dy >= FFBR_ROOT_DY_LO && dy <= FFBR_ROOT_DY_HI &&
                     lat <= FFBR_ROOT_LAT_MAX);
@@ -66,8 +101,7 @@ static BOOL ffbr_band(float dy, float lat, int role) {
 }
 
 // ---- the Fl0rk entry compose (identical math to posExtIdx / ----
-// ffBone2Diag — the walk that resolves entity roots on this build).
-// Entry layout (48 B): pos@0x00 (3f), quat@0x10 (4f), scale@0x20 (3f).
+// ffBone2Diag). Entry (48 B): pos@0x00, quat@0x10, scale@0x20.
 static BOOL ffbr_composeAt(uint64_t nat, int mo, float out[3],
                            uint32_t *indexOut) {
     if (!ffbr_ptr(nat) || mo <= 0) return NO;
@@ -133,13 +167,10 @@ static BOOL ffbr_composeAt(uint64_t nat, int mo, float out[3],
     return YES;
 }
 
-// ---- per-Transform compose layout cache --------------------------------
-// Once a (managed Transform → mo) pair produced a validated bone, reuse
-// it: one entry read + the parent walk instead of an 8-offset sweep.
+// ---- per-Transform compose layout cache (latched mo only) --------------
 typedef struct {
-    uint64_t tr;            // managed Transform (key)
+    uint64_t tr;
     uint64_t nat;
-    int      mo;
     uint32_t index;
     CFAbsoluteTime at;
 } FFBRLayout;
@@ -154,196 +185,139 @@ static FFBRLayout *ffbr_layoutFor(uint64_t tr) {
     return NULL;
 }
 
-static FFBRLayout *ffbr_layoutAdd(uint64_t tr, uint64_t nat, int mo,
-                                  uint32_t index) {
-    FFBRLayout *s = ffbr_layoutFor(tr);
-    if (!s) {
-        s = &sLayouts[sLayoutNext % FFBR_LAYOUT_N];
+// Compose one managed Transform at the LATCHED mo (cached nat/index).
+static BOOL ffbr_worldLatched(uint64_t tr, float out[3], uint32_t *indexOut) {
+    if (!ffbr_ptr(tr) || !sMoLatched_) return NO;
+    FFBRLayout *lc = ffbr_layoutFor(tr);
+    CFAbsoluteTime t = CFAbsoluteTimeGetCurrent();
+    if (lc && (t - lc->at) < 30.0) {
+        if (ffbr_composeAt(lc->nat, sMoValue, out, NULL)) {
+            lc->at = t;
+            if (indexOut) *indexOut = lc->index;
+            return YES;
+        }
+    }
+    uint64_t nat = ffbr_r64(tr + OFF_MANAGED_CACHED_PTR);
+    if (!ffbr_ptr(nat)) return NO;
+    uint32_t ix = 0;
+    if (!ffbr_composeAt(nat, sMoValue, out, &ix)) return NO;
+    if (!lc) {
+        lc = &sLayouts[sLayoutNext % FFBR_LAYOUT_N];
         sLayoutNext++;
     }
-    s->tr = tr; s->nat = nat; s->mo = mo; s->index = index;
-    s->at = CFAbsoluteTimeGetCurrent();
-    return s;
+    lc->tr = tr; lc->nat = nat; lc->index = ix; lc->at = t;
+    if (indexOut) *indexOut = ix;
+    return YES;
 }
 
-// ---- the global matrix-offset latch ------------------------------------
-// Same native class for every Transform ⇒ one mo serves all bones. The
-// latch requires a BONE and an ANCHOR (root or chest) to validate at the
-// same mo — a layout that only produces root-height points can never
-// latch (that was the #165/#166 failure).
-static int sMoLatched = 0;
-static int sFailRun = 0;
-static uint32_t sLastIndex = 0;
-static int sLastField = 0;
-
+// ---- the global matrix-offset latch (differential-validated) -----------
+// One mo serves every Transform (same native class). The latch needs a
+// HEAD plus an ANCHOR (root at the feet, or hips in band) whose composed
+// DIFFERENTIALS are anatomical — the collapsed junk (all bones at one
+// point) cannot satisfy head−root ≥ 0.35 / head−hips ≥ 0.15, so it can
+// never latch.
 static const int kMoCand[8] = { 0x28, 0x30, 0x38, 0x40, 0x48, 0x50, 0x58, 0x60 };
 
-// Managed Transform of an ITransformNode (node+0x10) — or the raw
-// Transform itself when the field holds one directly (e.g. the 0x780
-// slot is `Transform`, not ITransformNode).
 static uint64_t ffbr_nodeTr(uint64_t node) {
     if (!ffbr_ptr(node)) return 0;
     uint64_t tr = ffbr_r64(node + OFF_NODE_TRANSFORM);
     if (ffbr_ptr(tr)) return tr;
-    // raw managed Transform passed in directly
     uint64_t nat = ffbr_r64(node + OFF_MANAGED_CACHED_PTR);
-    if (ffbr_ptr(nat)) return node;
+    if (ffbr_ptr(nat)) return node;          // raw managed Transform
     return 0;
 }
 
-static uint64_t ffbr_trNat(uint64_t tr) {
-    uint64_t nat = ffbr_r64(tr + OFF_MANAGED_CACHED_PTR);
-    return ffbr_ptr(nat) ? nat : 0;
-}
+// Differential + anchor validation of one (head, chest, hips, root) set.
+static BOOL ffbr_geomOK(const float head[3], const float chest[3], int hasChest,
+                        const float hips[3], int hasHips,
+                        const float root[3], int hasRoot,
+                        const float feet[3]) {
+    float hdy = head[1] - feet[1];
+    if (!ffbr_band(hdy, ffbr_lat(head, feet), FFBR_ROLE_HEAD)) return NO;
 
-// Compose one managed Transform's world position with a SPECIFIC mo.
-static BOOL ffbr_worldWithMo(uint64_t tr, int mo, float out[3],
-                             uint32_t *indexOut) {
-    uint64_t nat = ffbr_trNat(tr);
-    if (!nat) return NO;
-    return ffbr_composeAt(nat, mo, out, indexOut);
-}
-
-// Compose one managed Transform's world position: latched layout first,
-// then the cached per-transform layout, then a bounded sweep.
-static BOOL ffbr_world(uint64_t tr, int role, const float feet[3],
-                       float out[3], int *moOut, uint32_t *indexOut) {
-    if (!ffbr_ptr(tr)) return NO;
-    FFMemory *mem = [FFMemory shared];
-
-    // 0) in-process fast path (dylib build) — exact, animated.
-    if (FFMgrGetTransformPos(tr, out)) {
-        float dy = out[1] - feet[1];
-        float dx = out[0] - feet[0], dz = out[2] - feet[2];
-        float lat = sqrtf(dx * dx + dz * dz);
-        if (ffbr_band(dy, lat, role)) {
-            if (moOut) *moOut = -1;         // managed call, no native layout
-            if (indexOut) *indexOut = 0;
-            return YES;
-        }
+    // collapse check: the junk compose puts every bone on one point
+    if (hasChest) {
+        float dx = head[0] - chest[0], dy = head[1] - chest[1],
+              dz = head[2] - chest[2];
+        float d = sqrtf(dx * dx + dy * dy + dz * dz);
+        if (d < 0.08f || d > 1.10f) return NO;   // collapsed / absurd split
+        if (dy < -0.15f) return NO;               // head under the chest
     }
 
-    uint64_t nat = ffbr_trNat(tr);
-    if (!nat) return NO;
-
-    // 1) the per-transform cached layout (2 reads + compose).
-    FFBRLayout *lc = ffbr_layoutFor(tr);
-    if (lc && CFAbsoluteTimeGetCurrent() - lc->at < 120.0) {
-        float v[3];
-        uint32_t ix = 0;
-        if (ffbr_composeAt(lc->nat, lc->mo, v, &ix)) {
-            float dy = v[1] - feet[1];
-            float dx = v[0] - feet[0], dz = v[2] - feet[2];
-            if (ffbr_band(dy, sqrtf(dx * dx + dz * dz), role)) {
-                lc->at = CFAbsoluteTimeGetCurrent();
-                if (moOut) *moOut = lc->mo;
-                if (indexOut) *indexOut = ix;
-                memcpy(out, v, sizeof(v));
-                return YES;
-            }
-        }
+    // anchor REQUIRED: root at the feet, or hips in its band
+    int anchored = 0;
+    if (hasRoot) {
+        float rdy = root[1] - feet[1];
+        if (ffbr_band(rdy, ffbr_lat(root, feet), FFBR_ROLE_ROOT) &&
+            (hdy - rdy) >= 0.35f && (hdy - rdy) <= 1.95f)
+            anchored = 1;
     }
-
-    // 2) latched mo first, then the sweep (bounded: 8 offsets).
-    int order[9];
-    int n = 0;
-    if (sMoLatched) order[n++] = sMoLatched;
-    for (int i = 0; i < 8; i++)
-        if (kMoCand[i] != sMoLatched) order[n++] = kMoCand[i];
-
-    for (int i = 0; i < n; i++) {
-        int mo = order[i];
-        float v[3];
-        uint32_t ix = 0;
-        if (!ffbr_composeAt(nat, mo, v, &ix)) continue;
-        float dy = v[1] - feet[1];
-        float dx = v[0] - feet[0], dz = v[2] - feet[2];
-        if (!ffbr_band(dy, sqrtf(dx * dx + dz * dz), role)) continue;
-        ffbr_layoutAdd(tr, nat, mo, ix);
-        if (moOut) *moOut = mo;
-        if (indexOut) *indexOut = ix;
-        memcpy(out, v, sizeof(v));
-        return YES;
+    if (!anchored && hasHips) {
+        float pdy = hips[1] - feet[1];
+        float dx = head[0] - hips[0], dz = head[2] - hips[2];
+        float hlat2 = sqrtf(dx * dx + dz * dz);
+        if (ffbr_band(pdy, ffbr_lat(hips, feet), FFBR_ROLE_HIPS) &&
+            (hdy - pdy) >= 0.15f && (hdy - pdy) <= 1.30f && hlat2 <= 0.90f)
+            anchored = 1;
     }
-    (void)mem;
-    return NO;
+    return anchored ? YES : NO;
 }
 
-// ---- the latch: one bone AND an anchor must agree at the same mo -------
-static BOOL ffbr_latchMo(uint64_t headTr, uint64_t chestTr, uint64_t rootTr,
-                         const float feet[3]) {
+// Try every mo: compose the head + anchors and require the geometry.
+static int ffbr_latchMo(uint64_t headTr, uint64_t chestTr, uint64_t hipsTr,
+                        uint64_t rootTr, const float feet[3]) {
     for (int i = 0; i < 8; i++) {
         int mo = kMoCand[i];
-        float hp[3];
-        uint32_t hix = 0;
-        if (!ffbr_worldWithMo(headTr, mo, hp, &hix)) continue;
-        float hdy = hp[1] - feet[1];
-        float hdx = hp[0] - feet[0], hdz = hp[2] - feet[2];
-        if (!ffbr_band(hdy, sqrtf(hdx * hdx + hdz * hdz), FFBR_ROLE_HEAD))
-            continue;
-        // anchor: root (bone_Root ≈ feet) or chest (mid-body)
-        int anchored = 0;
+        sMoValue = mo;   // ffbr_worldLatched uses sMoValue
+        float hp[3] = {0,0,0}, cp[3] = {0,0,0}, pp[3] = {0,0,0}, rp[3] = {0,0,0};
+        int hasC = 0, hasH = 0, hasR = 0;
+        uint64_t nat = ffbr_r64(headTr + OFF_MANAGED_CACHED_PTR);
+        if (!ffbr_ptr(nat)) continue;
+        if (!ffbr_composeAt(nat, mo, hp, NULL)) continue;
+        if (ffbr_ptr(chestTr)) {
+            uint64_t cn = ffbr_r64(chestTr + OFF_MANAGED_CACHED_PTR);
+            hasC = ffbr_ptr(cn) && ffbr_composeAt(cn, mo, cp, NULL);
+        }
+        if (ffbr_ptr(hipsTr)) {
+            uint64_t hn = ffbr_r64(hipsTr + OFF_MANAGED_CACHED_PTR);
+            hasH = ffbr_ptr(hn) && ffbr_composeAt(hn, mo, pp, NULL);
+        }
         if (ffbr_ptr(rootTr)) {
-            float rp[3];
-            if (ffbr_worldWithMo(rootTr, mo, rp, NULL)) {
-                float rdy = rp[1] - feet[1];
-                float rdx = rp[0] - feet[0], rdz = rp[2] - feet[2];
-                if (ffbr_band(rdy, sqrtf(rdx * rdx + rdz * rdz),
-                              FFBR_ROLE_ROOT))
-                    anchored = 1;
-            }
+            uint64_t rn = ffbr_r64(rootTr + OFF_MANAGED_CACHED_PTR);
+            hasR = ffbr_ptr(rn) && ffbr_composeAt(rn, mo, rp, NULL);
         }
-        if (!anchored && ffbr_ptr(chestTr)) {
-            float cp[3];
-            if (ffbr_worldWithMo(chestTr, mo, cp, NULL)) {
-                float cdy = cp[1] - feet[1];
-                float cdx = cp[0] - feet[0], cdz = cp[2] - feet[2];
-                if (ffbr_band(cdy, sqrtf(cdx * cdx + cdz * cdz),
-                              FFBR_ROLE_CHEST))
-                    anchored = 1;
-            }
-        }
-        if (!anchored) continue;
-        sMoLatched = mo;
+        if (!ffbr_geomOK(hp, cp, hasC, pp, hasH, rp, hasR, feet)) continue;
+        sMoLatched_ = 1;
         sFailRun = 0;
         snprintf(sStatus, sizeof(sStatus),
-                 "real: mo=0x%X idx=%u latch=%s", mo, (unsigned)hix,
-                 ffbr_ptr(rootTr) ? "root+head" : "chest+head");
+                 "real: mo=0x%X latch OK (root=%d hips=%d chest=%d) hdy=%.2f",
+                 mo, hasR, hasH, hasC, (double)(hp[1] - feet[1]));
         return YES;
     }
+    sMoValue = 0;
     return NO;
 }
 
 // ---- field table (BoneOffsets.md 2026-12-22, symbol-verified) ----------
-typedef struct { uint64_t off; int role; } FFBRField;
-
-static uint64_t ffbr_fieldNode(uint64_t player, uint64_t off, int role) {
-    uint64_t node = ffbr_r64(player + off);
-    if (!ffbr_ptr(node)) return 0;
-    (void)role;
-    return node;
-}
-
 BOOL FFBoneRealSolve(uint64_t player, const float feet[3],
                      FFBoneRealHit *out) {
     if (!out || !ffbr_ptr(player) || !feet) return NO;
     memset(out, 0, sizeof(*out));
 
-    // ---- resolve the named nodes straight off Player -------------------
-    uint64_t headA  = ffbr_fieldNode(player, OFF_PLAYER_HEADNODE_GETTER, FFBR_ROLE_HEAD);
-    uint64_t headB  = ffbr_fieldNode(player, OFF_PLAYER_HEADNODE_GETHEADTF, FFBR_ROLE_HEAD);
-    uint64_t chestN = ffbr_fieldNode(player, OFF_PLAYER_CHESTNODE_GETTER, FFBR_ROLE_CHEST);
-    uint64_t neckN  = ffbr_fieldNode(player, OFF_PLAYER_NECKNODE_GETTER, FFBR_ROLE_NECK);
-    uint64_t hipsN  = ffbr_fieldNode(player, OFF_PLAYER_HIPSNODE_GETTER, FFBR_ROLE_HIPS);
-    uint64_t rootN  = ffbr_fieldNode(player, OFF_PLAYER_ROOTNODE_ROOTTF, FFBR_ROLE_ROOT);
+    uint64_t headA  = ffbr_r64(player + OFF_PLAYER_HEADNODE_GETTER);
+    uint64_t headB  = ffbr_r64(player + OFF_PLAYER_HEADNODE_GETHEADTF);
+    uint64_t chestN = ffbr_r64(player + OFF_PLAYER_CHESTNODE_GETTER);
+    uint64_t neckN  = ffbr_r64(player + OFF_PLAYER_NECKNODE_GETTER);
+    uint64_t hipsN  = ffbr_r64(player + OFF_PLAYER_HIPSNODE_GETTER);
+    uint64_t rootN  = ffbr_r64(player + OFF_PLAYER_ROOTNODE_ROOTTF);
     if (!ffbr_ptr(rootN))
-        rootN = ffbr_fieldNode(player, OFF_PLAYER_ROOTNODE_BONEROOT, FFBR_ROLE_ROOT);
+        rootN = ffbr_r64(player + OFF_PLAYER_ROOTNODE_BONEROOT);
 
     uint64_t headTr = 0, chestTr = 0, neckTr = 0, hipsTr = 0, rootTr = 0;
     int headField = 0;
     if (ffbr_ptr(headA)) {
         headTr = ffbr_nodeTr(headA);
-        if (ffbr_ptr(headTr)) { headField = OFF_PLAYER_HEADNODE_GETTER; }
+        if (ffbr_ptr(headTr)) headField = OFF_PLAYER_HEADNODE_GETTER;
     }
     if (!ffbr_ptr(headTr) && ffbr_ptr(headB)) {
         headTr = ffbr_nodeTr(headB);
@@ -362,68 +336,74 @@ BOOL FFBoneRealSolve(uint64_t player, const float feet[3],
         return NO;
     }
 
-    // ---- latch the native layout once (bone + anchor must agree) -------
-    if (!sMoLatched) {
+    // ---- latch the layout (rate-limited while unresolved) --------------
+    if (!sMoLatched_) {
         static CFAbsoluteTime sLatchAt = 0;
         CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-        if (now - sLatchAt > 0.50) {       // bounded while unresolved
+        if (now - sLatchAt > 0.50) {
             sLatchAt = now;
-            ffbr_latchMo(headTr, chestTr, rootTr, feet);
+            ffbr_latchMo(headTr, chestTr, hipsTr, rootTr, feet);
         }
-        if (!sMoLatched) {
-            // No layout yet: fall through anyway — ffbr_world sweeps and
-            // will latch per-transform on the first validated hit.
+        if (!sMoLatched_) {
+            // No differentially-validated layout ⇒ stay silent. The pose
+            // chain / tracker rungs carry the aim; junk can never leak.
+            return NO;
         }
     }
 
-    // ---- compose the bones --------------------------------------------
-    int mo = 0; uint32_t ix = 0;
-    float v[3];
-    if (ffbr_world(headTr, FFBR_ROLE_HEAD, feet, v, &mo, &ix)) {
-        out->head[0] = v[0]; out->head[1] = v[1]; out->head[2] = v[2];
+    // ---- compose head + anchors at the latched mo ----------------------
+    float hp[3] = {0,0,0}, cp[3] = {0,0,0}, pp[3] = {0,0,0}, rp[3] = {0,0,0};
+    uint32_t hix = 0;
+    if (!ffbr_worldLatched(headTr, hp, &hix)) goto miss;
+    {
+        int hasC = ffbr_ptr(chestTr) && ffbr_worldLatched(chestTr, cp, NULL);
+        int hasH = ffbr_ptr(hipsTr) && ffbr_worldLatched(hipsTr, pp, NULL);
+        int hasR = ffbr_ptr(rootTr) && ffbr_worldLatched(rootTr, rp, NULL);
+        if (!ffbr_geomOK(hp, cp, hasC, pp, hasH, rp, hasR, feet)) goto miss;
+
+        out->head[0] = hp[0]; out->head[1] = hp[1]; out->head[2] = hp[2];
         out->hasHead = 1;
         out->headNode = headA;
         out->headTr = headTr;
         out->headField = headField;
-        out->mo = mo;
-        out->index = ix;
-        sLastIndex = ix;
-        sLastField = headField;
+        out->mo = sMoValue;
+        out->index = hix;
+        if (hasC) {
+            memcpy(out->chest, cp, sizeof(cp));
+            out->hasChest = 1;
+            out->chestNode = chestN;
+            out->chestTr = chestTr;
+        }
+        if (hasH) {
+            memcpy(out->hips, pp, sizeof(pp));
+            out->hasHips = 1;
+        }
+        if (hasR) memcpy(out->root, rp, sizeof(rp));
+        if (ffbr_ptr(neckTr)) {
+            float np[3];
+            if (ffbr_worldLatched(neckTr, np, NULL) &&
+                ffbr_band(np[1] - feet[1], ffbr_lat(np, feet), FFBR_ROLE_NECK)) {
+                memcpy(out->neck, np, sizeof(np));
+                out->hasNeck = 1;
+            }
+        }
         sFailRun = 0;
         snprintf(sStatus, sizeof(sStatus),
-                 "real: head src=0x%X mo=%s idx=%u dy=%.2f",
-                 (unsigned)headField,
-                 mo < 0 ? "managed" : "latched", (unsigned)ix,
-                 (double)(v[1] - feet[1]));
-    } else {
-        // A layout that produced nothing for the head is suspect —
-        // drop it after a run of failures so the sweep can re-latch.
-        if (++sFailRun > 60) {
-            sMoLatched = 0;
-            sFailRun = 0;
-            memset(sLayouts, 0, sizeof(sLayouts));
-            snprintf(sStatus, sizeof(sStatus), "real: layout reset (60 misses)");
-        }
+                 "real: head src=0x%X mo=0x%X idx=%u dy=%.2f lat=%.2f",
+                 (unsigned)headField, sMoValue, (unsigned)hix,
+                 (double)(hp[1] - feet[1]), (double)ffbr_lat(hp, feet));
+        return YES;
     }
 
-    if (ffbr_ptr(chestTr) &&
-        ffbr_world(chestTr, FFBR_ROLE_CHEST, feet, v, NULL, NULL)) {
-        out->chest[0] = v[0]; out->chest[1] = v[1]; out->chest[2] = v[2];
-        out->hasChest = 1;
-        out->chestNode = chestN;
-        out->chestTr = chestTr;
+miss:
+    if (++sFailRun > 60) {
+        sMoLatched_ = 0;
+        sMoValue = 0;
+        sFailRun = 0;
+        memset(sLayouts, 0, sizeof(sLayouts));
+        snprintf(sStatus, sizeof(sStatus), "real: layout reset (60 geometry fails)");
     }
-    if (ffbr_ptr(neckTr) &&
-        ffbr_world(neckTr, FFBR_ROLE_NECK, feet, v, NULL, NULL)) {
-        out->neck[0] = v[0]; out->neck[1] = v[1]; out->neck[2] = v[2];
-        out->hasNeck = 1;
-    }
-    if (ffbr_ptr(hipsTr) &&
-        ffbr_world(hipsTr, FFBR_ROLE_HIPS, feet, v, NULL, NULL)) {
-        out->hips[0] = v[0]; out->hips[1] = v[1]; out->hips[2] = v[2];
-        out->hasHips = 1;
-    }
-    return out->hasHead;
+    return NO;
 }
 
 BOOL FFBoneRealHead(uint64_t player, const float feet[3], float headOut[3],

@@ -1176,14 +1176,22 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
         // ============================================================
         {
             static CFAbsoluteTime sMeasOkAt = 0;
-            // sTrkSrc > 0 = a fresh measurement THIS tick (1/2/5/6) or
+            // #247 — the 0.45 s grace is PER TARGET. It used to be a
+            // single global clock: after measuring target A, locking B
+            // (whose point was the PATH-D constant) still passed this
+            // gate for 0.45 s and steered at B's synthetic head
+            // (tgtHeadH=1.60 lines in the 20:29 log). The grace exists
+            // to ride out SOURCE flapping on one body — never to aim at
+            // a new body without a measurement of that body.
+            static uint64_t sMeasOkEnt = 0;
+            // sTrkSrc > 0 = a fresh measurement THIS tick (1/2/5/6/9) or
             // the 0.45 s hold of the aim's own last measurement (8).
             // best.headMeasAt is deliberately NOT consulted here:
             // refreshFrame can leave a fresh stamp next to a
             // table-rewritten headPos (its else-branch does not stamp,
             // but a later failure does not clear an earlier stamp).
-            if (sTrkSrc > 0) sMeasOkAt = nowT;
-            if (nowT - sMeasOkAt > 0.45) {
+            if (sTrkSrc > 0) { sMeasOkAt = nowT; sMeasOkEnt = best.address; }
+            if (nowT - sMeasOkAt > 0.45 || sMeasOkEnt != best.address) {
                 static CFAbsoluteTime sNoMLog = 0;
                 if (nowT - sNoMLog > 1.5) {
                     sNoMLog = nowT;
