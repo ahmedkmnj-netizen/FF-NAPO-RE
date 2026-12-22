@@ -353,9 +353,12 @@ CGPoint FFESPProject(FFGameReader *reader, FFVector3 w, CGFloat VW, CGFloat VH);
                 BOOL got = locked
                     ? [reader ffAimLockHead:&lh ageS:&age]
                     : [reader ffLastHeadFor:p.address head:&lh ageS:&age];
-                if (got && age < 5.0f) {
+                if (got && age < 15.0f) {   // #252: mirror rung 8's window
                     float hOff = lh.y - p.worldPos.y;   // measured, this body
-                    if (hOff > 0.25f && hOff < 2.10f) {
+                    float ldx = lh.x - p.worldPos.x, ldz = lh.z - p.worldPos.z;
+                    float lLat = sqrtf(ldx * ldx + ldz * ldz);
+                    float lMax = (age < 3.0f) ? 0.75f : 0.60f;   // mover gate
+                    if (hOff > 0.25f && hOff < 2.10f && lLat < lMax) {
                         have = YES; hPt = lh;
                         meas = (age < 2.5f);   // solid fresh / hollow stale
                     }

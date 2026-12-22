@@ -341,6 +341,12 @@ static FFMeasSlot sMeasCache[FFMEAS_SLOTS];
 // #251 — rung-8 hold diagnostics: WHY the measured coordinate was
 // refused (age/column/dy) or whether there was none at all.
 static int sRjNone8 = 0, sRjAge8 = 0, sRjCol8 = 0, sRjDy8 = 0;
+// #252 — TORN PIVOT: the camera position moved > 5 m in one tick
+// (teleport / spectate switch / read tear). The solve must not WRITE
+// from a pivot in transition — 03:47:29 device log: a 43 m `cam moved`
+// produced viewErr=155° / dView=182°, a quat pointing nowhere. The
+// flag is set in the eye guard and consumed at the write gate.
+static BOOL sPivotTorn = NO;
 
 static void sMeasStore(uint64_t ent, FFVector3 head, FFVector3 feet,
                        CFAbsoluteTime at) {
@@ -1112,9 +1118,22 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                             // rejected real crouch/prone heads dy
                             // 0.77–1.10 while the pose byte lagged —
                             // exactly "ko aim được vào head thật").
-                            if (has8 && age8 < 5.0f &&
+                            // #252 — window 5 → 15 s: the 03:47 log's
+                            // hold counter was 100 % `age` (283/283) —
+                            // the pump measures bodies in bursts (some
+                            // wrapper chains answer for seconds, others
+                            // go quiet 10 s+), and the 5 s window threw
+                            // away still-valid coordinates of STANDING
+                            // targets. The column test is the mover
+                            // detector: a body that walked drops its own
+                            // old coordinate (|lat| grows past the gate),
+                            // a still body keeps it. The stale tier
+                            // (age ≥ 3 s) tightens the column to 0.60 m —
+                            // a point that old must sit right on the body.
+                            if (has8 && age8 < 15.0f &&
                                 d8 > 0.28f && d8 < 2.35f &&
-                                l8 < 0.75f) {
+                                (age8 < 3.0f ? (l8 < 0.75f)
+                                             : (l8 < 0.60f))) {
                                 t.headPos    = hh8;
                                 t.headHeight = d8;
                                 t.headBoneOK = YES;
@@ -1124,10 +1143,10 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                                     wp.z + (hh8.z - wp.z) * 0.72f};
                                 sTrkSrc = 8;
                             } else {
-                                if (!has8)            sRjNone8++;
-                                else if (age8 >= 5.0f) sRjAge8++;
+                                if (!has8)             sRjNone8++;
+                                else if (age8 >= 15.0f) sRjAge8++;
                                 else if (d8 < 0.28f || d8 > 2.35f) sRjDy8++;
-                                else                   sRjCol8++;
+                                else                    sRjCol8++;
                                 t.headPos    = prevHead;
                                 t.chestPos   = prevChest;
                                 t.headBoneOK = prevOK;
@@ -1881,6 +1900,22 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                 sEyeAt = nowT;
                 sEyeSeen = YES;
             }
+            // #252 — TORN-PIVOT FLAG for the write gate below: a
+            // tick-to-tick pivot move > 5 m (an ACCEPTED teleport like
+            // 03:47:29's 43 m `cam moved`, or the rejected-jump keep
+            // above) means the solve is aiming from a camera that is no
+            // longer there. Walking/vehicles never move the pivot 5 m in
+            // one 60 Hz tick (300 m/s) — only teleports and torn reads do.
+            {
+                static FFVector3 sPivotPrev = {0.f, 0.f, 0.f};
+                static BOOL sPivotInit = NO;
+                float ppx = aimSrc.x - sPivotPrev.x;
+                float ppy = aimSrc.y - sPivotPrev.y;
+                float ppz = aimSrc.z - sPivotPrev.z;
+                sPivotTorn = sPivotInit &&
+                    (ppx * ppx + ppy * ppy + ppz * ppz) > 25.f;
+                sPivotPrev = aimSrc; sPivotInit = YES;
+            }
         }
         // ============================================================
         // #213 — THE PIVOT MUST BE THE CAMERA, NOT A BODY.
@@ -2363,6 +2398,22 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
             errPx >= 0.f && errPx < 2.5f) {
             float slx = sLeadLastA[0], sly = sLeadLastA[1], slz = sLeadLastA[2];
             if (sqrtf(slx * slx + sly * sly + slz * slz) < 0.5f) canSkip = YES;
+        }
+        // #252 — TORN PIVOT HOLD: the camera moved > 5 m this tick.
+        // Writing from a pivot in transition steers the crosshair at a
+        // direction computed from where the camera USED to be (03:47:29:
+        // viewErr=155° right after a 43 m camera teleport) — exactly the
+        // "aim vào chỗ khác" the user bans. Hold the write one tick; the
+        // loop re-engages on the first stable frame.
+        if (sPivotTorn) {
+            canSkip = YES;
+            static CFAbsoluteTime sPTLog = 0;
+            if (nowT - sPTLog > 2.0) {
+                sPTLog = nowT;
+                void (^hpt)(NSString *) = reader.logHandler;
+                if (hpt) hpt(@"aim(252): steer held — camera pivot jumped >5m "
+                             @"(torn read / teleport), no write from a stale pivot");
+            }
         }
         if (!canSkip) {
             if (![mem write:aimAddr from:q size:16]) {

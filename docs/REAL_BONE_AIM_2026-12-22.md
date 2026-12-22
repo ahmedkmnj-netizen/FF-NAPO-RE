@@ -323,3 +323,33 @@ knocked 0.65 / dead 0.35 alpha), dot vàng giữ nguyên, HP bar giữ màu.
 
 An toàn không đổi: không toạ độ đo ⇒ giữ nguyên tâm (không fallback cao
 cố định); aimT = toạ độ đầu (không lead, không re-anchor).
+
+---
+
+## Build 252 — cửa sổ toạ độ 15s + cột 2 tầng, giữ bút khi camera rách
+
+Log 03:47 (build 251) xác nhận **perf hết lag**: `up=0.7–9.7ms reads=50–58k/s`
+(từ 40–50ms/250k). Bộ đếm hold mới chỉ mặt duy nhất một lý do:
+**`hold[none/age/col/dy]=0/283/0/0`** — toạ độ đo luôn tồn tại nhưng luôn
+CŨ quá 5s khi thang aim cần. Đo theo BURST: có thân `posePos HIT` dày
+(Tougn1M1), có thân 10–15s không có read nào (ᴋᴇɴꜱᴀᴛᴏʀᴜ: cả 5 chain
+lat 20–56m rác). Khi đo rơi vào → cả pipeline chạy đúng ngay
+(03:47:17 & 03:47:29 lock `hSrc=track`, err 8–11° → hội tụ).
+
+**Thay đổi (252):**
+
+1. **Rung 8: tuổi 5 → 15 s**, kiểm tra cột 2 tầng: <3s thì |lat|<0.75,
+   ≥3s thì |lat|<0.60 (toạ độ cũ phải NGUYÊN trên thân — thân di chuyển
+   thì tự rớt khỏi cột → giữ tâm đúng luật cấm). Thân đứng yên 15s đo
+   một lần vẫn aim được liên tục; thân chạy vẫn tự giữ.
+2. **Dot cùng chuẩn** (15s + cột 2 tầng): đặc <2.5s, rỗng 2.5–15s,
+   không có thì không vẽ.
+3. **GIỮ BƯT KHI CAMERA RÁCH (an toàn — cấm "aim vào chỗ khác"):**
+   log 03:47:29 camera teleport 43m mà solve vẫn viết quat từ pivot cũ
+   (`viewErr=155° dView=182°`). Guard mới: pivot nhảy >5m trong 1 tick
+   ⇒ KHÔNG viết gì tick đó (`aim(252): steer held — camera pivot jumped`),
+   tự chạy lại khi camera ổn định.
+
+Kỳ vọng log sau: `hold[age]` giảm mạnh (thay bằng serve hoặc `col` với
+địch chạy), hết các đoạn aim xoay ngược 155°, `steer held` chỉ xuất hiện
+đúng lúc camera nhảy.
