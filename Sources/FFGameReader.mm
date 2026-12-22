@@ -6280,12 +6280,17 @@ static FFLadderCd *ffLadderCdFor(uint64_t ent) {
             }
             // Teach the stance table (family-gated, like the pose rung):
             // this is a TRUE measurement of this pose's head height.
+            // #248 — hard anatomy bounds: the 20:56 log shows the learned
+            // standing height drifted to 1.75 (and a dy=1.90 chain read
+            // tried to push it further) because the family gate follows
+            // its own drift. Real heads live in 0.30–1.90; junk beyond.
             {
                 int lp2 = (p.pose >= 0) ? p.pose
                                         : (p.knocked ? POSE_KNOCKDOWN
                                                      : POSE_STANDING);
                 float eH2 = FFBoneHeadHeightForPose(lp2);
-                if (eH2 <= 0.2f || fabsf(dy - eH2) <= 0.30f)
+                if ((eH2 <= 0.2f || fabsf(dy - eH2) <= 0.30f) &&
+                    dy > 0.30f && dy < 1.90f)
                     FFBoneLearnHeadHeight(p.pose, dy);
             }
             [self ffHeadObserve:p.address head:rh feet:wp pose:p.pose];
@@ -6333,7 +6338,9 @@ static FFLadderCd *ffLadderCdFor(uint64_t ent) {
                                         : (p.knocked ? POSE_KNOCKDOWN
                                                      : POSE_STANDING);
                 float eH2 = FFBoneHeadHeightForPose(lp2);
-                if (eH2 <= 0.2f || fabsf(dy - eH2) <= 0.30f)
+                // #248 — hard anatomy bounds (see the #R rung).
+                if ((eH2 <= 0.2f || fabsf(dy - eH2) <= 0.30f) &&
+                    dy > 0.30f && dy < 1.90f)
                     FFBoneLearnHeadHeight(p.pose, dy);
             }
             // #220 — and feed the TRACKER LATCH with the same-tick pair:

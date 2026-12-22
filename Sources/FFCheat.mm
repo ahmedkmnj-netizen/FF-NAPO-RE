@@ -341,6 +341,10 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
         static FFVector3 sAmHead = {0.f, 0.f, 0.f};
         static CFAbsoluteTime sAmAt = 0;
         static uint64_t sAmEnt = 0;
+        // #248 — the MEASURED head-minus-feet offset of that same
+        // measurement. The hold rung re-anchors it onto the live feet so
+        // a held point follows the body instead of lagging behind it.
+        static FFVector3 sAmOff = {0.f, 0.f, 0.f};
         static int sVpMoved = 0, sVpStill = 0, sVpTurnN = 0;
         static float sVpTurnSum = 0.f;
         // #209 — closed-loop VIEW gain: how much of the commanded quaternion
@@ -892,6 +896,8 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                         sTrkSrc = 9;
                         t.headMeasAt = nowT;
                         sAmHead = rbh; sAmAt = nowT; sAmEnt = t.address;
+                        sAmOff = (FFVector3){ rbh.x - wp.x, rbh.y - wp.y,
+                                              rbh.z - wp.z };
                         sPrimeAddr = t.address;
                     } else if ([reader ffHeadTrackTick:t outHead:&th outVel:&tv outLagS:&tlag]) {
                         t.headPos    = th;
@@ -907,6 +913,8 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                         sTrkSrc = 1;
                         t.headMeasAt = nowT;   // #230
                         sAmHead = th; sAmAt = nowT; sAmEnt = t.address;
+                        sAmOff = (FFVector3){ th.x - wp.x, th.y - wp.y,
+                                              th.z - wp.z };
                         sPrimeAddr = t.address;
                     } else if ([reader ffPosePos:t.address feet:wp
                                               out:&chainHead] &&
@@ -940,6 +948,9 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                         sTrkSrc = 5;
                         t.headMeasAt = nowT;   // #230
                         sAmHead = chainHead; sAmAt = nowT; sAmEnt = t.address;
+                        sAmOff = (FFVector3){ chainHead.x - wp.x,
+                                              chainHead.y - wp.y,
+                                              chainHead.z - wp.z };
                     } else if ([reader ffPoseHeadLoose:t.address feet:wp
                                                     out:&looseHead lat:&looseLat] &&
                                // #223 — the phantom family: a loose dy of
@@ -986,6 +997,9 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                         t.chestPos   = (FFVector3){wp.x, wp.y + dyL * 0.72f, wp.z};
                         sTrkSrc = 6;
                         sAmHead = looseHead; sAmAt = nowT; sAmEnt = t.address;
+                        sAmOff = (FFVector3){ looseHead.x - wp.x,
+                                              looseHead.y - wp.y,
+                                              looseHead.z - wp.z };
                     } else if ([reader refreshHeadFor:t] && t.headBoneOK &&
                                // #230 — FRESHNESS: a TRUE rung must have
                                // stamped headMeasAt DURING this call.
@@ -1004,21 +1018,71 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                         // ============================================================
                         sTrkSrc = 2;
                         sAmHead = t.headPos; sAmAt = nowT; sAmEnt = t.address;
-                    } else if (sAmEnt == t.address && (nowT - sAmAt) < 0.45) {
-                        // #230 — HELD: no rung answered this tick, but the
-                        // aim's OWN measured point is younger than 0.45 s.
-                        // Hold THAT point — never the table that
-                        // refreshFrame may have just written into
-                        // headPos. This is what turns source flapping
-                        // into a steady hold instead of a twitch.
-                        t.headPos    = sAmHead;
-                        t.headHeight = sAmHead.y - wp.y;
-                        t.headBoneOK = YES;
-                        t.chestPos   = (FFVector3){
-                            wp.x + (sAmHead.x - wp.x) * 0.72f,
-                            wp.y + (sAmHead.y - wp.y) * 0.72f,
-                            wp.z + (sAmHead.z - wp.z) * 0.72f};
-                        sTrkSrc = 8;
+                        sAmOff = (FFVector3){ t.headPos.x - wp.x,
+                                              t.headPos.y - wp.y,
+                                              t.headPos.z - wp.z };
+                    } else if (sAmEnt == t.address && (nowT - sAmAt) < 2.5) {
+                        // #230 — HELD: no rung answered this tick.
+                        // #248 — HOLD THE MEASURED OFFSET, re-anchored on
+                        // the live feet, and extend the window to 2.5 s
+                        // while the body is STANDING STILL. The 20:56 log
+                        // shows the aim holding on motionless targets
+                        // (spd=0.0 m/s) whose head had been measured one
+                        // second earlier — the chains drop for stretches
+                        // and the tracker declines stale samples, so the
+                        // camera sat still ("aim chả làm gì") even though
+                        // the measurement was still exact (the body never
+                        // moved). The held point is the MEASURED per-body
+                        // offset (lean included) re-anchored on live feet
+                        // — never a fixed height: past 0.45 s the hold is
+                        // gated on speed < 0.5 m/s, re-validated on the
+                        // body's own column (dy 0.28–2.35, lat < 0.75) and
+                        // in the pose family. A moving body past 0.45 s
+                        // ⇒ hold the camera (nothing written).
+                        {
+                            static uint64_t sHsEnt = 0;
+                            static FFVector3 sHsPrev = {0.f, 0.f, 0.f};
+                            static CFAbsoluteTime sHsAt = 0;
+                            static float sHsSpd = 0.f;
+                            if (sHsEnt != t.address) {
+                                sHsEnt = t.address; sHsPrev = wp;
+                                sHsAt = nowT; sHsSpd = 0.f;
+                            } else {
+                                float dtHs = (float)(nowT - sHsAt);
+                                if (dtHs > 0.15f) {
+                                    float sdx = wp.x - sHsPrev.x;
+                                    float sdz = wp.z - sHsPrev.z;
+                                    sHsSpd = sqrtf(sdx * sdx + sdz * sdz)
+                                           / dtHs;
+                                    sHsPrev = wp; sHsAt = nowT;
+                                }
+                            }
+                            float age8 = (float)(nowT - sAmAt);
+                            BOOL hold8 = (age8 < 0.45f) ||
+                                         (age8 < 2.5f && sHsSpd < 0.5f);
+                            FFVector3 hh8 = { wp.x + sAmOff.x,
+                                              wp.y + sAmOff.y,
+                                              wp.z + sAmOff.z };
+                            float d8 = hh8.y - wp.y;
+                            float l8 = sqrtf((hh8.x - wp.x) * (hh8.x - wp.x) +
+                                             (hh8.z - wp.z) * (hh8.z - wp.z));
+                            if (hold8 && d8 > 0.28f && d8 < 2.35f &&
+                                l8 < 0.75f && FFHeadHeightInFamily(d8, t)) {
+                                t.headPos    = hh8;
+                                t.headHeight = d8;
+                                t.headBoneOK = YES;
+                                t.chestPos   = (FFVector3){
+                                    wp.x + sAmOff.x * 0.72f,
+                                    wp.y + sAmOff.y * 0.72f,
+                                    wp.z + sAmOff.z * 0.72f};
+                                sTrkSrc = 8;
+                            } else {
+                                t.headPos    = prevHead;
+                                t.chestPos   = prevChest;
+                                t.headBoneOK = prevOK;
+                                sTrkSrc = 0;
+                            }
+                        }
                     } else {
                         // ============================================================
                         // #230 — NO MEASURED HEAD: NO AIM. The stance
@@ -1043,6 +1107,7 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                 // ============================================================
                 static uint64_t sHjEnt = 0;
                 static FFVector3 sHjPrev = {0.f, 0.f, 0.f};
+                static FFVector3 sHjPrevOff = {0.f, 0.f, 0.f};   // #248
                 static CFAbsoluteTime sHjAt = 0;
                 if (sTrkSrc > 0) {
                     BOOL hjJump = NO;
@@ -1058,6 +1123,7 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                         t.headBoneOK = NO;
                         sTrkSrc = 0;
                         sAmHead = sHjPrev;   // keep the cache on the last GOOD point
+                        sAmOff  = sHjPrevOff;   // #248: keep the pair consistent
                         static CFAbsoluteTime sHjLog = 0;
                         if (nowT - sHjLog > 4.0) {
                             sHjLog = nowT;
@@ -1067,6 +1133,7 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
                         }
                     } else {
                         sHjPrev = t.headPos; sHjAt = nowT; sHjEnt = t.address;
+                        sHjPrevOff = sAmOff;   // #248
                     }
                 }
             }
@@ -1175,23 +1242,17 @@ static BOOL FFHeadHeightInFamily(float dy, FFPlayer *p) {
         // an aim twitch.
         // ============================================================
         {
-            static CFAbsoluteTime sMeasOkAt = 0;
-            // #247 — the 0.45 s grace is PER TARGET. It used to be a
-            // single global clock: after measuring target A, locking B
-            // (whose point was the PATH-D constant) still passed this
-            // gate for 0.45 s and steered at B's synthetic head
-            // (tgtHeadH=1.60 lines in the 20:29 log). The grace exists
-            // to ride out SOURCE flapping on one body — never to aim at
-            // a new body without a measurement of that body.
-            static uint64_t sMeasOkEnt = 0;
-            // sTrkSrc > 0 = a fresh measurement THIS tick (1/2/5/6/9) or
-            // the 0.45 s hold of the aim's own last measurement (8).
-            // best.headMeasAt is deliberately NOT consulted here:
-            // refreshFrame can leave a fresh stamp next to a
-            // table-rewritten headPos (its else-branch does not stamp,
-            // but a later failure does not clear an earlier stamp).
-            if (sTrkSrc > 0) { sMeasOkAt = nowT; sMeasOkEnt = best.address; }
-            if (nowT - sMeasOkAt > 0.45 || sMeasOkEnt != best.address) {
+            // #248 — MEASURED-OR-HOLD, airtight. The old 0.45 s grace let
+            // a FAILED ladder keep steering for up to 0.45 s at whatever
+            // headPos held — and after a total failure that is the stance
+            // TABLE point refreshFrame's entry write leaves behind
+            // (20:56:17: aimT=feet+1.34 with hSrc=none). Rung 8 now
+            // converts every gap into a re-anchored MEASURED point (0.45 s
+            // any speed / 2.5 s still body), so sTrkSrc > 0 is exactly
+            // "this tick carries a measured point" — and NOTHING else may
+            // steer. sTrkSrc == 0 ⇒ hold the camera, always. This is the
+            // user's rule in one line: đo được thì aim, không thì thôi.
+            if (sTrkSrc == 0) {
                 static CFAbsoluteTime sNoMLog = 0;
                 if (nowT - sNoMLog > 1.5) {
                     sNoMLog = nowT;

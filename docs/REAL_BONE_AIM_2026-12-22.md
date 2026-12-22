@@ -167,3 +167,57 @@ chỗ khác hoàn toàn". Nguồn đầu THẬT trong log là posePos chains
   → im lặng, `FFBoneRealStatus` = "real: not tried"/latch fail nhàng.
 - `aim(245): NO measured head … aim holds` khi cả thang trượt — đúng
   luật "không lấy được toạ độ thì thôi".
+
+---
+
+# Build 248 — chẩn đoán log 20:56–20:57 và vá
+
+## 247 đã hoạt động đúng
+
+- Không còn `tgtHeadH=1.60` / `off=(0.00,1.60,0.00)` — PATH D không lái
+  aim nữa; `headBox HIT src=30` chỉ còn là dot ESP (đúng v61).
+- FFBoneReal v2 im lặng hoàn toàn trước junk (không một dòng `headReal:`
+  — differential chặn đúng); bone2/bone3 xác nhận collapse vẫn còn
+  (`chu1vs4`: mọi bone dy0.19/l0.73–1.15).
+- Khi có đo thật aim bám đúng đầu: `hSrc=track/pose`, off dy bám stance
+  (1.28–1.34 đứng / 0.76–1.08 DOWN), err 3–9°, wrote=1.
+
+## Ba lý thuyết compose cho bone native ĐỀU CHẾT (không đào tiếp)
+
+1. Fl0rk entry compose (mo × index): collapse — mọi bone một điểm
+   đường chéo dy≈lat (log 20:29 + 20:56: xác nhận lần 2/3).
+2. Parent-chain local TRS (pos=0xD0 rot=0xE0 scale=0xEC parent=0x90):
+   FFBoneSolver #227/#228 đã chứng minh localPos đọc ra NaN/pointer-
+   soup, compose rơi xuống chân `dy<0.1 ×50 → fa=closed`.
+3. WinScan triplet trong native bone (+0x00..0x2000): 0 candidates
+   (bone3 "(no hits)" mọi entity).
+
+Nguồn đầu thật duy nhất còn sống: **pose wrapper chains**
+(`+0x710>+0x104/+0x114`, `+0xF18>+0x4C`, `+0xBB8>+0x18C`) + **tracker
+carry/late-match**. Lộ trình tiếp theo nếu cần phủ rộng hơn: SkinnedMesh
+matrix buffer (Player+0x14B0, v61-retained).
+
+## Lỗi log 20:56 và vá (build 248)
+
+1. **Aim "đứng hình" trên mục tiêu đứng yên**: `spd=0.0` mà `hSrc=none`
+   hold liên tục — chain rớt + tracker từ chối mẫu cũ, trong khi điểm đo
+   1 s trước vẫn chính xác (thân không nhúc nhích). Vá rung 8: giữ
+   **offset đã đo** (gồm cả lean) re-anchor lên feet sống, cửa sổ 0.45 s
+   mọi tốc độ / **2.5 s khi speed < 0.5 m/s**, tái xác nhận trên cột thân
+   (dy 0.28–2.35, lat<0.75) + family. Không phải fixed-height: offset là
+   đo-per-body, quá 0.45 s là gate tốc độ.
+2. **Leak table-point trong grace**: sau khi thang trượt, `prevHead` =
+   điểm BẢNG refreshFrame để lại; grace 0.45 s có thể lái nó
+   (`aimT=feet+1.34 hSrc=none`, 20:56:17). Vá: gate giờ là
+   `sTrkSrc==0 ⇒ hold, ALWAYS` — rung 8 đã biến mọi khoảng trống thành
+   điểm đo re-anchored, grace thừa và nguy hiểm → xoá.
+3. **Bảng learn cao độ trôi** (h=1.75, đọc dy=1.90): guard hard
+   `dy ∈ (0.30, 1.90)` cho mọi FFBoneLearnHeadHeight.
+
+## Kỳ vọng log build 248
+
+- Mục tiêu đứng yên: aim GIỮ lock và tiếp tục bám điểm đo cũ
+  (`hSrc=8` hoặc `track`), không còn hàng loạt "NO measured head".
+- Không bao giờ `aimT` = feet+hằng số khi `hSrc=none`.
+- `aim(245): NO measured head — aim holds` chỉ khi mục tiêu DI CHUYỂN
+  quá 0.45 s mà không có đo mới — đúng luật.
