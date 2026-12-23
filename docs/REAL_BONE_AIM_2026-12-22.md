@@ -769,3 +769,32 @@ Aim 15:06–15:07 đã lock thật nhiều (hSrc=track, err 0.1–5°, wrote=1:
 ☂ViệtAnh05, Wl qthai, bí bon,'၄၃ʄ) — coverage khi có chuỗi là TỐT.
 boneMat CONFIRMED sẽ lấp các mục hold[none] (cache >15 s / chuỗi
 foreign 8178/9597 tick).
+
+---
+
+# 264 — QWORD dump 263 GIẢI MÃ toàn bộ: matrixList 108×48 + matrixIndices 108×4
+
+Raw dump 15:37:57 (build 263) — cấu trúc TRẦN:
+```
+T+0x38 → S struct, T+0x40 = idx 42, T+0x30 → object CHUNG mọi transform
+S+0x10 = 108 (số entry!)   S+0x18 → matrixList   S+0x20 → matrixIndices
+S+0x28/0x30/0x48/0x50/0x60 → thêm buffer
+Gap buffer: 5184 = 108×48 ← ma trận 3×4 affine 48-byte
+            432  = 108×4  ← mảng index u32
+```
+Trùng khớp EXACT config user (matrixList +0x18, matrixIndices +0x20).
+Sai lầm 261–263: đọc translation ở HÀNG cuối (m[12..14]) — ma trận
+3×4 để translation ở CỘT w: floats **+12, +28, +44**.
+
+## Build 264 — công thức đúng của game
+`S=*(T+0x38); idx=*(u32)(T+0x40); realIdx=matrixIndices[idx];
+matrix=matrixList[realIdx] (stride 48/64); triple=(+12,+28,+44)`
+— 24 recipe cấu trúc (remap/raw idx × slot 0x18..0x60 × stride
+48/64/12/16 × vị trí 12-28-44 / 48-52-56 / 0-4-8), prove-before-serve
+giữ nguyên. Probe in `samp r48/r64` = toạ độ SỐNG của 2 hypothesis
+đầu — log sau chỉ thẳng công thức sống.
+
+## Ghi nhớ
+Aim chain-based 15:37–15:38 vẫn ăn tốt (err 0.0–6°, hSrc=track).
+boneMat CONFIRMED = đầu thật từ ma trận xương game tự tính — hoàn tất
+mục tiêu. Nếu samp ra toạ độ đúng mà validate fail → nới band dfeet.
