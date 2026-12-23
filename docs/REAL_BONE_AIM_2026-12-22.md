@@ -1081,3 +1081,59 @@ wrong serve).
 `aimT==headBest` is the true head (real lat 0.0–0.4 m) — the aim at the
 REAL moving head on every enemy, with holds wherever no real head exists.
 
+---
+
+## Log 20:38–20:39 (build 270) — THE AIM TRACKS THE REAL MOVING HEAD;
+## build 271 = structural proof (Tier B) so EVERY enemy gets it
+
+**Build 270 confirmed working end-to-end on device:**
+
+1. `boneFK: e=0x142A5D000 hasMeas=1 c0=(…)dy1.27 ad0.00 a4/m66` then
+   `a30/m92` — the proof gate accrued massively (32-slot LRU + 30 s
+   window worked). c2 = `-` everywhere (chest risk removed).
+2. **The aim locks onto the REAL head and fires**: `aim(245) lock:
+   yêu..ai,đây … aimT=[-8.5,13.4,85.4] headBest=[-8.5,13.4,85.4] …
+   err=0.4deg … hSrc=meas` — crosshair ON the head at 0.4° error.
+   `aimHead: Ôɴɢ ᴋẹッ … spd=3.4m/s … src=9` then lock lines with
+   `aimT==headBest`, `f=1 a=1 wrote=1` while the enemy RAN at 3.4–3.5 m/s
+   — the aim followed the real, moving head through stance changes
+   (dy 1.12–1.44 real variation) and the user killed the engaged enemies.
+   Safety gates all observed firing: head-jump rejection, eye-jump
+   rejection, torn-pivot hold.
+
+**The one remaining gap — enemies that never get measured heads:**
+`boneFK: e=0x142ADA000 hasMeas=0 c0=(22.00,10.02,89.61)dy1.13 ad0.00
+a0/m0` — a PERFECT compose starving at a0/m0, because the measured
+reference (tracker sTrk) only ever holds the CURRENT aim target and
+posePos answers "foreign" for most bodies (lat 23–79 m reads rejected).
+The FK is the only per-entity true-head source, but Tier A demanded an
+external measured head per entity — circular.
+
+## Build 271 — Tier B: structural proof (real coordinates, never fabricated)
+
+The composed point is NOT a simulation: it is THIS entity's own skeleton,
+composed by the game's own algorithm, anchored at THIS entity's own
+world transform (ad measured **0.00 m** on device), cross-checked by two
+independent head-node paths (c0==c1, 0.00 m apart), inside the head band.
+Tier B serves it ONLY when ALL of the following hold:
+
+1. **Algorithm proven ON DEVICE**: the chain-up compose matched REAL
+   measured heads (≥3 agreeing ticks each) on **≥2 distinct entities this
+   session** ("confirmed on a second entity" bar) — `P%d` in the boneFK
+   line. Observed this session: a4/m66, a30/m92, m99 — far past the bar.
+2. **Per-entity structural proof**: world anchor ad ≤0.35 m (measured
+   0.00; torn feet → ad huge → auto-hold), c0/c1 cross-check ≤0.25 m,
+   head band (dy 0.28–2.35, lat ≤0.75), for **≥3 distinct ticks**
+   (`sN%d` in the boneFK line).
+3. **No contradiction**: any measured head within 30 s that disagrees
+   >0.85 m blocks the serve AND resets the structural proof to 0 — a
+   wrong serve remains worse than no serve. Corpses/knocked bodies whose
+   composed dy falls outside the band never accrue (verified: corpses
+   compose dy 0.07 → held).
+
+Tier A (per-entity measured agreement) remains first choice; Tier B only
+fills the hasMeas=0 starvation the measurement sources cannot cover.
+Expected next log: `P2+ sN3+` with c0 serving on previously-starving
+entities, and aim locks on ALL enemies with `hSrc=held/meas` and
+`aimT==headBest`.
+

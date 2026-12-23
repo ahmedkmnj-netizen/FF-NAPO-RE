@@ -5767,10 +5767,18 @@ typedef struct {
     FFVector3 lastFeet;
     int       agree[FK_NCAND];
     int       meas[FK_NCAND];
+    int       structN;          // #271: distinct ticks of STRUCTURAL proof
     CFAbsoluteTime at;
 } FkSlot;
 static FkSlot sFk[32];
 static int sFkN = 0;
+// #271 — GLOBAL ALGORITHM PROOF. The chain-up compose must have matched
+// REAL MEASURED HEADS (measAgree >= 3 ticks each) on at least TWO DISTINCT
+// entities this session before the structural tier may serve anyone. This
+// is the "confirmed on a second entity" bar: the rig family is validated
+// on device, not assumed.
+static uint64_t sFkProofEnt[4] = {0};
+static int sFkProofN = 0;
 
 // Named-dict cache (per entity): the 7 chain nodes.
 static uint64_t sNkAddr = 0;
@@ -6292,6 +6300,7 @@ static int ffBmChainUp(FFMemory *mem, uint64_t node, FFVector3 feet,
     }
     distinct = (now - sFk[slot].at > 0.25);
     FFVector3 best; int bestC = -1, bestAgree = 0;
+    int crossOK = 1;   // #271: hoisted — used by Tier B after the loop
 
     for (int c = 0; c < FK_NCAND; c++) {
         if (!cok[c]) {
@@ -6307,7 +6316,6 @@ static int ffBmChainUp(FFMemory *mem, uint64_t node, FFVector3 feet,
         // #270 — structural cross-check: the two head-node paths must
         // agree with EACH OTHER (<=0.25 m) or neither may prove — an
         // unusual skeleton layout holds instead of serving.
-        int crossOK = 1;
         if (cok[0] && cok[1]) {
             double xdx = (double)cw[0].x - (double)cw[1].x;
             double xdy = (double)cw[0].y - (double)cw[1].y;
@@ -6321,6 +6329,22 @@ static int ffBmChainUp(FFMemory *mem, uint64_t node, FFVector3 feet,
         if (inBand && measAgree && distinct && crossOK) {
             if (sFk[slot].agree[c] < 99) sFk[slot].agree[c]++;
             if (sFk[slot].meas[c] < 99) sFk[slot].meas[c]++;
+            // #271 — register this entity as an on-device PROOF of the
+            // compose algorithm (real measured head matched, >=3 ticks).
+            if (sFk[slot].meas[c] >= 3 && sFkProofN < 4) {
+                int seen = 0;
+                for (int i = 0; i < sFkProofN; i++)
+                    if (sFkProofEnt[i] == ent) { seen = 1; break; }
+                if (!seen) sFkProofEnt[sFkProofN++] = ent;
+            }
+        }
+        // #271 — STRUCTURAL PROOF TICKS (the entity's OWN skeleton data,
+        // no external reference): the world anchor (terminal entry ==
+        // this entity's feet, measured ad=0.00 on device), the c0/c1
+        // cross-check and the head band all hold on a distinct tick.
+        if (c == 0 && distinct && crossOK && inBand &&
+            cAd[0] >= 0.f && cAd[0] <= 0.35f) {
+            if (sFk[slot].structN < 99) sFk[slot].structN++;
         }
         // runtime sanity: a fresh measured head far from a proven compose
         // (teleport / respawn) demotes the candidate back to unproven.
@@ -6338,6 +6362,49 @@ static int ffBmChainUp(FFMemory *mem, uint64_t node, FFVector3 feet,
             best = cw[c];
         }
     }
+    // #271 — TIER B: STRUCTURAL PROOF. Entities whose measured-head
+    // reference never arrives (the tracker only measures the current
+    // target; posePos answers foreign for most bodies) could never
+    // accrue Tier A — the 20:38 log showed a perfect compose (dy=1.13,
+    // ad=0.00) starving at a0/m0. The coordinate is NOT fabricated: it
+    // is THIS entity's own skeleton composed by the game's own algorithm,
+    // anchored at THIS entity's own world transform (ad measured 0.00),
+    // cross-checked by two independent head-node paths, inside the head
+    // band. Serving it additionally requires the algorithm itself to be
+    // proven ON DEVICE (>=2 distinct entities matched real measured
+    // heads this session) AND this entity's structural proof (>=3
+    // distinct ticks). Any measured head that contradicts the compose
+    // within 30 s blocks the serve and resets the structural proof —
+    // a wrong serve remains worse than no serve.
+    {
+        int algoProven = (sFkProofN >= 2);
+        int contra = 0;
+        if (hasM && mAge < 30.f) {
+            for (int c = 0; c < 2; c++) {
+                if (!cok[c]) continue;
+                if ((double)((cw[c].x-meas.x)*(cw[c].x-meas.x) +
+                             (cw[c].y-meas.y)*(cw[c].y-meas.y) +
+                             (cw[c].z-meas.z)*(cw[c].z-meas.z)) > 0.7225)
+                    contra = 1;
+            }
+        }
+        if (contra && sFk[slot].structN > 0) sFk[slot].structN = 0;
+        if (bestC < 0 && algoProven && !contra && crossOK &&
+            sFk[slot].structN >= 3) {
+            for (int c = 0; c < 2; c++) {
+                if (!cok[c]) continue;
+                double dyB = (double)cw[c].y - (double)feet.y;
+                double latB = hypot((double)cw[c].x - (double)feet.x,
+                                    (double)cw[c].z - (double)feet.z);
+                if (dyB >= 0.28 && dyB <= 2.35 && latB <= 0.75 &&
+                    cAd[c] >= 0.f && cAd[c] <= 0.35f) {
+                    bestC = c;
+                    best = cw[c];
+                    break;
+                }
+            }
+        }
+    }
     if (distinct) {
         sFk[slot].lastFeet = feet;
         sFk[slot].at = now;
@@ -6349,8 +6416,9 @@ static int ffBmChainUp(FFMemory *mem, uint64_t node, FFVector3 feet,
         void (^hd)(NSString *) = self.logHandler;
         if (hd) {
             NSMutableString *ls = [NSMutableString stringWithFormat:
-                @"boneFK: e=0x%llX hasMeas=%d(%.1fs)",
-                (unsigned long long)ent, hasM ? 1 : 0, (double)mAge];
+                @"boneFK: e=0x%llX hasMeas=%d(%.1fs) P%d sN%d",
+                (unsigned long long)ent, hasM ? 1 : 0, (double)mAge,
+                sFkProofN, sFk[slot].structN];
             for (int c = 0; c < FK_NCAND; c++) {
                 if (clv[c] < 2) { [ls appendFormat:@" c%d=-", c]; continue; }
                 if (!cok[c]) { [ls appendFormat:@" c%d=REJ(lv%d)", c, clv[c]]; continue; }
