@@ -656,6 +656,19 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
         NSString *nearMeasName = nil, *nearConeName = nil;
         float nearMeasDist = 1e9f, nearMeasAge = 0.f, nearConeDist = 1e9f;
 
+        // #275 — IN-FRONT GUARD (required now that the cone is gone): a
+        // point BEHIND the camera can still produce finite w2sX coordinates
+        // (the VP mirror image), and steering onto a mirrored projection
+        // would turn the view the WRONG way — a wrong serve is worse than
+        // no serve. The head must lie in front of the live view direction.
+        float vf275[3] = {0.f, 0.f, 0.f};
+        BOOL haveVF275 = [reader viewForward:vf275];
+        float eye275[3] = {0.f, 0.f, 0.f};
+        BOOL haveEye275 = [reader projEye:eye275 ageS:NULL];
+        float eyeX275 = haveEye275 ? eye275[0] : lp.headPos.x;
+        float eyeY275 = haveEye275 ? eye275[1] : lp.headPos.y;
+        float eyeZ275 = haveEye275 ? eye275[2] : lp.headPos.z;
+
         for (FFPlayer *p in players) {
             if (!p.alive) { rAlive++; continue; }
             if (p.address == lp.address) { rSelf++; continue; }   // never lock SELF
@@ -724,42 +737,39 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
             // cone-rejected ("aim/ESP lệch khi mở scope"). Boxes are a
             // separate TRUE projection (FFESPProject). Steering further
             // below still uses the true w2sX residual.
+            // #275 — IN-FRONT TEST (see the guard above): behind the
+            // camera the projection is a mirror image — never lock it.
+            if (haveVF275) {
+                float fdot = (p.headPos.x - eyeX275) * vf275[0] +
+                             (p.headPos.y - eyeY275) * vf275[1] +
+                             (p.headPos.z - eyeZ275) * vf275[2];
+                if (fdot < 0.05f) { rOff++; continue; }
+            }
             CGPoint hs = FFESPHipProject(reader, p.headPos,
                                          [reader screenW], [reader screenH]);
             if (!isfinite(hs.x) || !isfinite(hs.y) || hs.x < -9990.f) { rOff++; continue; }
             float dx = (float)hs.x - (float)screenCenter.x;
             float dy = (float)hs.y - (float)screenCenter.y;
             float dist = sqrtf(dx * dx + dy * dy);
+            // #275 — THE DEVIATION LIMIT IS GONE (user order: "xoá bỏ giới
+            // hạn lệch"). The 22:34 log shows the ring rejecting every real
+            // head: `coneRej=1 … nearCone=e  dien  k15 d=172px` while the ESP
+            // was drawing that enemy's box right in front of the camera.
+            // The FOV ring stays a VISUAL only (its size never changes in
+            // play — the user's standing order); a candidate now only needs
+            // a REAL measured head that projects in front of the camera.
+            // `dist` still breaks ties and feeds the log.
             if (dist > fovPx) {
-                // #229 — CONE GRACE for the current lock. Build-228
-                // shows the flap mechanism: the camera slews toward the
-                // locked head, the 93 px ring moves FASTER than the
-                // camera, the target slips out for a few ticks, lockP
-                // was only ever set inside the ring → dwell/sticky had
-                // nothing to hold → a neighbour (GINGA=) at 84 m, one
-                // tick on screen) took the lock → the camera swung away
-                // → the original target re-entered → switch back. Every
-                // hand-over costs a full re-solve + an 8–15° slew, which
-                // is exactly when the user fires. Keep the lock while it
-                // has been in the ring within the last 0.75 s (we are
-                // actively slewing TO it); beyond that it is gone for
-                // real. All other gates (dead/self/mate/far/bad
-                // projection) still release immediately.
-                if (p.address == sAimLockAd && sLockInConeAt > 0 &&
-                    (nowT - sLockInConeAt) < 0.75) {
-                    lockP = p; lockDist = dist; lockWorld = pDist;
-                }
-                if (dist < nearConeDist) {          // #238 nearest cone-reject
+                rCone++;   // outside the visual ring — diagnostic only now
+                if (dist < nearConeDist) {
                     nearConeDist = dist;
                     nearConeName = p.name;
                 }
-                rCone++;
-                continue;
             }
             rOK++;
             if (p.address == sAimLockAd) {
                 lockP = p; lockDist = dist; lockWorld = pDist;
-                sLockInConeAt = nowT;     // #229 refresh while in-ring
+                sLockInConeAt = nowT;     // still-on-screen bookkeeping
             }
             // #132 NEAR-FIRST (world distance decides; screen distance
             // only breaks ties) — screen-nearest flickered between close
@@ -844,7 +854,7 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
         }
         // #274 — the engage decision already happened BEFORE the scan
         // (trigger-only: firing or scoped). Reaching this line means the
-        // aim is engaged; an empty cone simply falls into the existing
+        // aim is engaged; an empty candidate list falls into the existing
         // hold[none] handling below.
         // #155: head-position refresh — the aim tick re-reads the CHOSEN
         // target's world position at ~30 Hz on the aim queue (the same
@@ -1388,7 +1398,7 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                 sAimScanAt = tS;
                 void (^h0)(NSString *) = [FFGameReader shared].logHandler;
                 if (h0) h0([NSString stringWithFormat:
-                    @"Aim scan: n=%lu inFov=0 fov=%.0fpx center=(%.0f,%.0f) z=%.2f gate=%d ads=%d measRej=%d coneRej=%d offRej=%d farRej=%d nearMeas=%@ d=%.0fpx age=%.1fs nearCone=%@ d=%.0fpx",
+                    @"Aim scan: n=%lu inFov=0 fov=%.0fpx center=(%.0f,%.0f) z=%.2f gate=%d ads=%d measRej=%d outRing=%d offRej=%d farRej=%d nearMeas=%@ d=%.0fpx age=%.1fs nearOut=%@ d=%.0fpx",
                     (unsigned long)players.count, fovPx,
                     screenCenter.x, screenCenter.y, (double)[reader effectiveZoom],
                     1, trigAim,
@@ -1570,7 +1580,17 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
             // motion sample, measured from the FEET ring (not from head
             // point deltas, which the 0.28 m column filter flattens).
             // ============================================================
-            if (sTrkHave) {
+            // #275 — A STANDING ENEMY HAS NO LEAD. The 22:34 log prints
+            // `spd=0.0m/s` together with `lead=(1.60,0.23,4.43)` — the
+            // tracker ring served garbage velocity for a body whose aim
+            // point had NOT moved, and the same garbage kept the center
+            // hold from ever engaging (the aim rewrote every tick on a
+            // still head). If the aim point has not moved for 0.25 s the
+            // velocity is zero — whatever the tracker says.
+            BOOL ptStill = (nowT - sLeadAt) > 0.25;
+            if (ptStill) {
+                sLeadVel[0] = sLeadVel[1] = sLeadVel[2] = 0.f;
+            } else if (sTrkHave) {
                 float tm = sqrtf(sTrkVel[0]*sTrkVel[0] + sTrkVel[1]*sTrkVel[1] +
                                  sTrkVel[2]*sTrkVel[2]);
                 if (tm > 0.60f && tm < 12.f) {
@@ -1792,6 +1812,17 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
         }
         float maxStepRad = cfg.aimMaxTurnRate * 3.14159265f / 180.f * dt;
         if (maxStepRad < 0.05f) maxStepRad = 0.05f;   // ≥2.9° per tick (~170°/s)
+        // #275 — the deviation limit is gone, so a lock can start 200+ px
+        // off the crosshair: allow up to ~7°/tick while the residual is
+        // large (small corrections keep the smooth cap above).
+        if (haveScreen) {
+            float ex0 = (float)tScr.x - (float)screenCenter.x;
+            float ey0 = (float)tScr.y - (float)screenCenter.y;
+            if (sqrtf(ex0 * ex0 + ey0 * ey0) >
+                    (focalY > 1.f ? focalY * 0.12f : 40.f) &&
+                maxStepRad < 0.12f)
+                maxStepRad = 0.12f;
+        }
         // ============================================================
         // #209 — CLOSED LOOP ON THE VIEW, NOT ON OUR OWN ARITHMETIC.
         // The camera integrates only a FRACTION of the quaternion we write:
@@ -2137,25 +2168,51 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
             // — the camera had just teleported 71 m (`cam moved` 49.9,27.1
             // → -13.1,60.0) — and produced viewErr=131°.
             BOOL farHard = (dcb > 20.0f);
+            // #275 — FROZEN CAMERA ≠ SPECTATING. The 22:34 log gated the aim
+            // for 216 s straight (`camera 113.8m from local body … camMoves=0`)
+            // while the user was ALIVE and tapping fire (`cb=1 → fire=1`):
+            // the camera OBJECT had been destroyed/recreated (death/respawn)
+            // and nothing re-ran calibration, so the read stayed frozen at
+            // (118.3,5.1,119.9). A camera that has NOT MOVED is a stale read
+            // — heal it (re-probe) and pivot on the live body (the third-
+            // person camera orbits the body at 1.5-3.5 m anyway). Only a
+            // MOVING far camera is a real spectate.
+            BOOL camFrozenFar = (!camJunk && !camMoves && dcb > 8.0f &&
+                                 !bodyFrozen && lp.hp > 0);
             if (!camJunk && !bodyFrozen && dcb > 8.0f && (farHard ||
                 (sFarSince > 0 && (nowT - sFarSince) > 0.35))) {
-                // The third-person camera orbits the body at 1.5-3.5 m. Ten
-                // to twenty-five metres means the camera is following a
-                // DIFFERENT body — spectating after death. Nothing we write
-                // can hit anyone from there; keep the ESP, drop the aim.
-                if (nowT - sPivotLog > 3.0) {
-                    sPivotLog = nowT;
-                    void (^hp2)(NSString *) = reader.logHandler;
-                    if (hp2) hp2([NSString stringWithFormat:
-                        @"aim(245): camera %.1fm from local body for %.2fs "
-                        @"(cam %.1f,%.1f,%.1f body %.1f,%.1f,%.1f camMoves=%d) "
-                        @"— spectating / dead / bad camera read, aim gated",
-                        dcb, (double)(nowT - sFarSince),
-                        cx[0], cx[1], cx[2], bx, by, bz, camMoves ? 1 : 0]);
+                if (camFrozenFar) {
+                    [reader forceCameraReprobe];  // calibrate re-runs next refresh
+                    if (nowT - sPivotLog > 3.0) {
+                        sPivotLog = nowT;
+                        void (^hp4)(NSString *) = reader.logHandler;
+                        if (hp4) hp4([NSString stringWithFormat:
+                            @"aim(245): camera read FROZEN %.1fm from LIVE body "
+                            @"(stale read, camMoves=0) — re-probing camera, "
+                            @"pivoting on the live body", dcb]);
+                    }
+                    aimSrc = (FFVector3){bx, by, bz};
+                    srcFromCamPose = YES;
+                    sFarSince = 0;
+                } else {
+                    // The third-person camera orbits the body at 1.5-3.5 m. Ten
+                    // to twenty-five metres means the camera is following a
+                    // DIFFERENT body — spectating after death. Nothing we write
+                    // can hit anyone from there; keep the ESP, drop the aim.
+                    if (nowT - sPivotLog > 3.0) {
+                        sPivotLog = nowT;
+                        void (^hp2)(NSString *) = reader.logHandler;
+                        if (hp2) hp2([NSString stringWithFormat:
+                            @"aim(245): camera %.1fm from local body for %.2fs "
+                            @"(cam %.1f,%.1f,%.1f body %.1f,%.1f,%.1f camMoves=%d) "
+                            @"— spectating / dead / bad camera read, aim gated",
+                            dcb, (double)(nowT - sFarSince),
+                            cx[0], cx[1], cx[2], bx, by, bz, camMoves ? 1 : 0]);
+                    }
+                    return;
                 }
-                return;
             }
-            if (!camJunk) {
+            if (!srcFromCamPose && !camJunk) {
                 aimSrc = (FFVector3){cx[0], cx[1], cx[2]};
                 srcFromCamPose = YES;
                 // the camera is authoritative — a camera jump is a real
@@ -2524,17 +2581,36 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
         float tVyaw = 0.f, tVpitch = 0.f;
         BOOL tCamOK = [reader camYawPitchYaw:&tVyaw pitch:&tVpitch];
         static float sCmdYaw = 0.f, sCmdPitch = 0.f;
+        static float sCmdPrevYaw = 0.f, sCmdPrevPitch = 0.f;   // #275
         static BOOL sCmdHave = NO;
         static CFAbsoluteTime sTouchHoldAt = 0;
         BOOL touchHold = NO;
         if (tCamOK && sCmdHave && !trigFire) {
             float uDy = tVyaw - sCmdYaw, uDp = tVpitch - sCmdPitch;
-            if (fabsf(uDy) > 0.0436f || fabsf(uDp) > 0.0436f)   // >2.5°
-                sTouchHoldAt = nowT;
+            float uMag = sqrtf(uDy * uDy + uDp * uDp);
+            if (uMag > 0.0436f) {   // >2.5°
+                // #275 — OUR OWN SPIN IS NOT A FINGER. The game integrates
+                // only a FRACTION of each commanded step (#209: k≈0.1-0.6),
+                // so the camera always sits short of sCmdYaw/sCmdPitch after
+                // our own drive — the old test flagged THAT as touch and
+                // yielded every few ticks while steering (the 22:13 log's
+                // constant "assist YIELDS while steering"). A finger/gyro
+                // moves the view somewhere we did NOT command: motion in the
+                // same direction as our last commanded step, within ~1.35x
+                // of its size, is our own steer.
+                float cDy = sCmdYaw - sCmdPrevYaw;
+                float cDp = sCmdPitch - sCmdPrevPitch;
+                float cMag = sqrtf(cDy * cDy + cDp * cDp);
+                BOOL ownSteer = (cMag > 1e-4f) &&
+                                ((uDy * cDy + uDp * cDp) > 0.f) &&
+                                (uMag <= cMag * 1.35f + 0.02f);
+                if (!ownSteer) sTouchHoldAt = nowT;
+            }
         }
         if (nowT - sTouchHoldAt < 0.15) {
             touchHold = YES;
-            if (tCamOK) { sCmdYaw = tVyaw; sCmdPitch = tVpitch; sCmdHave = YES; }
+            if (tCamOK) { sCmdPrevYaw = sCmdYaw; sCmdPrevPitch = sCmdPitch;
+                          sCmdYaw = tVyaw; sCmdPitch = tVpitch; sCmdHave = YES; }
         }
         if (touchHold) canSkip = YES;   // finger on the view — don't fight it
 
@@ -2635,9 +2711,11 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                     dPitch = (dPitch > 0.f ? maxStepRad : -maxStepRad);
                 if (touchHold) {
                     // #273 — finger on the view: re-anchor, do NOT fight.
+                    sCmdPrevYaw = sCmdYaw; sCmdPrevPitch = sCmdPitch;
                     sCmdYaw = vyaw; sCmdPitch = vpitch; sCmdHave = YES;
                 } else if ([reader camRotDriveYaw:vyaw + dYaw pitch:vpitch + dPitch]) {
                     camLoopNow = 1;
+                    sCmdPrevYaw = sCmdYaw; sCmdPrevPitch = sCmdPitch;
                     sCmdYaw = vyaw + dYaw; sCmdPitch = vpitch + dPitch; sCmdHave = YES;
                 }
                 static CFAbsoluteTime sCamLoopLogAt = 0;

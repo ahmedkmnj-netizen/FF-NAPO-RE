@@ -1531,6 +1531,30 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
 // in the lobby its transform sits at the origin (0,0,0), which
 // killed the old local↔camera pairing.
 // ============================================================
+// #275 — FROZEN-CAMERA SELF-HEAL. The aim's eye-pivot gate calls this
+// when the camera position read has been frozen far from a LIVE body (the
+// 22:34 log sat on `camera 118.3,5.1,119.9 … camMoves=0` for 216 s while
+// the user was alive and firing — the camera OBJECT had been destroyed /
+// recreated by a death+respawn and nothing re-ran calibrate because
+// _camCalibrated stayed YES). Clearing the camera subset makes the next
+// refresh tick re-calibrate; the VP matrix is dropped too (its offset
+// moved 0x100 → 0x30C mid-match in the same log).
+- (void)forceCameraReprobe {
+    _camCalibrated = NO;
+    _camNat = 0;
+    _camPosOff = 0;
+    _camTrM = 0;
+    _camPoseOK = NO;
+    _camEyeStale = NO;
+    _eyeFwdOK = NO;
+    _lastCalibAt = 0;
+    _calibAttempts = 0;
+    _vpOK = NO;
+    _vpNat = 0;
+    _vpStale = NO;
+    [self log:@"cam re-probe requested (frozen camera read) — recalibrating camera + VP"];
+}
+
 - (void)calibrate {
     if (_camCalibrated) return;
     CFAbsoluteTime nowT = CFAbsoluteTimeGetCurrent();
@@ -8633,6 +8657,7 @@ typedef struct {
     CFAbsoluteTime mvAliveAt;  // #273: last movement-proof-of-life time
     uint8_t        dead;       // latched death
     uint8_t        aliveHits;  // consecutive roster-confirmed alive reads
+    uint8_t        deadHits;   // #275 consecutive dead observations
 } FFDeathSlot;
 static FFDeathSlot sDeath[96];
 
@@ -8645,12 +8670,12 @@ static FFDeathSlot *FFDeathSlotFor(uint64_t ent, BOOL create) {
     if (!create) return NULL;
     if (freeSlot) {
         freeSlot->ent = ent; freeSlot->dead = 0;
-        freeSlot->aliveHits = 0; freeSlot->mvAliveAt = 0;
+        freeSlot->aliveHits = 0; freeSlot->deadHits = 0; freeSlot->mvAliveAt = 0;
         freeSlot->at = CFAbsoluteTimeGetCurrent();
         return freeSlot;
     }
     FFDeathSlot *old = &sDeath[ent % 96];   // full: evict by address hash
-    old->ent = ent; old->dead = 0; old->aliveHits = 0; old->mvAliveAt = 0;
+    old->ent = ent; old->dead = 0; old->aliveHits = 0; old->deadHits = 0; old->mvAliveAt = 0;
     old->at = CFAbsoluteTimeGetCurrent();
     return old;
 }
@@ -8674,17 +8699,32 @@ static BOOL FFDeathDecide(uint64_t ent, int rst, BOOL rawDead) {
         // roster's isDead / hp reads still say dead (the 21:45 log:
         // Mayarchas grey + aim-rejected for a whole round after it had
         // respawned and was walking around).
+        // #275 — AND A SINGLE STALE BYTE IS NOT A DEATH. The 22:34 log flaps
+        // `dead=1`↔alive and prints `deathLatch CLEARED by movement …
+        // moved=1.6m`: one transient recycle/roster byte latched a LIVE
+        // enemy dead, the box went grey, the next movement sample revived
+        // it. Death now needs TWO consecutive dead observations (the same
+        // symmetry the alive path already has) — a real corpse reads dead
+        // on every refresh tick and latches within one frame or two, while
+        // a one-tick byte flicker can never latch.
         if (now - s->mvAliveAt > 3.0) {
-            s->dead = 1;
-            s->aliveHits = 0;
+            if (s->deadHits < 255) s->deadHits++;
+            if (s->deadHits >= 2) {
+                s->dead = 1;
+                s->aliveHits = 0;
+            }
+        } else {
+            s->deadHits = 0;   // movement outranks — alive
         }
     } else if (rst == 0) {
         // explicit alive: require 2 consecutive confirms (~1 s at the
         // 2 Hz scan) so one stale roster read cannot flip a corpse
+        s->deadHits = 0;
         if (s->aliveHits < 255) s->aliveHits++;
         if (s->aliveHits >= 2) s->dead = 0;
     } else {
         s->aliveHits = 0;   // unknown — hold whatever we know
+        s->deadHits = 0;    // #275: a dead latch needs CONSECUTIVE reads
     }
     s->at = now;
     return s->dead ? YES : NO;
@@ -8693,7 +8733,8 @@ static BOOL FFDeathDecide(uint64_t ent, int rst, BOOL rawDead) {
 static void FFDeathLatchSet(uint64_t ent) {
     if (!ent) return;
     FFDeathSlot *s = FFDeathSlotFor(ent, YES);
-    if (s) { s->dead = 1; s->aliveHits = 0; s->at = CFAbsoluteTimeGetCurrent(); }
+    if (s) { s->dead = 1; s->aliveHits = 0; s->deadHits = 2;
+              s->at = CFAbsoluteTimeGetCurrent(); }
 }
 
 void FFDeathLatchClearAll(void) {
@@ -10067,7 +10108,11 @@ static int sHbVKey[8], sHbVVal[8], sHbVN = 0;
         float ex = w.x - sCB[0], ez = w.z - sCB[2];
         float dl = sqrtf(dx * dx + dz * dz);
         float dc = sqrtf(ex * ex + ez * ez);
-        if (dl > 4.f && dc < 0.75f) {
+        // #275 — 4 m/2 s only ever fired for a SPRINTING body: the 22:34
+        // log walked <1 m/s with the camera frozen at (118.3,5.1,119.9) and
+        // the derived eye never engaged. 1.5 m/2 s (a real walk) with a
+        // camera that moved <0.4 m is a frozen read, not a still player.
+        if (dl > 1.5f && dc < 0.4f) {
             if (!_camEyeStale) [self log:@"cam eye FROZEN → derived eye (axis)"];
             _camEyeStale = YES;
         } else if (dc > 0.75f) {
@@ -10223,6 +10268,7 @@ int FFRosterDeadForEntity(uint64_t addr);
                     if (ds) {
                         ds->dead = 0;
                         ds->aliveHits = 2;
+                        ds->deadHits = 0;
                         ds->mvAliveAt = CFAbsoluteTimeGetCurrent();
                     }
                     if (!p.alive || p.charDead) {

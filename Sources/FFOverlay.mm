@@ -170,6 +170,52 @@ CGPoint FFESPProject(FFGameReader *reader, FFVector3 w, CGFloat VW, CGFloat VH);
 - (void)update_data;
 @end
 
+// ============================================================
+// #275 — BOX LATCH + SMOOTHING (per player address)
+// ============================================================
+// The latch keeps the last drawn rect for a blink (0.35 s) so a projection
+// hiccup never drops the box, and the smoother eases each new rect toward
+// it (the projection jitters a pixel or two per frame — the raw rect read
+// as a vibrating box). A >140 px jump is a teleport: snap, never glide.
+typedef struct { uint64_t ad; FFESPBox b; CFAbsoluteTime at; } FFESPLatch;
+static FFESPLatch sBoxLatch[32];
+static int sBoxLatchN = 0;
+
+static FFESPLatch *FFESPLatchFor(uint64_t ad, BOOL create) {
+    FFESPLatch *freeS = NULL;
+    for (int i = 0; i < 32; i++) {
+        if (sBoxLatch[i].ad == ad && ad) return &sBoxLatch[i];
+        if (!sBoxLatch[i].ad && !freeS) freeS = &sBoxLatch[i];
+    }
+    if (!create) return NULL;
+    if (freeS) { sBoxLatchN++; return freeS; }
+    return &sBoxLatch[ad % 32];   // full: evict by address hash
+}
+static BOOL FFESPBoxLatchTake(uint64_t ad, CFAbsoluteTime now, FFESPBox *out) {
+    FFESPLatch *l = FFESPLatchFor(ad, NO);
+    if (!l || l->ad != ad || (now - l->at) > 0.35) return NO;
+    *out = l->b;
+    return YES;
+}
+static void FFESPBoxLatchPut(uint64_t ad, FFESPBox b, CFAbsoluteTime now) {
+    FFESPLatch *l = FFESPLatchFor(ad, YES);
+    if (!l) return;
+    l->ad = ad; l->b = b; l->at = now;
+}
+static void FFESPBoxSmooth(uint64_t ad, FFESPBox *b, CFAbsoluteTime now) {
+    FFESPLatch *l = FFESPLatchFor(ad, NO);
+    if (!l || l->ad != ad || (now - l->at) > 1.2) return;
+    float ocx = l->b.x + l->b.width * 0.5f, ocy = l->b.y + l->b.height * 0.5f;
+    float ncx = b->x + b->width * 0.5f, ncy = b->y + b->height * 0.5f;
+    float jx = ncx - ocx, jy = ncy - ocy;
+    if (jx * jx + jy * jy > 140.f * 140.f) return;   // teleport → snap
+    const float a = 0.5f;
+    b->x = l->b.x + (b->x - l->b.x) * a;
+    b->y = l->b.y + (b->y - l->b.y) * a;
+    b->width = l->b.width + (b->width - l->b.width) * a;
+    b->height = l->b.height + (b->height - l->b.height) * a;
+}
+
 @implementation FFESPView {
     dispatch_source_t        _pump;        // #97 single 60 Hz GCD timer
     FFESPFrame              *_scratch;     // built on FFESPQueue
@@ -628,6 +674,7 @@ CGPoint FFESPHipProject(FFGameReader *reader, FFVector3 w,
     // log lands in the 2 s cadence below — it answers "how is ESP drawn
     // and why is a box missing" for every frame.
     int espDead = 0, espMate = 0, espNonFinite = 0, espOob = 0, espTiny = 0, espDrawn = 0, espProne = 0;
+    int espGrace = 0;   // #275: boxes held by the latch instead of blinking out
 
     // #155: teammates are NEVER drawn — the user asked for "ESP + aim
     // must not draw mates" — the espTeammate toggle is retained for
@@ -650,12 +697,38 @@ CGPoint FFESPHipProject(FFGameReader *reader, FFVector3 w,
             // dot visibly sits above / below / beside the body when the
             // resolver is wrong.
             CGPoint f = FFESPProject(reader, p.worldPos, VW, VH);
-            FFVector3 top = p.worldPos; top.y += 1.62f;
-            CGPoint h = FFESPProject(reader, top, VW, VH);
-            if (!isfinite(h.x) || !isfinite(h.y) || !isfinite(f.x) || !isfinite(f.y)) {
-                espNonFinite++; continue;
+            FFVector3 top = p.worldPos;
+            // #275 — SMART BOX TOP: the REAL measured head when a fresh one
+            // exists (stand ~1.34-1.91 m, crouch ~1.1 m, prone ~0.55-0.8 m) —
+            // the fixed +1.62 m drew a floating box over a prone enemy and a
+            // too-tall box over a croucher. The constant stays only as the
+            // fallback (a measurement or the old number, never a made-up
+            // head — the user's standing rule).
+            float topH = 1.62f;
+            if (p.headMeasAt > 0 && p.headPos.y > p.worldPos.y + 0.35f &&
+                p.headPos.y < p.worldPos.y + 2.4f &&
+                (tUp0 - p.headMeasAt) < 2.0) {
+                topH = (p.headPos.y - p.worldPos.y) + 0.10f;
             }
-            if (h.x < -100 || h.x > VW + 100 || h.y < -100 || h.y > VH + 100) { espOob++; continue; }
+            top.y += topH;
+            CGPoint h = FFESPProject(reader, top, VW, VH);
+            FFESPBox bLat;
+            // #275 — NO BLINK: a projection hiccup keeps the last good box
+            // for 0.35 s instead of dropping it (the 22:34 log flaps
+            // ESP boxes=0↔1 with oob=1/nFinite=1 while the enemy stands right
+            // in front of the camera). A fully off-screen box is still dropped.
+            BOOL projBad = !isfinite(h.x) || !isfinite(h.y) ||
+                           !isfinite(f.x) || !isfinite(f.y);
+            if (projBad) {
+                if (FFESPBoxLatchTake(p.address, tUp0, &bLat)) {
+                    [_scratch append:bLat];
+                    [boxP addObject:p];
+                    espGrace++;
+                } else {
+                    espNonFinite++;
+                }
+                continue;
+            }
 
             // Fl0rk has no minimums: focal≈318px makes a 1.6m player only
             // ~4px tall at 140m — the old bh<10 gate culled everyone
@@ -665,8 +738,38 @@ CGPoint FFESPHipProject(FFGameReader *reader, FFVector3 w,
             // #139: NaN/zero guards — a NaN box would hand CGPathAddRoundedRect
             // a non-finite rect and crash the draw (jetsam). `bh < 2` alone is
             // NOT enough because NaN < 2 is false.
-            if (!isfinite(bh) || !isfinite(bw) || bh < 2) { espTiny++; continue; }
+            if (!isfinite(bh) || !isfinite(bw) || bh < 2) {
+                if (FFESPBoxLatchTake(p.address, tUp0, &bLat)) {
+                    [_scratch append:bLat];
+                    [boxP addObject:p];
+                    espGrace++;
+                } else {
+                    espTiny++;
+                }
+                continue;
+            }
             if (bw > 300) bw = 300;
+            // #275 — EDGE CLAMP (was: reject once the head left the screen
+            // by 100 px — at close range the box top sits above the screen
+            // and the WHOLE box blinked out). A box that still touches the
+            // screen is nudged into view; only a fully off-screen box is
+            // dropped.
+            float bx0 = (float)h.x - bw * 0.5f;
+            float by0 = (float)h.y;
+            if (bx0 > VW + 40 || bx0 + bw < -40 || by0 > VH + 40 || by0 + bh < -40) {
+                if (FFESPBoxLatchTake(p.address, tUp0, &bLat)) {
+                    [_scratch append:bLat];
+                    [boxP addObject:p];
+                    espGrace++;
+                } else {
+                    espOob++;
+                }
+                continue;
+            }
+            if (bx0 < -40.f) bx0 = -40.f;
+            if (by0 < -40.f) by0 = -40.f;
+            if (bx0 > VW + 40.f - bw) bx0 = VW + 40.f - bw;
+            if (by0 > VH + 40.f - bh) by0 = VH + 40.f - bh;
             espDrawn++;
             if (!dead && p.knocked) espProne++;
 
@@ -675,8 +778,8 @@ CGPoint FFESPHipProject(FFGameReader *reader, FFVector3 w,
             p.headScreenY = (float)h.y;
 
             FFESPBox b;
-            b.x = (float)h.x - bw * 0.5f;
-            b.y = (float)h.y;
+            b.x = bx0;
+            b.y = by0;
             b.width = bw;
             b.height = bh;
             b.mate = 0;                      // mates never drawn (hard-off)
@@ -691,8 +794,15 @@ CGPoint FFESPHipProject(FFGameReader *reader, FFVector3 w,
             b.hpPct = corpse ? 0.f :
                 ((p.maxHp > 0) ? MIN(1.f, MAX(0.f, (float)p.hp / (float)p.maxHp)) : 0.f);
 
+            // #275 — SMOOTH: ease toward the new rect instead of snapping
+            // (the projection jitters a pixel or two per frame; the old raw
+            // rect read as a vibrating box). A real teleport (>140 px jump)
+            // snaps — a box must never glide across the screen.
+            FFESPBoxSmooth(p.address, &b, tUp0);
+
             [_scratch append:b];
             [boxP addObject:p];
+            FFESPBoxLatchPut(p.address, b, tUp0);
         }
     }
 
@@ -749,9 +859,9 @@ CGPoint FFESPHipProject(FFGameReader *reader, FFVector3 w,
     if (tNow - sDrawLogAt > 5.0) {   // #272: was 2 s — two long lines each (espDraw + espK)
         sDrawLogAt = tNow;
         FFOLog([NSString stringWithFormat:
-            @"espDraw(150): boxes=%lu drawn=%d dead=%d mate=%d kn=%d nFinite=%d oob=%d tiny=%d vp=%d/%d/%d zoom=%.2f tanH=%.2f eye=%.2f bone=%d vpNat=0x%llX vpOff=0x%X scr=(%.0f,%.0f) dot=(%.0f,%.0f)px n=%d",
+            @"espDraw(150): boxes=%lu drawn=%d dead=%d mate=%d kn=%d nFinite=%d oob=%d tiny=%d grace=%d vp=%d/%d/%d zoom=%.2f tanH=%.2f eye=%.2f bone=%d vpNat=0x%llX vpOff=0x%X scr=(%.0f,%.0f) dot=(%.0f,%.0f)px n=%d",
             (unsigned long)_scratch.count, espDrawn, espDead, espMate,
-            espProne, espNonFinite, espOob, espTiny,
+            espProne, espNonFinite, espOob, espTiny, espGrace,
             [reader vpOK] ? 1 : 0, [reader vpIsStale] ? 1 : 0, [reader projWhy],
             (double)[reader effectiveZoom], (double)[reader tanH],
             (double)[reader camEyeY], [reader camEyeBoneSource] ? 1 : 0,

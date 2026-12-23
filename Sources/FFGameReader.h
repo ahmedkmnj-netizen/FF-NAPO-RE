@@ -225,6 +225,7 @@ float FFPlayerChestHeight(FFPlayer *p);
 // 16-float matrix (probed once on the camera native); w2sX: uses it
 // when active, otherwise falls back to our lookAt project:.
 - (void)beginFrameVP;
+- (void)forceCameraReprobe;   // #275: frozen camera read → recalibrate camera + VP
 - (BOOL)vpOK;
 - (float)tanH;     // hip tan-half currently used by project()
 - (float)screenW;  // projection target size (aim focal fallback)

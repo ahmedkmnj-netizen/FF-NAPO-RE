@@ -1276,3 +1276,70 @@ remain for verification.
   self-heal, round-change reset and eye bounds all retained.
 - Idle line: `aim(254) idle: fire=%d ads=%d hold=%d — aim runs only while
   firing or scoped` (4 s cadence).
+
+## Log 22:34–22:37 (build 274) — root causes found
+
+The user was ALIVE and tapping fire (semi-auto: `holdFire` bridges each tap,
+`Aim scan:` lines prove the engage gate opened on every tap) — and the aim
+was killed EVERY time by two things visible in the log:
+
+1. `Aim scan: … coneRej=1 … nearCone=e  dien  k15 d=172px` — the 78 px FOV
+   ring rejected the real head at 85–232 px from the crosshair ("giới hạn
+   lệch" the user ordered removed).
+2. `aim(245): camera 113.8m from local body for 54s … camMoves=0 — aim
+   gated` repeating for 216 s straight — the camera read froze at
+   (118.3,5.1,119.9) mid-match (camera object destroyed/recreated by a
+   death+respawn; `_camCalibrated` stayed YES so nothing re-ran calibrate),
+   and the gate's own comment says a FROZEN read and a SPECTATING camera
+   "need opposite handling" — but the code returned for both.
+3. `aimHead: … spd=0.0m/s … lead=(1.60,0.23,4.43)` — tracker-ring garbage
+   velocity kept a multi-metre "lead" alive on a standing enemy.
+4. `deathLatch CLEARED by movement … moved=1.6m` + `dead=1` flapping — a
+   single transient recycle/roster byte latched a live enemy dead.
+5. `ESP boxes=0 ↔ boxes=1` with `oob=1` — the box top above the screen
+   dropped the WHOLE box.
+
+## Build 275 — head aim accuracy + deviation limit removed + ESP modernised
+
+AIM (user: "Sửa aim để aim head chính xác chuẩn xác hơn, xoá bỏ giới hạn lệch"):
+- Cone/deviation limit REMOVED from the candidate gate: any REAL measured
+  head (measurement-or-hold rule untouched) that projects in front of the
+  camera is lockable, wherever it sits on screen. The FOV ring stays a
+  VISUAL only (size never changes in play — standing order). In-front guard
+  added (behind-camera VP mirror coordinates are never locked — wrong serve
+  is worse than no serve). `coneRej` in the scan log renamed `outRing`
+  (diagnostic only).
+- Large-residual acquisition: step cap raised to ~7°/tick while the error
+  is >0.12·focal (small corrections keep the smooth cap) — fast, still smooth.
+- aim(245) gate: FROZEN camera (camMoves=0) far from a LIVE body (hp>0,
+  body moving) is a stale READ, not a spectate → `forceCameraReprobe`
+  (recalibrates camera + VP — the log showed vpOff move 0x100→0x30C
+  mid-match too) and the aim pivots on the live body instead of gating.
+  Only a MOVING far camera (real spectate) or hp=0 still gates.
+- Standing enemy → zero lead: if the aim point has not moved for 0.25 s the
+  velocity EMA is zeroed regardless of the tracker ring (kills the
+  `spd=0.0 lead=(1.60,0.23,4.43)` garbage and lets the center-hold engage).
+- touchHold (273) fix: the game integrates only a fraction of each commanded
+  step, so actual camera ≠ commanded BY DESIGN — the old >2.5° test flagged
+  the aim's OWN steer as a finger and yielded constantly (the 22:13 log's
+  "assist YIELDS while steering"). Now only camera motion that is NOT our own
+  commanded direction yields.
+
+ESP (user: "cải tiến code core esp và draw esp hiện đại logic thông minh mượt mà"):
+- Smart box top: the box top is the REAL measured head when a fresh one
+  exists (stand 1.34–1.91 m / crouch ~1.1 m / prone ~0.55–0.8 m); the old
+  fixed +1.62 m remains only as fallback (never a made-up head).
+- No blink: projection hiccup (non-finite / tiny / off-screen) keeps the
+  last good box for 0.35 s via a per-player latch (espGrace counter in the
+  log) instead of dropping it.
+- Edge clamp: a box that still touches the screen is nudged into view
+  (was: whole box dropped once the head left the screen by 100 px).
+- Smoothing: box rect eases toward each new frame (α=0.5, >140 px jump =
+  teleport → snap) — no more vibrating boxes.
+- Death anti-flap (FFDeathDecide): latching dead now needs TWO consecutive
+  dead observations (symmetric with the alive path) — a one-tick recycle/
+  roster byte can no longer grey-out and revive a live enemy.
+- Frozen-eye detector 4 m/2 s → 1.5 m/2 s (a walking player now triggers
+  the derived-eye fallback instead of running on a frozen camera).
+
+Build: clean, 0 errors 0 warnings; deb 161484 B.
