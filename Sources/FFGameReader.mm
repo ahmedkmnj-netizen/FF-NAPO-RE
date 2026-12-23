@@ -5437,253 +5437,295 @@ static BOOL ffPoseDyLookup(uint64_t ent, float *dy) {
 }
 
 // ============================================================================
-// #257 — THE ANIMATED HEAD HITBOX (dump.cs 1337059 + 1495229).
-// Player+0x10D8 PEKMILBONFD : DanceGroupHitbox (MonoBehaviour) carries
-// two CapsuleColliders (+0x28 IMDNCALKGBP / +0x30 AAAEIOPIKLM). The
-// class's own get_HeadCollider() proves ONE of them is the HEAD
-// capsule, and DanceGroupHitbox.Update() re-places both capsules on
-// the animated skeleton EVERY FRAME — the game's own headshot hitbox,
-// the animated head "vị trí thật" the bone arena cannot give
-// (#166-#173: skeleton entries are static bind pose).
-// "KHÔNG ĐOÁN": no offset is trusted up front. The probe reads every
-// float3 in each collider's native window (direct + one pointer hop);
-// a candidate is served ONLY after it PROVES itself on device —
-//   * it moves WITH this body's feet across >= 3 distinct ticks, and
-//   * it agrees (<= 0.30 m) with a concurrent measured head at least
-//     once, OR it sits unambiguously in the head band (dy >= 0.95,
-//     above the body-capsule centre) when no measurement exists.
-// Confirm picks the highest (topmost small part = head, not torso);
-// the offset then latches globally (one collider native layout for
-// every body) and the head is served through the standard gates.
+// #257/#258 — THE ANIMATED HEAD HITBOX (dump.cs 1337059 + 1495229 + 1336283).
+// Player+0x10D8 PEKMILBONFD : DanceGroupHitbox — two CapsuleColliders
+// (+0x28 IMDNCALKGBP / +0x30 AAAEIOPIKLM), one of them THE head capsule
+// (get_HeadCollider()), re-placed on the animated skeleton every frame.
+// #258 — the 11:44 device log went SILENT on this path with no way to
+// tell "dance object null" from "capsule null", and the dump's own
+// hitbox colliders (0xBD8 BNEBOGAOHLN / 0xC00 List<CapsuleCollider>)
+// proved ALIVE (natBox239 C1 reads a head-sized extent 0.07,0.18).
+// So: (1) a probe line prints the WHOLE pointer chain every 60 s even
+// when nothing resolves; (2) the scan also covers the 0xBD8/0xC00
+// natives; (3) pointer hops go two deep (physx actor chains); (4) the
+// candidate sweep stops after 6 empty passes instead of burning CPU
+// forever. Serving rules are unchanged: a candidate proves itself only
+// by moving with the feet across >= 3 ticks and (agreeing <= 0.30 m
+// with a measured head >= once, or sitting unambiguously above the
+// torso band dy >= 0.95 when nothing is measured).
 // ============================================================================
+typedef struct { int kind; int sub; uint64_t nat; } FFDanceSrc;
 typedef struct {
-    uint32_t off;        // byte offset inside the target window
-    int      hop;        // 0 = collider native, 1 = pointer target via pOff
-    uint32_t pOff;       // pointer slot in the native (hop 1)
-    int      field;      // 0x28 / 0x30 — which capsule
+    int      kind, sub;
+    uint32_t off;
+    int      hopN;
+    uint32_t path[2];
     FFVector3 last;
     FFVector3 lastFeet;
-    int      agree;      // feet-motion agreements
-    int      measAgree;  // measured-head agreements
+    int      agree, measAgree;
     CFAbsoluteTime at;
 } FFDanceCand;
-static FFDanceCand sDc[10];
+static FFDanceCand sDc[12];
 static int sDcN = 0;
-static uint32_t sDcOff = 0;
-static int sDcHop = -1;
-static uint32_t sDcPOff = 0;
-static int sDcField = 0;               // confirmed capsule field (0 = none)
-static CFAbsoluteTime sDcSweepAt = 0;
-static CFAbsoluteTime sDcDumpAt = 0;
-static CFAbsoluteTime sDcLogAt = 0;
+static int sDcKind = -1, sDcSub = -1, sDcHopN = -1;
+static uint32_t sDcOff = 0, sDcPath[2] = {0, 0};
+static CFAbsoluteTime sDcSweepAt = 0, sDcDumpAt = 0, sDcLogAt = 0;
+static int sDcSweepTry = 0;
 
+static int ffDanceSrcs(FFMemory *mem, uint64_t ent, FFDanceSrc *out, int max) {
+    int n = 0;
+    uint64_t hb = 0;
+    if ([mem read:ent + OFF_PLAYER_DANCE_HB to:&hb size:8] &&
+        hb > 0x100000000ULL && hb < 0x800000000ULL) {
+        for (int f = 0; f < 2 && n < max; f++) {
+            uint64_t c = 0, nat = 0;
+            if ([mem read:hb + (uint64_t)(f ? OFF_DANCE_CAP_B : OFF_DANCE_CAP_A)
+                       to:&c size:8] &&
+                c > 0x100000000ULL && c < 0x800000000ULL)
+                [mem read:c + OFF_MANAGED_CACHED_PTR to:&nat size:8];
+            if (nat > 0x100000000ULL && nat < 0x800000000ULL) {
+                out[n].kind = 0; out[n].sub = f; out[n].nat = nat; n++;
+            }
+        }
+    }
+    uint64_t c0 = 0, nat0 = 0;
+    if ([mem read:ent + OFF_PLAYER_HITBOX_SINGLE to:&c0 size:8] &&
+        c0 > 0x100000000ULL && c0 < 0x800000000ULL)
+        [mem read:c0 + OFF_MANAGED_CACHED_PTR to:&nat0 size:8];
+    if (nat0 > 0x100000000ULL && nat0 < 0x800000000ULL) {
+        out[n].kind = 1; out[n].sub = 0; out[n].nat = nat0; n++;
+    }
+    uint64_t lst = 0;
+    if ([mem read:ent + OFF_PLAYER_HITBOX_LIST to:&lst size:8] &&
+        lst > 0x100000000ULL && lst < 0x800000000ULL) {
+        uint64_t items = 0; int32_t sz = 0;
+        if ([mem read:lst + 0x10 to:&items size:8] &&
+            [mem read:lst + 0x18 to:&sz size:4] &&
+            items > 0x100000000ULL && items < 0x800000000ULL &&
+            sz > 0 && sz <= 32) {
+            for (int i = 0; i < sz && n < max; i++) {
+                uint64_t e = 0, nat = 0;
+                if ([mem read:items + 0x20 + (uint64_t)i * 8 to:&e size:8] &&
+                    e > 0x100000000ULL && e < 0x800000000ULL)
+                    [mem read:e + OFF_MANAGED_CACHED_PTR to:&nat size:8];
+                if (nat > 0x100000000ULL && nat < 0x800000000ULL) {
+                    out[n].kind = 2; out[n].sub = i; out[n].nat = nat; n++;
+                }
+            }
+        }
+    }
+    return n;
+}
+
+static uint64_t ffDanceBase(FFMemory *mem, uint64_t nat, const uint32_t *path,
+                            int hopN) {
+    uint64_t base = nat;
+    for (int h = 0; h < hopN; h++) {
+        uint64_t t = 0;
+        if (![mem read:base + path[h] to:&t size:8]) return 0;
+        if (t < 0x100000000ULL || t > 0x800000000ULL) return 0;
+        base = t;
+    }
+    return base;
+}
+
+// Scan one window for feet-anchored world triples (the candidate band).
+static void ffDanceScanWin(const uint8_t *buf, int len,
+                           FFDanceSrc s, int hopN, const uint32_t *path,
+                           FFVector3 feet, CFAbsoluteTime now) {
+    for (int o = 0; o + 12 <= len && sDcN < 12; o += 4) {
+        float a, b, d;
+        memcpy(&a, buf + o, 4); memcpy(&b, buf + o + 4, 4);
+        memcpy(&d, buf + o + 8, 4);
+        if (!isfinite(a) || !isfinite(b) || !isfinite(d)) continue;
+        if (fabsf(a) < 0.01f && fabsf(b) < 0.01f && fabsf(d) < 0.01f) continue;
+        if (fabsf(a) > 2000.f || fabsf(d) > 2000.f) continue;
+        if (b < -100.f || b > 2000.f) continue;
+        float dy = b - feet.y;
+        float dx = a - feet.x, dz = d - feet.z;
+        if (dy < 0.35f || dy > 2.35f) continue;
+        if (dx * dx + dz * dz > 0.50f * 0.50f) continue;
+        FFDanceCand *cc = &sDc[sDcN++];
+        memset(cc, 0, sizeof(*cc));
+        cc->kind = s.kind; cc->sub = s.sub;
+        cc->off = (uint32_t)o; cc->hopN = hopN;
+        for (int h = 0; h < hopN && h < 2; h++) cc->path[h] = path[h];
+        cc->last = (FFVector3){ a, b, d };
+        cc->lastFeet = feet; cc->at = now;
+    }
+}
+
+// ============================================================================
+// ffDanceHeadFor: — the animated head capsule's world triple. Until the
+// recipe proves itself this runs the candidate sweep + validation; once
+// confirmed it is a straight read through the latched recipe.
+// ============================================================================
 - (BOOL)ffDanceHeadFor:(uint64_t)ent feet:(FFVector3)feet out:(FFVector3 *)out {
     if (!ent || !out) return NO;
     FFMemory *mem = [FFMemory shared];
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
 
-    // ---- the two capsule natives (managed collider → m_CachedPtr) ----
-    uint64_t hb = 0;
-    if (![mem read:ent + OFF_PLAYER_DANCE_HB to:&hb size:8]) return NO;
-    if (hb < 0x100000000ULL || hb > 0x800000000ULL) return NO;
-    uint64_t cn[2] = {0, 0};
-    for (int f = 0; f < 2; f++) {
-        uint64_t c = 0, nat = 0;
-        if ([mem read:hb + (uint64_t)(f ? OFF_DANCE_CAP_B : OFF_DANCE_CAP_A)
-                   to:&c size:8] &&
-            c > 0x100000000ULL && c < 0x800000000ULL)
-            [mem read:c + OFF_MANAGED_CACHED_PTR to:&nat size:8];
-        if (nat > 0x100000000ULL && nat < 0x800000000ULL) cn[f] = nat;
-    }
-    if (!cn[0] && !cn[1]) return NO;
+    FFDanceSrc src[12];
+    int nSrc = ffDanceSrcs(mem, ent, src, 12);
 
-    // ---- CONFIRMED: straight read + standard gates ------------------
-    if (sDcField) {
-        int f = (sDcField == OFF_DANCE_CAP_B) ? 1 : 0;
-        if (!cn[f]) return NO;
-        uint64_t base = cn[f];
-        if (sDcHop == 1) {
-            uint64_t t = 0;
-            if (![mem read:base + sDcPOff to:&t size:8]) return NO;
-            if (t < 0x100000000ULL || t > 0x800000000ULL) return NO;
-            base = t;
-        }
-        float w[3];
-        if (![mem read:base + sDcOff to:w size:12]) return NO;
-        if (!isfinite(w[0]) || !isfinite(w[1]) || !isfinite(w[2])) return NO;
-        if (fabsf(w[0]) > 2000.f || fabsf(w[2]) > 2000.f) return NO;
-        if (w[1] < -100.f || w[1] > 2000.f) return NO;
-        float dy = w[1] - feet.y;
-        float dx = w[0] - feet.x, dz = w[2] - feet.z;
-        float lat = sqrtf(dx * dx + dz * dz);
-        if (dy < 0.28f || dy > 2.35f || lat > 0.75f) return NO;
-        *out = (FFVector3){ w[0], w[1], w[2] };
-        if (now - sDcLogAt > 8.0) {
-            sDcLogAt = now;
-            void (^hd)(NSString *) = self.logHandler;
-            if (hd) hd([NSString stringWithFormat:
-                @"danceHead: e=0x%llX head=(%.2f,%.2f,%.2f) dy=%.2f lat=%.2f "
-                @"src=hitbox f=0x%X nat+0x%X hop=%d",
-                (unsigned long long)ent, (double)w[0], (double)w[1],
-                (double)w[2], (double)dy, (double)lat,
-                (unsigned)sDcField, (unsigned)sDcOff, sDcHop]);
-        }
-        return YES;
-    }
-
-    // ---- one-shot window dump (hex + float3) — the layout evidence --
+    // ---- 60 s chain diagnostics — NEVER silent --------------------
     if (now - sDcDumpAt > 60.0) {
         sDcDumpAt = now;
-        for (int f = 0; f < 2; f++) {
-            if (!cn[f]) continue;
-            uint8_t buf[0x120];
-            memset(buf, 0, sizeof(buf));
-            if (![mem read:cn[f] to:buf size:0x120]) continue;
-            NSMutableString *ms = [NSMutableString stringWithFormat:
-                @"danceDump: f=0x%X nat=0x%llX e=0x%llX",
-                (unsigned)(f ? OFF_DANCE_CAP_B : OFF_DANCE_CAP_A),
-                (unsigned long long)cn[f], (unsigned long long)ent];
-            for (int o = 0; o < 0x120; o += 8) {
-                uint64_t q; memcpy(&q, buf + o, 8);
-                [ms appendFormat:@" [%X]=0x%llX", (unsigned)o,
-                    (unsigned long long)q];
-            }
-            void (^hd)(NSString *) = self.logHandler;
-            if (hd) hd(ms);
+        uint64_t hb = 0, capA = 0, capB = 0, one = 0, lst = 0;
+        [mem read:ent + OFF_PLAYER_DANCE_HB to:&hb size:8];
+        if (hb > 0x100000000ULL && hb < 0x800000000ULL) {
+            [mem read:hb + OFF_DANCE_CAP_A to:&capA size:8];
+            [mem read:hb + OFF_DANCE_CAP_B to:&capB size:8];
         }
+        [mem read:ent + OFF_PLAYER_HITBOX_SINGLE to:&one size:8];
+        [mem read:ent + OFF_PLAYER_HITBOX_LIST to:&lst size:8];
+        void (^hd)(NSString *) = self.logHandler;
+        if (hd) hd([NSString stringWithFormat:
+            @"danceProbe: e=0x%llX dance=0x%llX capA=0x%llX capB=0x%llX "
+            @"single=0x%llX list=0x%llX natives=%d cand=%d conf=%d",
+            (unsigned long long)ent, (unsigned long long)hb,
+            (unsigned long long)capA, (unsigned long long)capB,
+            (unsigned long long)one, (unsigned long long)lst,
+            nSrc, sDcN, sDcKind >= 0 ? 1 : 0]);
     }
 
-    // ---- PROBE / VALIDATE ------------------------------------------
-    if (sDcN == 0) {
-        if (now - sDcSweepAt < 0.25) return NO;
-        sDcSweepAt = now;
-        for (int f = 0; f < 2; f++) {
-            if (!cn[f]) continue;
-            uint8_t buf[0x120];
-            memset(buf, 0, sizeof(buf));
-            if (![mem read:cn[f] to:buf size:0x120]) continue;
-            for (int o = 0; o + 12 <= 0x120 && sDcN < 10; o += 4) {
-                float a, b, d;
-                memcpy(&a, buf + o, 4);
-                memcpy(&b, buf + o + 4, 4);
-                memcpy(&d, buf + o + 8, 4);
-                if (!isfinite(a) || !isfinite(b) || !isfinite(d)) continue;
-                if (fabsf(a) < 0.01f && fabsf(b) < 0.01f &&
-                    fabsf(d) < 0.01f) continue;
-                if (fabsf(a) > 2000.f || fabsf(d) > 2000.f) continue;
-                float dy = b - feet.y;
-                float dx = a - feet.x, dz = d - feet.z;
-                if (dy < 0.35f || dy > 2.35f) continue;
-                if (dx * dx + dz * dz > 0.50f * 0.50f) continue;
-                FFDanceCand *cc = &sDc[sDcN++];
-                memset(cc, 0, sizeof(*cc));
-                cc->off = (uint32_t)o; cc->hop = 0; cc->pOff = 0;
-                cc->field = f ? OFF_DANCE_CAP_B : OFF_DANCE_CAP_A;
-                cc->last = (FFVector3){ a, b, d };
-                cc->lastFeet = feet; cc->at = now;
+    if (!nSrc) return NO;
+
+    // ---- CONFIRMED: straight read + the standard gates ------------
+    if (sDcKind >= 0) {
+        for (int i = 0; i < nSrc; i++) {
+            if (src[i].kind != sDcKind || src[i].sub != sDcSub) continue;
+            uint64_t base = ffDanceBase(mem, src[i].nat, sDcPath, sDcHopN);
+            if (!base) return NO;
+            float w[3];
+            if (![mem read:base + sDcOff to:w size:12]) return NO;
+            if (!isfinite(w[0]) || !isfinite(w[1]) || !isfinite(w[2])) return NO;
+            if (fabsf(w[0]) > 2000.f || fabsf(w[2]) > 2000.f) return NO;
+            if (w[1] < -100.f || w[1] > 2000.f) return NO;
+            float dy = w[1] - feet.y;
+            float dx = w[0] - feet.x, dz = w[2] - feet.z;
+            float lat = sqrtf(dx * dx + dz * dz);
+            if (dy < 0.28f || dy > 2.35f || lat > 0.75f) return NO;
+            *out = (FFVector3){ w[0], w[1], w[2] };
+            if (now - sDcLogAt > 8.0) {
+                sDcLogAt = now;
+                void (^hd)(NSString *) = self.logHandler;
+                if (hd) hd([NSString stringWithFormat:
+                    @"danceHead: e=0x%llX head=(%.2f,%.2f,%.2f) dy=%.2f "
+                    @"lat=%.2f src=hitbox kind=%d sub=%d nat+0x%X hopN=%d",
+                    (unsigned long long)ent, (double)w[0], (double)w[1],
+                    (double)w[2], (double)dy, (double)lat,
+                    sDcKind, sDcSub, (unsigned)sDcOff, sDcHopN]);
             }
-            for (int p = 0; p + 8 <= 0x120 && sDcN < 10; p += 8) {
-                uint64_t t; memcpy(&t, buf + p, 8);
-                if (t < 0x100000000ULL || t > 0x800000000ULL) continue;
-                uint8_t tb[0x60];
-                memset(tb, 0, sizeof(tb));
-                if (![mem read:t to:tb size:0x60]) continue;
-                for (int o = 0; o + 12 <= 0x60 && sDcN < 10; o += 4) {
-                    float a, b, d;
-                    memcpy(&a, tb + o, 4);
-                    memcpy(&b, tb + o + 4, 4);
-                    memcpy(&d, tb + o + 8, 4);
-                    if (!isfinite(a) || !isfinite(b) || !isfinite(d)) continue;
-                    if (fabsf(a) < 0.01f && fabsf(b) < 0.01f &&
-                        fabsf(d) < 0.01f) continue;
-                    if (fabsf(a) > 2000.f || fabsf(d) > 2000.f) continue;
-                    float dy = b - feet.y;
-                    float dx = a - feet.x, dz = d - feet.z;
-                    if (dy < 0.35f || dy > 2.35f) continue;
-                    if (dx * dx + dz * dz > 0.50f * 0.50f) continue;
-                    FFDanceCand *cc = &sDc[sDcN++];
-                    memset(cc, 0, sizeof(*cc));
-                    cc->off = (uint32_t)o; cc->hop = 1;
-                    cc->pOff = (uint32_t)p;
-                    cc->field = f ? OFF_DANCE_CAP_B : OFF_DANCE_CAP_A;
-                    cc->last = (FFVector3){ a, b, d };
-                    cc->lastFeet = feet; cc->at = now;
-                }
-            }
-        }
-        if (sDcN) {
-            void (^hd)(NSString *) = self.logHandler;
-            if (hd) hd([NSString stringWithFormat:
-                @"danceHead: %d candidate(s) in body band (0.35-2.35 m) — "
-                @"validating feet-motion + measured-head agreement", sDcN]);
+            return YES;
         }
         return NO;
     }
 
-    // validation pass over the candidates (cheap: one read each)
-    FFVector3 mh; float mAge = 0;
-    BOOL haveMeas = [self ffLastHeadFor:ent head:&mh ageS:&mAge] && mAge < 2.5f;
-    int bestI = -1; float bestScore = -1;
+    // ---- PROBE / VALIDATE ----------------------------------------
+    if (sDcN == 0) {
+        if (sDcSweepTry >= 6) return NO;          // #258 exhausted
+        if (now - sDcSweepAt < 0.25) return NO;
+        sDcSweepAt = now; sDcSweepTry++;
+        for (int si = 0; si < nSrc && sDcN < 12; si++) {
+            uint8_t buf[0x120];
+            memset(buf, 0, sizeof(buf));
+            if (![mem read:src[si].nat to:buf size:0x120]) continue;
+            ffDanceScanWin(buf, 0x120, src[si], 0, NULL, feet, now);
+            for (int p = 0; p + 8 <= 0x120 && sDcN < 12; p += 8) {
+                uint64_t t; memcpy(&t, buf + p, 8);
+                if (t < 0x100000000ULL || t > 0x800000000ULL) continue;
+                uint8_t tb[0x80];
+                memset(tb, 0, sizeof(tb));
+                if (![mem read:t to:tb size:0x80]) continue;
+                uint32_t path1[2] = { (uint32_t)p, 0 };
+                ffDanceScanWin(tb, 0x80, src[si], 1, path1, feet, now);
+                for (int p2 = 0; p2 + 8 <= 0x80 && sDcN < 12; p2 += 8) {
+                    uint64_t t2; memcpy(&t2, tb + p2, 8);
+                    if (t2 < 0x100000000ULL || t2 > 0x800000000ULL) continue;
+                    uint8_t tc[0x40];
+                    memset(tc, 0, sizeof(tc));
+                    if (![mem read:t2 to:tc size:0x40]) continue;
+                    uint32_t path2[2] = { (uint32_t)p, (uint32_t)p2 };
+                    ffDanceScanWin(tc, 0x40, src[si], 2, path2, feet, now);
+                }
+            }
+        }
+        void (^hd)(NSString *) = self.logHandler;
+        if (sDcN) {
+            if (hd) hd([NSString stringWithFormat:
+                @"danceHead: %d candidate(s) found on %d collider native(s) "
+                @"(sweep %d) — validating against feet + measured head",
+                sDcN, nSrc, sDcSweepTry]);
+        } else if (sDcSweepTry >= 6) {
+            if (hd) hd([NSString stringWithFormat:
+                @"danceHead: sweep EXHAUSTED after 6 passes over %d collider "
+                @"native(s) — no feet-anchored world triple reachable in the "
+                @"capsule windows; record chains stay the head source", nSrc]);
+        }
+        return NO;
+    }
+
+    // ---- VALIDATE the candidates ---------------------------------
+    int okIdx = -1;
+    FFVector3 mh = {0.f, 0.f, 0.f};
+    [self ffLastHeadFor:ent head:&mh ageS:NULL];
+    int haveM = (fabsf(mh.x) + fabsf(mh.y) + fabsf(mh.z)) > 0.01f;
     for (int i = 0; i < sDcN; i++) {
         FFDanceCand *cc = &sDc[i];
-        uint64_t base = cn[(cc->field == OFF_DANCE_CAP_B) ? 1 : 0];
-        if (!base) continue;
-        if (cc->hop == 1) {
-            uint64_t t = 0;
-            if (![mem read:base + cc->pOff to:&t size:8] ||
-                t < 0x100000000ULL || t > 0x800000000ULL) continue;
-            base = t;
+        int si = -1;
+        for (int k = 0; k < nSrc; k++) {
+            if (src[k].kind == cc->kind && src[k].sub == cc->sub) { si = k; break; }
         }
+        if (si < 0) continue;
+        uint64_t base = ffDanceBase(mem, src[si].nat, cc->path, cc->hopN);
+        if (!base) continue;
         float w[3];
         if (![mem read:base + cc->off to:w size:12]) continue;
         if (!isfinite(w[0]) || !isfinite(w[1]) || !isfinite(w[2])) continue;
-        float dx = w[0] - feet.x, dy = w[1] - feet.y, dz = w[2] - feet.z;
-        if (dy < 0.35f || dy > 2.35f || dx * dx + dz * dz > 0.50f * 0.50f) {
-            cc->agree = 0;
-            continue;
-        }
-        // (a) measured-head agreement
-        if (haveMeas) {
-            float mx = w[0] - mh.x, my = w[1] - mh.y, mz = w[2] - mh.z;
-            if (mx * mx + my * my + mz * mz <= 0.30f * 0.30f) {
-                cc->measAgree++;
-                cc->agree++;
-            } else {
-                cc->agree = 0;         // tracks the body but not the head
-                cc->last = (FFVector3){ w[0], w[1], w[2] };
-                cc->lastFeet = feet;
-                continue;
-            }
-        } else {
-            // (b) feet-motion tracking (no measurement available)
-            float fdx = feet.x - cc->lastFeet.x,
-                  fdz = feet.z - cc->lastFeet.z;
-            float fm = sqrtf(fdx * fdx + fdz * fdz);
-            if (fm >= 0.15f) {
-                float cdx = w[0] - cc->last.x, cdz = w[2] - cc->last.z;
-                float cm = sqrtf(cdx * cdx + cdz * cdz);
-                if (fabsf(cm - fm) <= 0.25f) cc->agree++;
-                else cc->agree = 0;
+        if (fabsf(w[0]) > 2000.f || fabsf(w[2]) > 2000.f) continue;
+        if (w[1] < -100.f || w[1] > 2000.f) continue;
+        float dfeet = sqrtf((w[0] - cc->lastFeet.x) * (w[0] - cc->lastFeet.x) +
+                            (w[2] - cc->lastFeet.z) * (w[2] - cc->lastFeet.z));
+        if (dfeet > 0.012f) {
+            cc->agree++;
+            cc->lastFeet = feet;
+            if (haveM) {
+                float g = sqrtf((w[0] - mh.x) * (w[0] - mh.x) +
+                                (w[1] - mh.y) * (w[1] - mh.y) +
+                                (w[2] - mh.z) * (w[2] - mh.z));
+                if (g < 0.30f) cc->measAgree++;
             }
         }
         cc->last = (FFVector3){ w[0], w[1], w[2] };
-        cc->lastFeet = feet; cc->at = now;
-        if (cc->agree >= 3 && (cc->measAgree >= 1 || dy >= 0.95f)) {
-            float score = (float)(cc->measAgree * 10 + cc->agree) * 100.f + dy;
-            if (score > bestScore) { bestScore = score; bestI = i; }
+        cc->at = now;
+        float dy = w[1] - feet.y;
+        float dx = w[0] - feet.x, dz = w[2] - feet.z;
+        float lat = sqrtf(dx * dx + dz * dz);
+        if (dy < 0.35f || dy > 2.35f || lat > 0.50f) continue;
+        if (cc->agree < 3) continue;
+        if (cc->measAgree < 1 && dy < 0.95f) continue;
+        if (okIdx < 0 || cc->last.y > sDc[okIdx].last.y) {
+            okIdx = i;
         }
     }
-    if (bestI >= 0) {
-        FFDanceCand *cc = &sDc[bestI];
-        sDcField = cc->field; sDcOff = cc->off;
-        sDcHop = cc->hop; sDcPOff = cc->pOff;
+    if (okIdx >= 0) {
+        FFDanceCand *cc = &sDc[okIdx];
+        sDcKind = cc->kind; sDcSub = cc->sub;
+        sDcOff = cc->off; sDcHopN = cc->hopN;
+        sDcPath[0] = cc->path[0]; sDcPath[1] = cc->path[1];
+        *out = cc->last;
         void (^hd)(NSString *) = self.logHandler;
         if (hd) hd([NSString stringWithFormat:
-            @"danceHead: CONFIRMED f=0x%X nat+0x%X hop=%d pOff=0x%X "
-            @"(agree=%d measAgree=%d dy=%.2f) — the animated head hitbox "
-            @"is now served", (unsigned)cc->field, (unsigned)cc->off,
-            cc->hop, (unsigned)cc->pOff, cc->agree, cc->measAgree,
-            (double)(cc->last.y - feet.y)]);
+            @"danceHead: CONFIRMED e=0x%llX head=(%.2f,%.2f,%.2f) dy=%.2f "
+            @"kind=%d sub=%d nat+0x%X hopN=%d path=(0x%X,0x%X) "
+            @"agree=%d measAgree=%d",
+            (unsigned long long)ent, (double)cc->last.x, (double)cc->last.y,
+            (double)cc->last.z, (double)(cc->last.y - feet.y),
+            cc->kind, cc->sub, (unsigned)cc->off, cc->hopN,
+            (unsigned)cc->path[0], (unsigned)cc->path[1],
+            cc->agree, cc->measAgree]);
+        return YES;
     }
     return NO;
 }

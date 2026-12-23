@@ -558,3 +558,39 @@ wrong offsets, NOT against this resolver.
 - `headTrk(204)` stats are now PER-TARGET (`per-target=`): the old line aggregated every body, so
   `fresh=94% target=X` flattered a target whose own latch was empty (hold[none]=96 while the global
   number looked healthy).
+
+---
+
+# 258 — Đọc đúng log 11:44–11:47 (build 257): nhảy lock, pivot tự-bắn, và đường dance-head bị câm
+
+## 11:44–11:47 — Ba lỗi hệ thống, KHÔNG phải lỗi aim
+
+1. **Lock zombie trên entity đã recycle.** `aim: target position jump 94.2m
+   rejected (kept -33.5,...)` rồi lock giữ Xúc Xích Xông Hói Thẳng 3 s với
+   `hold[none]` 460→553 (`NO measured head ... aim holds`) — người dùng thấy
+   "aim lúc được lúc không". **258**: guard nhảy vị trí >25 m hủy
+   stickiness + dwell 0.5 s → địch đo được gần hơn接管 ngay.
+2. **Torn-pivot guard tự bắn chính mình.** `aim(252): steer held — camera
+   pivot jumped >5m` đúng tick sau cú snap 42°/tick CỦA AIM (nguồn eye
+   proj↔camPose đảo trong 1 tick, hai nguồn cách nhau mét). **258**: chỉ so
+   pivot cùng nguồn; đổi nguồn = re-seed, không torn. + `dView` wrap
+   [-180,180] (artifact -305.6°).
+3. **Đường dance-head CÂM.** 0 dòng `danceDump:`/`danceHead:` trong 3 phút —
+   vì gate chẩn đoán đặt SAU các return null: không thể phân biệt "dance
+   object null" / "capsule null" / "không có world triple". **258**:
+   - `danceProbe:` in TOÀN BỘ chuỗi con trỏ (dance/capA/capB/single/list +
+     số native) mỗi 60 s **kể cả khi mọi thứ null** — log sau sẽ tự nói;
+   - quét thêm **0xBD8 CapsuleCollider + 0xC00 List<CapsuleCollider>**
+     (natBox239 chứng minh alive, C1 extent 0.07,0.18 = đầu);
+   - pointer hop sâu tới 2 (chuỗi PhysX actor);
+   - sweep ngừng sau 6 lượt rỗng (`danceHead: sweep EXHAUSTED`) — không
+     đốt CPU vô hạn.
+
+## Bằng chứng 11:44 giữ nguyên
+- lock err 12.1°→1.4°/0.1°, `hSrc=track hH=1.28/1.33/1.34` — bản thân
+  việc ĐO đầu vẫn đúng; vấn đề là phủ đo (aim tick bị hold).
+- posePos credited=2 / foreign=4424 / latRej=4424 — pool far-field rác.
+- NatBox239 C0..C9 alive; C1 head-sized.
+
+## Trạng thái: build 258 local xanh. Đầu THẬT = record chain (giữ nguyên);
+hitbox/collider path mở rộng + có chẩn đoán; tuyệt đối không fabricate.

@@ -724,6 +724,15 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                 best = p; bestWorld = pDist; bestDist = dist;
             }
         }
+        // #258 — TELEPORT/RECYCLE UNSTICK. A target whose position jumps
+        // > 25 m in one tick is not the body we locked (entity recycle,
+        // respawn, death cam) — the 11:45 log sat ~3 s on a 94 m-jumped
+        // lock while hold[none] climbed ("aim lúc được lúc không"). The
+        // jump guard below stamps this clock; for the next 0.5 s neither
+        // the anti-flicker sticky nor the dwell may resurrect the old
+        // lock — a measured enemy in the cone takes over immediately.
+        static CFAbsoluteTime sTgtRecycleAt = 0;
+        BOOL tgtRecycled = (nowT - sTgtRecycleAt) < 0.5;
         // #132 sticky: keep the previous target while it stays within
         // 15% of the nearest candidate (anti-flicker); a clearly closer
         // enemy takes over.
@@ -732,7 +741,7 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
         // lock does NOT drift to a second enemy under the zoom.
         BOOL scoped = [reader scopedViewActive]; // #144: YES while scoped
         float stickyPct = scoped ? 1.04f : 1.15f;
-        if (lockP && best && lockP != best &&
+        if (lockP && best && lockP != best && !tgtRecycled &&
             lockWorld <= bestWorld * stickyPct) {
             best = lockP; bestDist = lockDist; bestWorld = lockWorld;
         }
@@ -767,7 +776,7 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
             BOOL muchCloser = lockP && best && lockP != best &&
                               bestWorld < lockWorld * 0.40f;
             if (lockP && sDwellAd == lockP.address &&
-                (nowT - sDwellAt) < DWELL && !muchCloser) {
+                (nowT - sDwellAt) < DWELL && !muchCloser && !tgtRecycled) {
                 best = lockP; bestDist = lockDist; bestWorld = lockWorld;
             }
             if (!best || best.address != sDwellAd) {
@@ -876,6 +885,7 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                 float gj = sqrtf(gjx * gjx + gjy * gjy + gjz * gjz);
                 if (sameE && gdt < 0.25f && gj > 2.0f) {
                     sTgtGRej++;
+                    if (gj > 25.0f) sTgtRecycleAt = nowT;   // #258 unstick
                     if (sTgtGRej > sTgtGRejMax) sTgtGRejMax = sTgtGRej;
                     wp = sTgtGP;                 // keep the last good feet
                     if (nowT - sTgtGLog > 5.0) {
@@ -1926,14 +1936,17 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
             {
                 static FFVector3 sPivotPrev = {0.f, 0.f, 0.f};
                 static CFAbsoluteTime sPivotPrevAt = 0;
-                // #253 — only a CONTIGUOUS tick-to-tick jump tears the
-                // pivot. The aim idles between bursts (pick/engagement
-                // gates return before this), so the previous sample can be
-                // seconds old — the 04:13 log showed `steer held` on the
-                // FIRST tick of every engagement (a normal walk while idle
-                // looked like a 5 m teleport) and the aim visibly lagged
-                // its own attacks. Samples ≥ 0.15 s apart just re-seed.
-                if (sPivotPrevAt > 0 && (nowT - sPivotPrevAt) < 0.15) {
+                // #258 — A SOURCE FLAP IS NOT A TORN READ. The 11:45 log
+                // held the steer mid-engagement (`steer held` right after
+                // our own 42°/tick snap) because the eye source swapped
+                // proj↔camPose in one tick and the two sources' pivots sit
+                // metres apart. Compare ONLY same-source samples; a source
+                // change re-seeds instead of tearing (a real teleport moves
+                // one source's own pivot >5 m and still tears).
+                static int sPivotPrevSrc = -1;
+                int psrcNow = srcFromCamPose ? 1 : 0;
+                if (sPivotPrevAt > 0 && (nowT - sPivotPrevAt) < 0.15 &&
+                    sPivotPrevSrc == psrcNow) {
                     float ppx = aimSrc.x - sPivotPrev.x;
                     float ppy = aimSrc.y - sPivotPrev.y;
                     float ppz = aimSrc.z - sPivotPrev.z;
@@ -1942,6 +1955,7 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                     sPivotTorn = NO;
                 }
                 sPivotPrev = aimSrc; sPivotPrevAt = nowT;
+                sPivotPrevSrc = psrcNow;
             }
         }
         // ============================================================
@@ -2221,6 +2235,12 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                     FFAimCoreQuatYawPitch(rbq, &rYaw, &rPit);
                     BOOL camOK = [reader camYawPitchYaw:&camY pitch:&camP];
                     camY *= 57.29578f; camP *= 57.29578f;
+                    // #258 — wrap dView into [-180,180]: the raw yaw delta
+                    // printed -305.6° mid-engagement (a 54° error) and read
+                    // like a catastrophic drift in the log.
+                    float dViewN = camY - wYaw;
+                    while (dViewN > 180.f) dViewN -= 360.f;
+                    while (dViewN < -180.f) dViewN += 360.f;
                     void (^hAC)(NSString *) = reader.logHandler;
                     // #220 — FFBoneTRSStatus appended: the native-TRS
                     // composer (real animated bone chain) has been
@@ -2236,7 +2256,7 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                         @"aimChk: wrote=(%.1f,%.1f) readback=(%.1f,%.1f) "
                         @"cam=(%.1f,%.1f) camOK=%d dView=%.1f dStick=%.1f",
                         wYaw, wPit, rYaw, rPit, camY, camP, camOK ? 1 : 0,
-                        camY - wYaw, rYaw - wYaw]);
+                        dViewN, rYaw - wYaw]);
                     {   // #206 — the two numbers that settle it
                         float vfa[3] = {0.f, 0.f, 0.f};
                         float dReal = -1.f;
