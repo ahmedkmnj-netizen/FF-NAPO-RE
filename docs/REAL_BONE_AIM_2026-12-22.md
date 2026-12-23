@@ -828,3 +828,32 @@ Sweep 264 EXHAUSTED là đúng (entry local fail band world). Aim
 chain-based vẫn phục vụ (locks err 1–12° hSrc=track). Log sau:
 `bmE…` + `bmYScan` = bản đồ xương đầy đủ; nếu compose CONFIRMED →
 nguồn đầu thật toàn thời gian.
+
+---
+
+# 266 — SỰ THẬT bmE: entry = local TRS — "y=1.00" là QUATERNION W, aim ngực bị GIẾT
+
+Log 16:13–16:14 (build 265) giải mã xong:
+- `bmE41: (-0.14,-0.01,0|0.34,0.04,-0.13,0.93|1,1,1,0)` — 48-byte entry =
+  **[pos(3) pad | QUAT(4) | scale(3) pad]** — quaternions unit-norm, scale 111.
+- Tri (12,28,44) = (pad, **quat.w**, pad) — quat.w ≈ 1.00 khi xương chưa xoay
+  = **điểm phục vụ hằng số feet+(0,1.00,0) = AIM NGỰC** (mọi log aimHead
+  off=(0.00,1.00,0.00) src=9). Toàn bộ "compose 264/265" là ảo giác quat.w
+  ("feet+0.97 khớp head 3cm x/z" là cộng 0 — tất yếu).
+- bmYScan 265 đọc +28 = quat.w (không phải pos.y) — đã sửa +4 (f[1]).
+
+## Build 266 — FORWARD KINEMATICS chuỗi xương thật
+- **ffBmFk**: đi chuỗi parent `t1=*(node+0x10) → parent=*(t1+0x90)`; mỗi cấp
+  đọc entry local TRS qua `S=*(T+0x38); idx=*(u32)(T+0x40); ri=matrixIndices[idx]`;
+  **world = feet + Σ R_parent·pos_local, R tích luỹ quaternion** — đúng cách
+  engine dựng xương. Anchor bắt buộc: chuỗi phải kết thúc tại parent vô danh /
+  không-resolve (entity transform) — truncate giữa xương = REJECT (không đoán).
+- **Chống giả lập siết chặt**: FK BẮT BUỘC đồng ý ≤0.50 m với head đo được
+  (≥2 tick rời) mới serve — compose không bao giờ được tin mù; sai thì HOLD.
+- Xoá toàn bộ recipe-sweep (nguồn của hằng số ngực). Probe thêm `bmChain:` dump
+  từng cấp (pos+quat) + `bmPY(localY)` bản đồ 108 entry thật.
+
+## Cảnh báo người dùng
+Build 265 đã aim vào **ngực** (hằng số feet+1.00) — đúng như bạn báo. Build
+266 xoá nó hoàn toàn; nếu FK chuỗi xương khớp đo đạc → aim đi theo đầu thật
+của game; nếu không khớp → giữ yên (không bao giờ aim sai).

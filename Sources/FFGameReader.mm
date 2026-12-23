@@ -5732,62 +5732,23 @@ static int ffBmEntryTri(FFMemory *mem, uint64_t list, uint32_t idx,
 
 // The game's own read, extended with the grounded compose:
 // world = rootPos (+ Ryaw) * local. Returns the WORLD triple.
-static int ffBoneMatTry(FFMemory *mem, uint64_t T, uint64_t rootT,
-                        const FFBmRecipe *r, FFVector3 feet, FFVector3 *out) {
-    if (!T) return 0;
-    uint64_t S = 0, list = 0, inds = 0;
-    uint32_t idx = 0, realIdx;
-    if (![mem read:T + OFF_XFORM_MATRIX to:&S size:8]) return 0;
-    if (S < 0x100000000ULL || S > 0x800000000ULL) return 0;
-    if (![mem read:T + OFF_XFORM_INDEX to:&idx size:4]) return 0;
-    if (idx > 4096u) return 0;
-    if (![mem read:S + (uint64_t)r->listSlot to:&list size:8]) return 0;
-    if (list < 0x100000000ULL || list > 0x800000000ULL) return 0;
-    realIdx = idx;
-    if (r->remap) {
-        if (![mem read:S + OFF_XFORM_MATRIX_INDICES to:&inds size:8]) return 0;
-        if (inds < 0x100000000ULL || inds > 0x800000000ULL) return 0;
-        uint32_t ri = 0;
-        if (![mem read:inds + (uint64_t)idx * 4ULL to:&ri size:4]) return 0;
-        if (ri > 4096u) return 0;
-        realIdx = ri;
-    }
-    FFVector3 l;
-    if (!ffBmEntryTri(mem, list, realIdx, r->stride, r->tri, &l)) return 0;
-    if (r->compose == 0) {
-        *out = l;
-        return 1;
-    }
-    FFVector3 w = l;
-    if (r->compose == 2) {
-        // Body yaw from the root node's rotation (trs rot @ node+0xDC).
-        float q[4] = {0.f, 0.f, 0.f, 1.f};
-        if (rootT && [mem read:rootT to:q size:16] &&
-            isfinite(q[0]) && isfinite(q[1]) && isfinite(q[2]) && isfinite(q[3])) {
-            float yaw = atan2f(2.f * (q[3] * q[1] + q[0] * q[2]),
-                               1.f - 2.f * (q[1] * q[1] + q[2] * q[2]));
-            float c = cosf(yaw), s = sinf(yaw);
-            w.x = l.x * c + l.z * s;
-            w.z = -l.x * s + l.z * c;
-        }
-    }
-    w.x += feet.x; w.y += feet.y; w.z += feet.z;
-    if (!ffBmValid(w.x, w.y, w.z)) return 0;
-    *out = w;
-    return 1;
-}
-
-// RAW dumps — never filtered.
-static NSString *ffBoneMatQ(FFMemory *mem, uint64_t base) {
-    if (!base) return @"-";
-    NSMutableString *s = [NSMutableString new];
-    for (int off = 0x10; off <= 0x60; off += 8) {
-        uint64_t q = 0;
-        [mem read:base + (uint64_t)off to:&q size:8];
-        [s appendFormat:@" %X=0x%llX", off, (unsigned long long)q];
-    }
-    return s;
-}
+// ============================================================================
+// #261-#266 — THE HEAD-BONE MATRIX READ (layout decoded by the 263-265 probes)
+//   S = *(T+OFF_XFORM_MATRIX); transformIndex = *(u32)(T+OFF_XFORM_INDEX);
+//   realIdx = matrixIndices[transformIndex]; entry = matrixList[realIdx],
+//   each entry 48 bytes of LOCAL TRS (264/265 trap: the (12,28,44) triple is
+//   (pad, quat.w, pad) — quat.w ≈ 1.00 on an unrotated bone produced the fake
+//   constant "head at feet+1.00" = the chest aim):
+//     f[0..2] local position, f[3] pad,
+//     f[4..7] local rotation QUATERNION, f[8..10] scale, f[11] pad.
+//   The head world = FORWARD KINEMATICS over the transform parent chain
+//   (t1 = *(node+OFF_NODE_TRANSFORM); parent = *(t1+0x90)): each level adds
+//   its local position rotated by the accumulated parent rotation, anchored
+//   at the entity's feet (the top level's parent = the entity transform).
+//   Serve gate: the compose MUST agree with a measured head (≤0.50 m over
+//   ≥2 distinct ticks) — never trusted blind, never fabricated. If the chain
+//   or its anchor is unreadable the call fails and the ladder holds.
+// ============================================================================
 
 static NSString *ffBm12(FFMemory *mem, uint64_t a) {
     float f[12] = {0};
@@ -5799,6 +5760,132 @@ static NSString *ffBm12(FFMemory *mem, uint64_t a) {
         (double)f[8], (double)f[9], (double)f[10], (double)f[11]];
 }
 
+static uint64_t sFkAddr[8];
+static FFVector3 sFkLast[8];
+static FFVector3 sFkLastFeet[8];
+static int       sFkAgree[8];
+static int       sFkMeas[8];
+static CFAbsoluteTime sFkAt[8];
+static int       sFkN = 0;
+
+// One 48-byte local-TRS entry: position + unit quaternion.
+static int ffBmEntry(FFMemory *mem, uint64_t list, uint32_t realIdx,
+                     float pos[3], float quat[4]) {
+    float f[12] = {0};
+    if (!list || realIdx > 4096u) return 0;
+    if (![mem read:list + (uint64_t)realIdx * 48ULL to:f size:48]) return 0;
+    for (int i = 0; i < 12; i++) if (!isfinite(f[i])) return 0;
+    float n2 = f[4]*f[4] + f[5]*f[5] + f[6]*f[6] + f[7]*f[7];
+    if (n2 < 0.5f || n2 > 1.5f) return 0;
+    pos[0] = f[0]; pos[1] = f[1]; pos[2] = f[2];
+    quat[0] = f[4]; quat[1] = f[5]; quat[2] = f[6]; quat[3] = f[7];
+    return 1;
+}
+
+// One transform (t1) -> its matrix-list entry slot.
+static int ffBmResolve(FFMemory *mem, uint64_t t1,
+                       uint64_t *outList, uint32_t *outRi) {
+    uint64_t T = 0, S = 0, list = 0, inds = 0;
+    uint32_t idx = 0, ri = 0;
+    if (!t1) return 0;
+    if (![mem read:t1 + OFF_MANAGED_CACHED_PTR to:&T size:8]) return 0;
+    if (T < 0x100000000ULL || T > 0x800000000ULL) return 0;
+    if (![mem read:T + OFF_XFORM_MATRIX to:&S size:8]) return 0;
+    if (S < 0x100000000ULL || S > 0x800000000ULL) return 0;
+    if (![mem read:T + OFF_XFORM_INDEX to:&idx size:4]) return 0;
+    if (idx > 4096u) return 0;
+    if (![mem read:S + OFF_XFORM_MATRIX_LIST to:&list size:8]) return 0;
+    if (list < 0x100000000ULL || list > 0x800000000ULL) return 0;
+    if (![mem read:S + OFF_XFORM_MATRIX_INDICES to:&inds size:8]) return 0;
+    if (inds < 0x100000000ULL || inds > 0x800000000ULL) return 0;
+    if (![mem read:inds + (uint64_t)idx * 4ULL to:&ri size:4]) return 0;
+    if (ri > 4096u) return 0;
+    if (outList) *outList = list;
+    if (outRi) *outRi = ri;
+    return 1;
+}
+
+static void ffBmQMul(const float a[4], const float b[4], float o[4]) {
+    o[0] = a[3]*b[0] + a[0]*b[3] + a[1]*b[2] - a[2]*b[1];
+    o[1] = a[3]*b[1] - a[0]*b[2] + a[1]*b[3] + a[2]*b[0];
+    o[2] = a[3]*b[2] + a[0]*b[1] - a[1]*b[0] + a[2]*b[3];
+    o[3] = a[3]*b[3] - a[0]*b[0] - a[1]*b[1] - a[2]*b[2];
+}
+
+static void ffBmQRot(const float q[4], const float v[3], float o[3]) {
+    float u[3] = { q[0], q[1], q[2] };
+    float s = q[3];
+    float t[3] = {
+        2.f * (u[1]*v[2] - u[2]*v[1]),
+        2.f * (u[2]*v[0] - u[0]*v[2]),
+        2.f * (u[0]*v[1] - u[1]*v[0]) };
+    o[0] = v[0] + s*t[0] + (u[1]*t[2] - u[2]*t[1]);
+    o[1] = v[1] + s*t[1] + (u[2]*t[0] - u[0]*t[2]);
+    o[2] = v[2] + s*t[2] + (u[0]*t[1] - u[1]*t[0]);
+}
+
+// Forward kinematics over the transform parent chain -> head world.
+// Returns level count (>0 on success). trace (optional) gets the per-level
+// dump. Anchor rule: the walk must terminate at a parentless transform or at
+// a parent that has no matrix entry (the entity transform) — otherwise the
+// chain is truncated mid-rig and the compose is REJECTED (unknown anchor).
+static int ffBmFk(FFMemory *mem, uint64_t headNode, FFVector3 feet,
+                  FFVector3 *out, NSMutableString *trace) {
+    typedef struct { float p[3]; float q[4]; uint32_t ri; } FkBmLv;
+    FkBmLv lv[8];
+    int n = 0, anchor = 0;
+    uint64_t t1 = 0;
+    if (!headNode) return 0;
+    if (![mem read:headNode + OFF_NODE_TRANSFORM to:&t1 size:8]) return 0;
+    if (t1 < 0x100000000ULL || t1 > 0x800000000ULL) return 0;
+    while (n < 8) {
+        uint64_t list = 0; uint32_t ri = 0;
+        if (!ffBmResolve(mem, t1, &list, &ri)) break;
+        if (!ffBmEntry(mem, list, ri, lv[n].p, lv[n].q)) break;
+        lv[n].ri = ri;
+        if (trace) [trace appendFormat:
+            @" L%d/ri%u(%.2f,%.2f,%.2f|q%.2f,%.2f,%.2f,%.2f)", n, (unsigned)ri,
+            (double)lv[n].p[0], (double)lv[n].p[1], (double)lv[n].p[2],
+            (double)lv[n].q[0], (double)lv[n].q[1], (double)lv[n].q[2],
+            (double)lv[n].q[3]];
+        n++;
+        uint64_t par = 0;
+        if (![mem read:t1 + 0x90 to:&par size:8]) break;
+        if (par < 0x100000000ULL || par > 0x800000000ULL) { anchor = 1; break; }
+        uint64_t l2 = 0; uint32_t r2 = 0;
+        if (!ffBmResolve(mem, par, &l2, &r2)) { anchor = 1; break; }
+        t1 = par;
+    }
+    while (n > 0) {                       // drop zero entity-level entries
+        float *tp = lv[n-1].p;
+        if (fabsf(tp[0]) + fabsf(tp[1]) + fabsf(tp[2]) < 0.06f) { n--; continue; }
+        break;
+    }
+    if (!anchor || n < 2) {
+        if (trace) [trace appendFormat:@" REJ(lv=%d anchor=%d)", n, anchor];
+        return 0;
+    }
+    float *tp = lv[n-1].p;                // top level = root-like offset
+    if (fabsf(tp[0]) > 1.2f || fabsf(tp[2]) > 1.2f ||
+        tp[1] < 0.15f || tp[1] > 1.75f) {
+        if (trace) [trace appendFormat:
+            @" REJtop(%.2f,%.2f,%.2f)", (double)tp[0], (double)tp[1], (double)tp[2]];
+        return 0;
+    }
+    float W[3] = { feet.x, feet.y, feet.z };
+    float R[4] = { 0.f, 0.f, 0.f, 1.f };
+    for (int i = n - 1; i >= 0; i--) {
+        float rp[3], rq[4];
+        ffBmQRot(R, lv[i].p, rp);
+        W[0] += rp[0]; W[1] += rp[1]; W[2] += rp[2];
+        ffBmQMul(R, lv[i].q, rq);
+        for (int k = 0; k < 4; k++) R[k] = rq[k];
+    }
+    if (!ffBmValid(W[0], W[1], W[2])) return 0;
+    out->x = W[0]; out->y = W[1]; out->z = W[2];
+    return n;
+}
+
 - (BOOL)ffBoneMatHeadFor:(uint64_t)ent feet:(FFVector3)feet out:(FFVector3 *)out {
     if (!ent || !out) return NO;
     FFMemory *mem = [FFMemory shared];
@@ -5806,38 +5893,9 @@ static NSString *ffBm12(FFMemory *mem, uint64_t a) {
 
     uint64_t node = 0, t1 = 0;
     uint64_t T = ffBoneMatT(mem, ent, OFF_PLAYER_HEAD_NODE, &node, &t1);
-    uint64_t rootT = 0;     // bone_Root node +0xDC rotation base
-    {
-        uint64_t dn = 0, rn = 0;
-        if ([mem read:ent + 0x16B8 to:&dn size:8] &&
-            dn > 0x100000000ULL && dn < 0x800000000ULL) {
-            // dict layout (user config): entries +0x18, count +0x20,
-            // entry stride 0x18, value +0x10. First key = bone_Root.
-            uint64_t de = 0;
-            if ([mem read:dn + 0x18 to:&de size:8] &&
-                de > 0x100000000ULL && de < 0x800000000ULL) {
-                uint64_t vv = 0;
-                if ([mem read:de + 0x10 to:&vv size:8] &&
-                    vv > 0x100000000ULL && vv < 0x800000000ULL) {
-                    rn = vv;   // entry 0 value = bone_Root node
-                }
-            }
-            if (rn) {
-                uint64_t t = 0;
-                if ([mem read:rn + OFF_NODE_TRANSFORM to:&t size:8] &&
-                    t > 0x100000000ULL && t < 0x800000000ULL) {
-                    uint64_t nat = 0;
-                    if ([mem read:t + OFF_MANAGED_CACHED_PTR to:&nat size:8] &&
-                        nat > 0x100000000ULL && nat < 0x800000000ULL)
-                        rootT = nat + 0xDC;   // trs rot (aimCore map)
-                    else
-                        rootT = t + 0xDC;
-                }
-            }
-        }
-    }
+    if (!T || !node) return NO;
 
-    // ---- 60 s RAW probe — NEVER silent, NEVER filtered -----------
+    // ---- 60 s RAW probe — the skeleton map + entry dumps -----------
     if (now - sBmDumpAt > 60.0) {
         sBmDumpAt = now;
         uint64_t S = 0, list = 0, inds = 0;
@@ -5853,146 +5911,103 @@ static NSString *ffBm12(FFMemory *mem, uint64_t a) {
         void (^hd)(NSString *) = self.logHandler;
         if (hd) hd([NSString stringWithFormat:
             @"boneMatProbe: e=0x%llX node=0x%llX t1=0x%llX T=0x%llX S=0x%llX "
-            @"idx=%u remap=%u list=0x%llX rootT=0x%llX",
+            @"idx=%u remap=%u list=0x%llX",
             (unsigned long long)ent, (unsigned long long)node,
             (unsigned long long)t1, (unsigned long long)T,
             (unsigned long long)S, (unsigned)idx, (unsigned)ri,
-            (unsigned long long)list, (unsigned long long)rootT]);
+            (unsigned long long)list]);
         if (list > 0x100000000ULL && list < 0x800000000ULL && idx < 4096u) {
-            for (uint32_t k = (ri > 38u ? ri - 38u : 0u); k < 46u; k++) {
+            for (uint32_t k = 38u; k < 46u; k++) {
                 if (!hd) break;
                 hd([NSString stringWithFormat:
                     @"bmE%u: %@", k, ffBm12(mem, list + (uint64_t)k * 48ULL)]);
             }
-            NSMutableString *ys = [NSMutableString stringWithString:@"bmYScan:"];
+            NSMutableString *ys = [NSMutableString stringWithString:@"bmPY(localY):"];
             for (uint32_t k = 0; k < 108u; k++) {
                 float y = 0.f;
-                [mem read:list + (uint64_t)k * 48ULL + 28ULL to:&y size:4];
+                // f[1] = local POS Y at byte +4 (265 read +28 = quat.w!)
+                [mem read:list + (uint64_t)k * 48ULL + 4ULL to:&y size:4];
                 [ys appendFormat:@" %u=%.2f", k, (double)y];
             }
             if (hd) hd(ys);
         }
-        if (S) {
-            static const int kSlot[5] = { 0x28, 0x30, 0x48, 0x50, 0x60 };
-            for (int s = 0; s < 5; s++) {
-                uint64_t bp = 0;
-                [mem read:S + (uint64_t)kSlot[s] to:&bp size:8];
-                if (bp < 0x100000000ULL || bp > 0x800000000ULL) continue;
-                FFVector3 a = {0, 0, 0}, b = {0, 0, 0}, c = {0, 0, 0};
-                ffBmEntryTri(mem, bp, ri, 48, 0, &a);
-                ffBmEntryTri(mem, bp, ri, 64, 0, &b);
-                ffBmEntryTri(mem, bp, ri, 12, 0, &c);
-                if (hd) hd([NSString stringWithFormat:
-                    @"bmBuf%X@%u: 48=(%.2f,%.2f,%.2f) 64=(%.2f,%.2f,%.2f) "
-                    @"12=(%.2f,%.2f,%.2f)", kSlot[s], ri,
-                    (double)a.x, (double)a.y, (double)a.z,
-                    (double)b.x, (double)b.y, (double)b.z,
-                    (double)c.x, (double)c.y, (double)c.z]);
-            }
-        }
+        NSMutableString *tr = [NSMutableString stringWithString:@"bmChain:"];
+        FFVector3 fw;
+        int nlv = ffBmFk(mem, node, feet, &fw, tr);
+        [tr appendFormat:@" -> lv=%d w=(%.2f,%.2f,%.2f)", nlv,
+            (double)fw.x, (double)fw.y, (double)fw.z];
+        if (hd) hd(tr);
     }
 
-    if (!T) return NO;
+    // ---- FK compose = the real head world (never fabricated) ------
+    FFVector3 w;
+    int nlv = ffBmFk(mem, node, feet, &w, nil);
+    if (nlv < 2) return NO;
 
-    // ---- CONFIRMED: straight read + the standard gates -----------
-    if (sBmConf >= 0) {
-        FFVector3 w;
-        if (!ffBoneMatTry(mem, T, rootT, &kBmR[sBmConf], feet, &w)) return NO;
-        float dy = w.y - feet.y;
-        float dx = w.x - feet.x, dz = w.z - feet.z;
-        float lat = sqrtf(dx * dx + dz * dz);
-        if (dy < 0.28f || dy > 2.35f || lat > 0.75f) return NO;
-        *out = w;
-        if (now - sBmLogAt > 8.0) {
-            sBmLogAt = now;
-            void (^hd)(NSString *) = self.logHandler;
-            if (hd) hd([NSString stringWithFormat:
-                @"boneMat: e=0x%llX head=(%.2f,%.2f,%.2f) dy=%.2f lat=%.2f "
-                @"rid=%d CONFIRMED",
-                (unsigned long long)ent, (double)w.x, (double)w.y, (double)w.z,
-                (double)dy, (double)lat, sBmConf]);
+    FFVector3 meas; float mAge = 1e9f;
+    BOOL hasM = [self ffLastHeadFor:ent head:&meas ageS:&mAge];
+    double dx = (double)w.x - (double)feet.x;
+    double dz = (double)w.z - (double)feet.z;
+    double dy = (double)w.y - (double)feet.y;
+    double lat = hypot(dx, dz);
+    int inBand = (dy >= 0.28 && dy <= 2.35 && lat <= 0.50 &&
+                  hypot(dx, dz) > 0.012);
+    int measAgree = (hasM && mAge < 12.f &&
+        (double)((w.x-meas.x)*(w.x-meas.x) + (w.y-meas.y)*(w.y-meas.y) +
+                 (w.z-meas.z)*(w.z-meas.z)) <= 0.25);
+    // The compose MUST agree with a measured head — no dy-only escape.
+    int agree = (inBand && measAgree);
+
+    // ---- candidate registry (one slot per target) ------------------
+    int slot = -1;
+    for (int i = 0; i < sFkN; i++) if (sFkAddr[i] == ent) { slot = i; break; }
+    if (slot < 0) {
+        if (sFkN >= 8) {
+            memmove(&sFkAddr[0], &sFkAddr[1], 7 * sizeof(uint64_t));
+            memmove(&sFkLast[0], &sFkLast[1], 7 * sizeof(FFVector3));
+            memmove(&sFkLastFeet[0], &sFkLastFeet[1], 7 * sizeof(FFVector3));
+            memmove(&sFkAgree[0], &sFkAgree[1], 7 * sizeof(int));
+            memmove(&sFkMeas[0], &sFkMeas[1], 7 * sizeof(int));
+            memmove(&sFkAt[0], &sFkAt[1], 7 * sizeof(CFAbsoluteTime));
+            sFkN = 7;
         }
-        return YES;
+        slot = sFkN++;
+        sFkAddr[slot] = ent;
+        sFkAgree[slot] = 0;
+        sFkMeas[slot] = 0;
+        sFkAt[slot] = 0;
+        sFkLast[slot] = w;
+        sFkLastFeet[slot] = feet;
+    }
+    int distinct = (now - sFkAt[slot] > 0.25 ||
+        fabsf(w.x - sFkLast[slot].x) + fabsf(w.y - sFkLast[slot].y) +
+        fabsf(w.z - sFkLast[slot].z) > 0.02f);
+    if (distinct) {
+        if (agree) {
+            if (sFkAgree[slot] < 99) sFkAgree[slot]++;
+            if (measAgree && sFkMeas[slot] < 99) sFkMeas[slot]++;
+        }
+        sFkLast[slot] = w;
+        sFkLastFeet[slot] = feet;
+        sFkAt[slot] = now;
     }
 
-    // ---- PROBE / VALIDATE ---------------------------------------
-    if (sBmN == 0) {
-        if (sBmSweepTry >= 6) return NO;
-        if (now - sBmSweepAt < 0.25) return NO;
-        sBmSweepAt = now; sBmSweepTry++;
-        for (int ri2 = 0; ri2 < KBM_RN && sBmN < 8; ri2++) {
-            FFVector3 w;
-            if (!ffBoneMatTry(mem, T, rootT, &kBmR[ri2], feet, &w)) continue;
-            float dy = w.y - feet.y;
-            float dx = w.x - feet.x, dz = w.z - feet.z;
-            if (dy < 0.35f || dy > 2.35f) continue;
-            if (dx * dx + dz * dz > 0.50f * 0.50f) continue;
-            FFBoneMatCand *cc = &sBm[sBmN++];
-            memset(cc, 0, sizeof(*cc));
-            cc->rid = ri2;
-            cc->last = w; cc->lastFeet = feet; cc->at = now;
-        }
-        void (^hd)(NSString *) = self.logHandler;
-        if (sBmN) {
-            if (hd) hd([NSString stringWithFormat:
-                @"boneMat: %d candidate recipe(s) in band (sweep %d) — "
-                @"validating against feet + measured head", sBmN, sBmSweepTry]);
-        } else if (sBmSweepTry >= 6) {
-            if (hd) hd(@"boneMat: sweep EXHAUSTED — no matrixList recipe "
-                       @"carries a feet-anchored world head triple; record "
-                       @"chains stay the head source");
-        }
-        return NO;
-    }
-
-    // ---- VALIDATE the candidates --------------------------------
-    int okIdx = -1;
-    FFVector3 mh = {0.f, 0.f, 0.f};
-    [self ffLastHeadFor:ent head:&mh ageS:NULL];
-    int haveM = (fabsf(mh.x) + fabsf(mh.y) + fabsf(mh.z)) > 0.01f;
-    for (int i = 0; i < sBmN; i++) {
-        FFBoneMatCand *cc = &sBm[i];
-        FFVector3 w;
-        if (!ffBoneMatTry(mem, T, rootT, &kBmR[cc->rid], feet, &w))
-            continue;
-        float dfeet = sqrtf((w.x - cc->lastFeet.x) * (w.x - cc->lastFeet.x) +
-                            (w.z - cc->lastFeet.z) * (w.z - cc->lastFeet.z));
-        if (dfeet > 0.012f) {
-            cc->agree++;
-            cc->lastFeet = feet;
-            if (haveM) {
-                float g = sqrtf((w.x - mh.x) * (w.x - mh.x) +
-                                (w.y - mh.y) * (w.y - mh.y) +
-                                (w.z - mh.z) * (w.z - mh.z));
-                if (g < 0.35f) cc->measAgree++;
-            }
-        }
-        cc->last = w; cc->at = now;
-        float dy = w.y - feet.y;
-        float dx = w.x - feet.x, dz = w.z - feet.z;
-        float lat = sqrtf(dx * dx + dz * dz);
-        if (dy < 0.35f || dy > 2.35f || lat > 0.50f) continue;
-        if (cc->agree < 3) continue;
-        if (kBmR[cc->rid].compose) {
-            // COMPOSE must match the game's measured head — no escape.
-            if (cc->measAgree < 1) continue;
-        } else if (cc->measAgree < 1 && dy < 0.95f) continue;
-        if (okIdx < 0 || cc->last.y > sBm[okIdx].last.y) okIdx = i;
-    }
-    if (okIdx >= 0) {
-        FFBoneMatCand *cc = &sBm[okIdx];
-        sBmConf = cc->rid;
-        *out = cc->last;
+    if (now - sBmLogAt > 3.0) {
+        sBmLogAt = now;
         void (^hd)(NSString *) = self.logHandler;
         if (hd) hd([NSString stringWithFormat:
-            @"boneMat: CONFIRMED e=0x%llX head=(%.2f,%.2f,%.2f) dy=%.2f "
-            @"rid=%d slot=%X remap=%d stride=%d tri=%d compose=%d agree=%d "
-            @"measAgree=%d — the game's own head-bone matrix now serves the aim",
-            (unsigned long long)ent, (double)cc->last.x, (double)cc->last.y,
-            (double)cc->last.z, (double)(cc->last.y - feet.y),
-            cc->rid, kBmR[cc->rid].listSlot, kBmR[cc->rid].remap,
-            kBmR[cc->rid].stride, kBmR[cc->rid].tri, kBmR[cc->rid].compose,
-            cc->agree, cc->measAgree]);
+            @"boneFK: e=0x%llX lv=%d w=(%.2f,%.2f,%.2f) dy=%.2f lat=%.2f "
+            @"band=%d meas=%d(%.1fs) agree=%d/%d measAgree=%d",
+            (unsigned long long)ent, nlv,
+            (double)w.x, (double)w.y, (double)w.z, dy, lat,
+            inBand, hasM ? 1 : 0, (double)mAge,
+            sFkAgree[slot], sFkMeas[slot], measAgree]);
+    }
+
+    // ---- prove before serve --------------------------------------
+    if (sFkAgree[slot] >= 2 && sFkMeas[slot] >= 1 &&
+        dy >= 0.28 && dy <= 2.35 && lat <= 0.75 && measAgree) {
+        *out = w;
         return YES;
     }
     return NO;
