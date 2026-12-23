@@ -891,3 +891,75 @@ Log 19:17–19:18 (build 266):
 Đoạn aim trong log 266: hSrc=track err 0.4–11°, hằng số ngực đã biến mất,
 hold khi chain foreign (headMiss lat 30–64 m) — đúng an toàn. 267 lấp lỗ
 phủ đo (FK chứng minh) thay vì hạ chuẩn an toàn.
+
+---
+
+## Log 19:38–19:39 (build 267) — named chains ALMOST solve it; the ~0.68 m
+## top level; build 268 = m_boneRoot + matrixIndices parent links
+
+**Decisive observations (per-target and boneFK tables):**
+
+1. **c0/c1 dead** (`hasPos=00`, walk ticks `w0=0`): BOTH parent-pointer
+   walks (`T+0x90`, `t1+0x90`) resolve NOTHING — the pointer field is not
+   a parent (confirmed by dump.cs: `TransformNode = {transform@0x10,
+   m_rawChildren@0x18}` — children, not parent!).
+2. **Named chains C2–C5 resolved EVERYWHERE** (`lkN` all 239/239) and
+   **c3 (Root/Bip01/bone_Root/bone_Hips/bone_Spine/bone_Neck/bone_Head)
+   composes within 0.04–0.13 m of the MEASURED head on X/Z** — but every
+   chain is **short on Y by a near-constant ~0.68 m** (dy 0.66–0.78 vs
+   measured dy 1.28–1.38). The named bones' local quats are RIGHT; the
+   chain is MISSING its top level(s).
+3. `bmPY` shows the tall entries: e0 y=8.57 (scene-root-ish, reject),
+   **e91 y=0.60**, e6 y=0.36 — and note **91+6 ≈ 0.96 = hip dy 0.97**:
+   the missing top level is real, named-root's local y ≈ 0.60–0.68.
+4. `bmPar`: `T+0x18 = 0x1457C0390` — a real heap list pointer (consistent
+   with `TransformNode.m_rawChildren`).
+5. Match log: `hasMeas=0000000` — measurement sources (hitbox chains)
+   returned nothing almost all match ("aimProbe: pairs +0x710>nil",
+   trk "at>30" / dy≈-11 m = torn/stale), so the FK proof gate could not
+   accrue (measAgree needs a measured head). Everything correctly HELD.
+   ladder=0/39+31 proven exits.
+
+**dump.cs groundwork (both anchors read):**
+
+- `TransformNode (15937) = {transform @0x10, m_rawChildren(List<Transform>)
+  @0x18}` — no parent field on the node.
+- **`UIAvatarBoneNodeAdapter = {m_BoneNodeDic @0x10, m_boneRoot(Transform)
+  @0x18, m_emptyNode @0x20, m_inited @0x28}`** — the bone-helper object
+  (Player+0x16B8) layout matches EXACTLY: **helper+0x18 = the rig-root
+  managed Transform** = the level ABOVE the named bones.
+- The OLD Fl0rk `compose()` (ffBone2Diag) walks **`ti = matrixIndices[ti]`
+  (int32, -1 = terminator)** — matrixIndices is a PARENT-LINK chain over
+  the entries, not just a remap. Its results sat at dy 0.15–0.42 (the
+  walk terminates early or the anchor differs) — never served.
+
+## Build 268 — the grounded top level + the parent-link probe
+
+`dd…` — all fixes grounded in dump.cs + the game's own links:
+
+1. **`ffBmRootLevel`** — helper+0x18 (m_boneRoot) → managed Transform →
+   entry = the rig-root local TRS (dump.cs UIAvatarBoneNodeAdapter).
+2. **Candidates c6–c9 = m_boneRoot PREPENDED to the 4 named chains**
+   (root→bone_Root→…→head; root→Root→Bip01→…→head; …). If the missing
+   ~0.68 m is the rig-root's local offset, c7 composes to the measured
+   head EXACTLY and the proof gate (2 ticks + measAgree 0.50 m + band)
+   confirms before anything serves. FK_NCAND 6→10.
+3. **REJtop widened** (±3.0 xz, y −2…4) — the proof gate is the real
+   safety; the heuristic no longer blocks a legitimate top level.
+4. **Probes**: `bmRoot:` (m_boneRoot entry TRS), `bmNodes:` (7-node
+   one-liner), **`bmHop:`** (the matrixIndices parent-link chain from the
+   head's own entry with every hop's TRS — the exact Fl0rk walk). Probe
+   now ALSO fires **once per NEW entity** (capped 12) so any paste
+   captures the skeleton map.
+
+**Verification ladder (unchanged, anti-fabrication intact):** candidate
+serves only after 2 distinct ticks of agreement AND measAgree (≤0.50 m vs
+a live measured head, mAge<12) AND band (dy 0.28–2.35, lat ≤0.50); fresh
+measured divergence demotes; fail → HOLD. No constants added: every level
+is a game-produced local TRS composed through real quaternions.
+
+**If 268's c6–c9 prove**: aim serves the true head everywhere chains
+fail (FK needs measurements only to PROVE, not to serve). If not: the
+bmHop chain (every hop's entry + terminator) pinpoints the exact walk
+the game's own Fl0rk compose performs, next fix is mechanical.
+

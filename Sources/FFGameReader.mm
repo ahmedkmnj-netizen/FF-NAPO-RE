@@ -5760,7 +5760,7 @@ static NSString *ffBm12(FFMemory *mem, uint64_t a) {
         (double)f[8], (double)f[9], (double)f[10], (double)f[11]];
 }
 
-#define FK_NCAND 6
+#define FK_NCAND 10
 typedef struct {
     uint64_t addr;
     FFVector3 last;
@@ -5846,8 +5846,8 @@ static int ffBmCompose(const float pos[][3], const float quat[][4], int n,
                        FFVector3 feet, FFVector3 *out) {
     if (n < 2 || n > 8) return 0;
     const float *tp = pos[0];            // root-like offset from entity
-    if (fabsf(tp[0]) > 1.2f || fabsf(tp[2]) > 1.2f ||
-        tp[1] < -0.25f || tp[1] > 1.75f) return 0;
+    if (fabsf(tp[0]) > 3.0f || fabsf(tp[2]) > 3.0f ||
+        tp[1] < -2.0f || tp[1] > 4.0f) return 0;
     float W[3] = { feet.x, feet.y, feet.z };
     float R[4] = { 0.f, 0.f, 0.f, 1.f };
     for (int i = 0; i < n; i++) {
@@ -5982,6 +5982,21 @@ static int ffBmNodeLevel(FFMemory *mem, uint64_t node,
     return ffBmEntry(mem, list, ri, pos, quat);
 }
 
+// m_boneRoot — dump.cs UIAvatarBoneNodeAdapter.m_boneRoot @ helper+0x18:
+// the rig-root managed Transform, the level ABOVE the named bones
+// (helper = Player+0x16B8; dict @ helper+0x10, root @ helper+0x18).
+static int ffBmRootLevel(FFMemory *mem, uint64_t ent,
+                         float pos[3], float quat[4], uint32_t *outRi) {
+    uint64_t helper = 0, root = 0;
+    if (![mem read:ent + OFF_PLAYER_BONE_HELPER to:&helper size:8]) return 0;
+    if (helper < 0x100000000ULL || helper > 0x800000000ULL) return 0;
+    if (![mem read:helper + 0x18 to:&root size:8]) return 0;
+    if (root < 0x100000000ULL || root > 0x800000000ULL) return 0;
+    uint64_t list = 0; uint32_t ri = 0;
+    if (!ffBmResolve(mem, root, &list, &ri)) return 0;
+    return ffBmEntry(mem, list, ri, pos, quat);
+}
+
 - (BOOL)ffBoneMatHeadFor:(uint64_t)ent feet:(FFVector3)feet out:(FFVector3 *)out {
     if (!ent || !out) return NO;
     FFMemory *mem = [FFMemory shared];
@@ -5994,8 +6009,15 @@ static int ffBmNodeLevel(FFMemory *mem, uint64_t node,
     uint64_t nk[7] = {0};
     ffBmNamedNodes(mem, ent, nk);
 
-    // ---- 60 s RAW probe — skeleton map + entry dumps -------------
-    if (now - sBmDumpAt > 60.0) {
+    // ---- RAW probe — 60 s cadence + once per NEW entity (capped) ----
+    static uint64_t sBmSeen[12];
+    static int sBmSeenN = 0, sBmSeenCap = 0;
+    int isNew = 1;
+    for (int i = 0; i < sBmSeenN; i++) if (sBmSeen[i] == ent) { isNew = 0; break; }
+    if (isNew && sBmSeenN < 12) sBmSeen[sBmSeenN++] = ent;
+    if (isNew && sBmSeenCap >= 12) isNew = 0;
+    if (isNew) sBmSeenCap++;
+    if (now - sBmDumpAt > 60.0 || isNew) {
         sBmDumpAt = now;
         uint64_t S = 0, list = 0, inds = 0;
         uint32_t idx = 0, ri = 0;
@@ -6071,6 +6093,48 @@ static int ffBmNodeLevel(FFMemory *mem, uint64_t node,
         if (hd) hd([NSString stringWithFormat:
             @"bmPar: T+90=0x%llX t1+90=0x%llX",
             (unsigned long long)parT, (unsigned long long)parT1]);
+        // m_boneRoot level (dump.cs UIAvatarBoneNodeAdapter.m_boneRoot @0x18).
+        {
+            float rrp[3] = {0}, rrq[4] = {0};
+            uint32_t rri2 = 0;
+            int hasR = ffBmRootLevel(mem, ent, rrp, rrq, &rri2);
+            if (hd) hd([NSString stringWithFormat:
+                @"bmRoot: %s ri%u pos=(%.2f,%.2f,%.2f) q=(%.2f,%.2f,%.2f,%.2f)",
+                hasR ? "OK" : "NO", (unsigned)rri2,
+                (double)rrp[0], (double)rrp[1], (double)rrp[2],
+                (double)rrq[0], (double)rrq[1], (double)rrq[2], (double)rrq[3]]);
+        }
+        // named-skeleton one-liner (compact: every paste should capture it).
+        if (hd) {
+            NSMutableString *nd = [NSMutableString stringWithString:@"bmNodes:"];
+            for (int m = 0; m < 7; m++) {
+                float p[3] = {0}, q[4] = {0};
+                uint32_t r = 0;
+                if (nk[m] && ffBmNodeLevel(mem, nk[m], p, q, &r))
+                    [nd appendFormat:@" %s=ri%u(%.2f,%.2f,%.2f)", kNm[m],
+                     (unsigned)r, (double)p[0], (double)p[1], (double)p[2]];
+                else
+                    [nd appendFormat:@" %s=-", kNm[m]];
+            }
+            hd(nd);
+        }
+        // matrixIndices PARENT-LINK chain from the head's own entry
+        // (the Fl0rk compose walks ti = matrixIndices[ti]; -1 = root).
+        if (hd && inds > 0x100000000ULL && inds < 0x800000000ULL &&
+            idx < 4096u && list > 0x100000000ULL && list < 0x800000000ULL) {
+            NSMutableString *hp = [NSMutableString stringWithString:@"bmHop:"];
+            int32_t ti = (int32_t)idx;
+            int hh = 0;
+            while (hh < 10 && ti >= 0 && ti < 4096) {
+                [hp appendFormat:@" e%d=%@", ti, ffBm12(mem, list + (uint64_t)ti * 48ULL)];
+                int32_t nt = -2;
+                if (![mem read:inds + (uint64_t)ti * 4ULL to:&nt size:4]) break;
+                ti = nt;
+                hh++;
+            }
+            [hp appendFormat:@" end%d", ti];
+            hd(hp);
+        }
     }
 
     // ---- candidates: 2 parent walks + 4 named chains --------------
@@ -6101,6 +6165,32 @@ static int ffBmNodeLevel(FFMemory *mem, uint64_t node,
             n++;
         }
         clv[c] = n;
+    }
+    // c6-c9: the m_boneRoot level PREPENDED to the named chains — the rig
+    // root's local TRS is the level the plain chains were missing (the 267
+    // log showed them short by ~0.68 m on Y with X/Z matching measured).
+    {
+        float rp0[3] = {0}, rq0[4] = {0};
+        uint32_t rri = 0;
+        int hasRoot = ffBmRootLevel(mem, ent, rp0, rq0, &rri);
+        if (hasRoot) {
+            for (int b = 0; b < 4; b++) {
+                int c = 6 + b, n = 1;
+                cp[c][0][0] = rp0[0]; cp[c][0][1] = rp0[1]; cp[c][0][2] = rp0[2];
+                cq[c][0][0] = rq0[0]; cq[c][0][1] = rq0[1];
+                cq[c][0][2] = rq0[2]; cq[c][0][3] = rq0[3];
+                for (int i = 0; i < 7; i++) {
+                    int idx = kChain[b][i];
+                    if (idx < 0) break;
+                    if (!nk[idx]) { n = 0; break; }
+                    if (!ffBmNodeLevel(mem, nk[idx], cp[c][n], cq[c][n], NULL)) {
+                        n = 0; break;
+                    }
+                    n++;
+                }
+                clv[c] = n;
+            }
+        }
     }
 
     FFVector3 meas; float mAge = 1e9f;
