@@ -932,7 +932,7 @@ static BOOL ffPosComposeBuf(const float *lb, int lbN, const int32_t *chain,
     }
     if (!isfinite(result.x) || !isfinite(result.y) || !isfinite(result.z)) return NO;
     if (fabsf(result.x) > 2000.f || fabsf(result.z) > 2000.f) return NO;
-    if (result.y < -100.f || result.y > 2000.f) return NO;
+    if (result.y < -50.f || result.y > 300.f) return NO;   // #273: 2000→300 (map y 28-42; 652 garbage passed)
     if (outQ && rotOK) {
         float n2 = wq[0]*wq[0] + wq[1]*wq[1] + wq[2]*wq[2] + wq[3]*wq[3];
         if (n2 > 0.25f && n2 < 4.f) {
@@ -1139,7 +1139,7 @@ static BOOL ffPosComposeBuf(const float *lb, int lbN, const int32_t *chain,
         if (!ok) continue;
         if (!isfinite(result.x) || !isfinite(result.y) || !isfinite(result.z)) continue;
         if (fabsf(result.x) > 2000.f || fabsf(result.z) > 2000.f) continue;
-        if (result.y < -100.f || result.y > 2000.f) continue;
+        if (result.y < -50.f || result.y > 300.f) continue;   // #273
 
         if (outQ && rotOK) {
             float n2 = wq[0]*wq[0] + wq[1]*wq[1] + wq[2]*wq[2] + wq[3]*wq[3];
@@ -1203,7 +1203,7 @@ static BOOL ffPosComposeBuf(const float *lb, int lbN, const int32_t *chain,
                     isfinite(c3[0]) && isfinite(c3[1]) && isfinite(c3[2]) &&
                     !(c3[0] == 0.f && c3[1] == 0.f && c3[2] == 0.f)) {
                     float fy = c3[1];
-                    if (fy < -200.f || fy > 2000.f) fy = 0.f;
+                    if (fy < -50.f || fy > 300.f) fy = 0.f;   // #273
                     if (FFValidTripletW(c3[0], fy, c3[2])) {
                         BOOL okD = YES;
                         if (_camCalibrated) {
@@ -1227,7 +1227,7 @@ static BOOL ffPosComposeBuf(const float *lb, int lbN, const int32_t *chain,
                 isfinite(c3[0]) && isfinite(c3[1]) && isfinite(c3[2]) &&
                 !(c3[0] == 0.f && c3[1] == 0.f && c3[2] == 0.f)) {
                 float fy = c3[1];
-                if (fy < -200.f || fy > 2000.f) fy = 0.f;
+                if (fy < -50.f || fy > 300.f) fy = 0.f;   // #273
                 if (FFValidTripletW(c3[0], fy, c3[2])) {
                     BOOL okD = YES;
                     if (_camCalibrated) {
@@ -1306,7 +1306,7 @@ static BOOL ffPosComposeBuf(const float *lb, int lbN, const int32_t *chain,
                         if (!isfinite(c3[0]) || !isfinite(c3[1]) ||
                             !isfinite(c3[2])) continue;
                         float fy = c3[1];
-                        if (fy < -200.f || fy > 2000.f) fy = 0.f;
+                        if (fy < -50.f || fy > 300.f) fy = 0.f;   // #273
                         // W gate: reject (0,0,0)/config/pointer junk —
                         // callers skip pos=0 instead of drawing origin
                         // boxes (run78 origin-boxes).
@@ -1356,7 +1356,7 @@ static BOOL ffPosComposeBuf(const float *lb, int lbN, const int32_t *chain,
         if (!isfinite(c3[0]) || !isfinite(c3[1]) || !isfinite(c3[2]))
             continue;
         float fy = c3[1];
-        if (fy < -200.f || fy > 2000.f) fy = 0.f;
+        if (fy < -50.f || fy > 300.f) fy = 0.f;   // #273
         if (FFValidTripletW(c3[0], fy, c3[2]) && distOK(c3[0], fy, c3[2])) {
             v.x = c3[0]; v.y = fy; v.z = c3[2];
             if (c) {
@@ -1460,7 +1460,7 @@ static BOOL FFValidTriplet(float x, float y, float z) {
 static BOOL FFValidTripletW(float x, float y, float z) {
     if (!isfinite(x) || !isfinite(y) || !isfinite(z)) return NO;
     if (fabsf(x) > 5000.f || fabsf(z) > 5000.f) return NO;
-    if (y < -200.f || y > 2000.f) return NO;
+    if (y < -50.f || y > 300.f) return NO;   // #273
     float mn = x < y ? (x < z ? x : z) : (y < z ? y : z);
     float mx = x > y ? (x > z ? x : z) : (y > z ? y : z);
     // spread >= 2 (was 0.5): run78 locked config (1.0,1.0,0.0) at 0x128 —
@@ -2469,10 +2469,23 @@ static BOOL FFVPish(const float *m) {
                 _camEyeInvalid = YES;
             }
         }
-        _camEyeY = eyeY;
+        // #273 — LAST-GOOD-EYE HOLD. When the local body read is torn
+        // (death / round transition — the 21:47 log stuck at
+        // `eye: y=652.66 … eyeOK=0` forever) the eye math must NOT
+        // follow the garbage: keep the last sane eye, replace it only
+        // with a sane one.
+        static float sGoodEyeY = 0.f;
+        if (!_camEyeInvalid && isfinite(eyeY) && eyeY > -50.f && eyeY < 300.f) {
+            sGoodEyeY = eyeY;
+            _camEyeY = eyeY;
+        } else if (sGoodEyeY > 0.f) {
+            _camEyeY = sGoodEyeY;
+        } else {
+            _camEyeY = eyeY;
+        }
         static CFAbsoluteTime sEyeWarn = 0;
         CFAbsoluteTime tEye = CFAbsoluteTimeGetCurrent();
-        if (tEye - sEyeWarn > (_camEyeBone ? 8.0f : 2.0f) && _localPos[1] > 0.f) {
+        if (tEye - sEyeWarn > (_camEyeBone ? 30.0f : 12.0f) && _localPos[1] > 0.f) {   // #273: was 8/2 s
             sEyeWarn = tEye;
             [self log:[NSString stringWithFormat:
                 @"eye: y=%.2f src=%@ pose=%d h=%.2f (fallback %.2f)",
@@ -2839,19 +2852,30 @@ static BOOL FFVPish(const float *m) {
 // circle drawn on the overlay and the lock test must use the same
 // number or the aimbot fires outside the drawn circle.
 - (float)aimRadiusPxForFov:(float)fovDeg width:(float)w height:(float)h {
-    // 2026-12-18 — #163: the ring must NOT zoom with the scope
-    // ("fov aim khi mở scope bị zoom theo scope"). The live focal from
-    // the VP matrix grows with the scope magnification, so a raw
-    // focal·tan(fov/2) radius ballooned the moment a scope opened
-    // (15° ≈ 100 px at hip → 400+ px at x4, capped near full screen).
-    // Divide the focal back down to its HIP value — effectiveZoom IS
-    // r1/r1_hip — so the drawn ring and the lock cone keep the same
-    // pixel radius in hip, ADS and scope, exactly as the user sets it.
-    float fx = 0.f, fy = 0.f;
-    if ([self cameraFocalX:&fx y:&fy] && fy > 1.f) {
-        float zoom = [self effectiveZoom];
-        if (zoom > 1.02f) fy /= zoom;        // hip-normalised focal
-        float r = fy * tanf(MAX(fovDeg, 1.f) * 0.5f * 3.14159265f / 180.f);
+    // #273 — THE FOV RING NEVER CHANGES DURING PLAY (user: "fix fov
+    // không bao giờ bị biến đổi trong quá trình chơi"). The pre-273
+    // version divided the LIVE focal by the LIVE effectiveZoom on every
+    // call — every VP blip, every ADS/scope transition and the slow
+    // scopeZoomHold decay visibly SHRANK the ring and then let it creep
+    // back ("tự nhỏ lại", "mở scope thì nhỏ xong từ từ hồi lại"). Now the
+    // HIP focal is LATCHED the first time a valid, unscoped read exists
+    // and reused forever (the latch only re-forms if the screen
+    // resolution itself changes). The same constant feeds the drawn ring
+    // (FFOverlay) AND the aim lock cone (FFCheat fovPx), so what the
+    // user sees is exactly what the aimbot gates on.
+    static float sHipFy = 0.f, sHipW = 0.f, sHipH = 0.f;
+    if (fabsf(w - sHipW) > 1.f || fabsf(h - sHipH) > 1.f) {
+        sHipFy = 0.f; sHipW = w; sHipH = h;   // resolution changed → re-latch once
+    }
+    if (sHipFy <= 1.f) {
+        float fx = 0.f, fy = 0.f;
+        if ([self cameraFocalX:&fx y:&fy] && fy > 1.f) {
+            float zoom = [self effectiveZoom];
+            sHipFy = (zoom > 1.02f) ? (fy / zoom) : fy;   // scoped first read → normalise ONCE
+        }
+    }
+    if (sHipFy > 1.f) {
+        float r = sHipFy * tanf(MAX(fovDeg, 1.f) * 0.5f * 3.14159265f / 180.f);
         float cap = MIN(w, h) * 0.49f;
         return (r > cap) ? cap : r;
     }
@@ -3021,24 +3045,40 @@ void FFDiagLog(NSString *fmt, ...) {
     if (!sf)
         [mem read:sFbKlassV + OFF_KLASS_STATIC_FIELDS to:&sf size:8];
     if (sf < 0x100000000ULL || sf >= 0x800000000ULL) {
+        // #273 — SELF-HEAL. The klass pointer went stale (match scene
+        // change / teardown) — the pre-273 code returned NO forever and
+        // never re-ran classScan (the cached klass stayed non-zero), so
+        // the trigger was DEAD for the rest of the session ("mất aim
+        // không ăn nữa luôn nhưng đa số vẫn ăn"). Drop the cached klass
+        // so the background classScan re-resolves it immediately.
+        atomic_store(&sFbKlass, 0);
+        atomic_store(&sUIBKlass, 0);
+        sSfOff = -1;
+        sFbLast = 0;
         static CFAbsoluteTime sFdS = 0;
         CFAbsoluteTime tS = CFAbsoluteTimeGetCurrent();
         if (tS - sFdS > 5.0) {
             sFdS = tS;
             [self log:[NSString stringWithFormat:
-                @"fireDiag: sf=0x%llX bad (klass=0x%llX, sfOff=%d)",
+                @"fireDiag: sf=0x%llX bad (klass=0x%llX, sfOff=%d) — re-resolving",
                 sf, sFbKlassV, sSfOff]];
         }
         return NO;
     }
     [mem read:sf + OFF_UIBASE_INSTANCE to:&scene size:8];
     if (scene < 0x100000000ULL || scene >= 0x800000000ULL) {
+        // #273 — SELF-HEAL (same as sf-bad above): scene pointer torn
+        // down between rounds — re-resolve the klass instead of dying.
+        atomic_store(&sFbKlass, 0);
+        atomic_store(&sUIBKlass, 0);
+        sSfOff = -1;
+        sFbLast = 0;
         static CFAbsoluteTime sFdC = 0;
         CFAbsoluteTime tC = CFAbsoluteTimeGetCurrent();
         if (tC - sFdC > 5.0) {
             sFdC = tC;
             [self log:[NSString stringWithFormat:
-                @"fireDiag: scene=0x%llX bad (sf=0x%llX)", scene, sf]];
+                @"fireDiag: scene=0x%llX bad (sf=0x%llX) — re-resolving", scene, sf]];
         }
         return NO;
     }
@@ -3478,7 +3518,7 @@ static BOOL sSkelScanLocked = NO;  // stop scanning once an offset was found
     if (![self posExtFull:tr pos:&p rot:NULL]) return NO;
     if (!isfinite(p.x) || !isfinite(p.y) || !isfinite(p.z)) return NO;
     if (fabsf(p.x) > 2000.f || fabsf(p.z) > 2000.f) return NO;
-    if (p.y < -100.f || p.y > 2000.f) return NO;
+    if (p.y < -50.f || p.y > 300.f) return NO;   // #273
     if (p.x == 0.f && p.y == 0.f && p.z == 0.f) return NO;
     *out = p;
     return YES;
@@ -4601,7 +4641,7 @@ static CFAbsoluteTime sCamLastScan = 0, sCamLogAt = 0;
                 // fired once per entity on every refresh cycle (log spam).
                 static CFAbsoluteTime sNkAt = 0;
                 CFAbsoluteTime tNk = CFAbsoluteTimeGetCurrent();
-                if (tNk - sNkAt > 60.0) {
+                if (FFDiagVerbose() && tNk - sNkAt > 60.0) {   // #273 — nodeDict dump
                     sNkAt = tNk;
                     NSString *joined2 = [keys2 componentsJoinedByString:@","];
                     if (joined2.length > 400) joined2 = [joined2 substringToIndex:400];
@@ -5882,7 +5922,7 @@ static int ffBmValid(float x, float y, float z) {
     if (!isfinite(x) || !isfinite(y) || !isfinite(z)) return 0;
     if (fabsf(x) < 0.01f && fabsf(y) < 0.01f && fabsf(z) < 0.01f) return 0;
     if (fabsf(x) > 2000.f || fabsf(z) > 2000.f) return 0;
-    if (y < -100.f || y > 2000.f) return 0;
+    if (y < -50.f || y > 300.f) return 0;   // #273
     return 1;
 }
 
@@ -6815,7 +6855,7 @@ static int ffBmChainUp(FFMemory *mem, uint64_t node, FFVector3 feet,
         [mem read:ent + OFF_PLAYER_HITBOX_SINGLE to:&one size:8];
         [mem read:ent + OFF_PLAYER_HITBOX_LIST to:&lst size:8];
         void (^hd)(NSString *) = self.logHandler;
-        if (hd) hd([NSString stringWithFormat:
+        if (hd && FFDiagVerbose()) hd([NSString stringWithFormat:   // #273
             @"danceProbe: e=0x%llX dance=0x%llX capA=0x%llX capB=0x%llX "
             @"single=0x%llX list=0x%llX natives=%d cand=%d conf=%d",
             (unsigned long long)ent, (unsigned long long)hb,
@@ -7900,8 +7940,8 @@ static FFLadderCd *ffLadderCdFor(uint64_t ent) {
                 static CFAbsoluteTime sBmhAt = 0;
                 static uint64_t sBmhEnt = 0;
                 CFAbsoluteTime tBmh = CFAbsoluteTimeGetCurrent();
-                if (sBmhEnt != p.address ? (tBmh - sBmhAt > 3.0)
-                                         : (tBmh - sBmhAt > 10.0)) {
+                if (FFDiagVerbose() && (sBmhEnt != p.address ? (tBmh - sBmhAt > 3.0)
+                                         : (tBmh - sBmhAt > 10.0))) {   // #272/#273
                     sBmhEnt = p.address; sBmhAt = tBmh;
                     [self log:[NSString stringWithFormat:
                         @"boneHead: %@ e=0x%llX head=(%.2f,%.2f,%.2f) "
@@ -7936,8 +7976,8 @@ static FFLadderCd *ffLadderCdFor(uint64_t ent) {
                 static CFAbsoluteTime sDhAt = 0;
                 static uint64_t sDhEnt = 0;
                 CFAbsoluteTime tDh = CFAbsoluteTimeGetCurrent();
-                if (sDhEnt != p.address ? (tDh - sDhAt > 3.0)
-                                        : (tDh - sDhAt > 10.0)) {
+                if (FFDiagVerbose() && (sDhEnt != p.address ? (tDh - sDhAt > 3.0)
+                                        : (tDh - sDhAt > 10.0))) {   // #272/#273
                     sDhEnt = p.address; sDhAt = tDh;
                     [self log:[NSString stringWithFormat:
                         @"boneHead: %@ e=0x%llX head=(%.2f,%.2f,%.2f) "
@@ -8162,7 +8202,7 @@ static FFLadderCd *ffLadderCdFor(uint64_t ent) {
                     p.stanceDown ? @"DOWN" : @"stand",
                     sPoseWinLate ? @" LM" : @""]);   // #245
             }
-            if (tP - sPoseSumAt > 20.0) {
+            if (tP - sPoseSumAt > 45.0) {   // #273: was 20 s
                 sPoseSumAt = tP;
                 void (^hs)(NSString *) = self.logHandler;
                 if (hs) hs([NSString stringWithFormat:
@@ -8590,6 +8630,7 @@ void FFDeathLatchClearAll(void);             // match change → forget all
 typedef struct {
     uint64_t       ent;
     CFAbsoluteTime at;         // last time this address was observed
+    CFAbsoluteTime mvAliveAt;  // #273: last movement-proof-of-life time
     uint8_t        dead;       // latched death
     uint8_t        aliveHits;  // consecutive roster-confirmed alive reads
 } FFDeathSlot;
@@ -8604,11 +8645,12 @@ static FFDeathSlot *FFDeathSlotFor(uint64_t ent, BOOL create) {
     if (!create) return NULL;
     if (freeSlot) {
         freeSlot->ent = ent; freeSlot->dead = 0;
-        freeSlot->aliveHits = 0; freeSlot->at = CFAbsoluteTimeGetCurrent();
+        freeSlot->aliveHits = 0; freeSlot->mvAliveAt = 0;
+        freeSlot->at = CFAbsoluteTimeGetCurrent();
         return freeSlot;
     }
     FFDeathSlot *old = &sDeath[ent % 96];   // full: evict by address hash
-    old->ent = ent; old->dead = 0; old->aliveHits = 0;
+    old->ent = ent; old->dead = 0; old->aliveHits = 0; old->mvAliveAt = 0;
     old->at = CFAbsoluteTimeGetCurrent();
     return old;
 }
@@ -8627,8 +8669,15 @@ static BOOL FFDeathDecide(uint64_t ent, int rst, BOOL rawDead) {
     // address unseen for 12 s → gone (match end, entity-pool reuse)
     if (now - s->at > 12.0) { s->dead = 0; s->aliveHits = 0; }
     if (rawDead || rst == 1) {
-        s->dead = 1;
-        s->aliveHits = 0;
+        // #273 — MOVEMENT OUTRANKS A STALE ROSTER BYTE. A body whose
+        // position really MOVED within the last 3 s is alive even if the
+        // roster's isDead / hp reads still say dead (the 21:45 log:
+        // Mayarchas grey + aim-rejected for a whole round after it had
+        // respawned and was walking around).
+        if (now - s->mvAliveAt > 3.0) {
+            s->dead = 1;
+            s->aliveHits = 0;
+        }
     } else if (rst == 0) {
         // explicit alive: require 2 consecutive confirms (~1 s at the
         // 2 Hz scan) so one stale roster read cannot flip a corpse
@@ -9359,7 +9408,7 @@ static int sHbVKey[8], sHbVVal[8], sHbVN = 0;
     }
     {
         static CFAbsoluteTime sMissAt = 0;
-        if (tNow - sMissAt > 8.0) {
+        if (FFDiagVerbose() && tNow - sMissAt > 8.0) {   // #273
             sMissAt = tNow;
             void (^hm)(NSString *) = self.logHandler;
             if (hm) hm([NSString stringWithFormat:
@@ -9969,7 +10018,7 @@ static int sHbVKey[8], sHbVVal[8], sHbVN = 0;
         }
     }
     BOOL ok = isfinite(w.x) && isfinite(w.y) && isfinite(w.z) &&
-              w.y >= 1.f && w.y <= 2000.f &&
+              w.y >= 1.f && w.y <= 300.f &&   // #273: 2000→300
               fabsf(w.x) <= 5000.f && fabsf(w.z) <= 5000.f;
     // #143: reject an eye that is inconsistent with the local player —
     // NEVER trust the frozen-transform fallback (m_LocalPosition is
@@ -10133,15 +10182,70 @@ int FFRosterDeadForEntity(uint64_t addr);
 
     // Remote positions ride the same adaptive phase computed above.
 
+    int teleportN = 0;   // #273 — round-change detector (mass teleport)
+
     for (FFPlayer *p in players) {
         if (!p.address || p.address == _localPlayer) continue;
 
         // #128: entity-gone check rides the 30 Hz pos phase (was every
         // frame) — +16 ms detection latency, ~360 reads/s saved.
-        if (posPhase) {
-            uint8_t recycle = 0;
-            [mem readU8:p.address + OFF_ENTITY_RECYCLE to:&recycle];
-            if (recycle) {   // entity removed → dead for good (#163 latch)
+        // #273 — ROUND-TRANSITION + MOVEMENT PROOF OF LIFE (user: "esp
+        // xám dữ nguyên … khiến aim không ăn vào những con esp xám").
+        // The recycle byte and the death latch survive a round change
+        // (same pooled address!) — the 21:45 log kept Mayarchas grey +
+        // aim-rejected for a WHOLE ROUND while its FK skeleton was
+        // demonstrably alive and walking. A body whose position really
+        // MOVES (>1.2 m between pos ticks) is alive: the stale recycle
+        // byte / latch is cleared instead of re-applied.
+        uint8_t recycle = 0;
+        if (posPhase) [mem readU8:p.address + OFF_ENTITY_RECYCLE to:&recycle];
+        if (recycle || !p.alive || p.charDead) {
+            static int sDeadProbe = 0;
+            if (posPhase && (sDeadProbe++ % (recycle ? 1 : 4)) == 0) {
+                FFPosCache pdc = p.posCache;
+                FFVector3 wpD = [self readWorldPosC:p.address cache:&pdc];
+                p.posCache = pdc;
+                BOOL okD = isfinite(wpD.x) && isfinite(wpD.y) && isfinite(wpD.z) &&
+                           !(wpD.x == 0 && wpD.y == 0 && wpD.z == 0) &&
+                           wpD.y > -50.f && wpD.y < 300.f &&
+                           fabsf(wpD.x) <= 2000.f && fabsf(wpD.z) <= 2000.f;
+                BOOL hadPos = !(p.worldPos.x == 0 && p.worldPos.y == 0 &&
+                                p.worldPos.z == 0);
+                float mv = 0.f;
+                if (okD && hadPos) {
+                    float mvx = wpD.x - p.worldPos.x;
+                    float mvy = wpD.y - p.worldPos.y;
+                    float mvz = wpD.z - p.worldPos.z;
+                    mv = sqrtf(mvx * mvx + mvy * mvy + mvz * mvz);
+                }
+                if (okD && hadPos && mv > 1.2f && mv < 500.f) {
+                    FFDeathSlot *ds = FFDeathSlotFor(p.address, NO);
+                    if (ds) {
+                        ds->dead = 0;
+                        ds->aliveHits = 2;
+                        ds->mvAliveAt = CFAbsoluteTimeGetCurrent();
+                    }
+                    if (!p.alive || p.charDead) {
+                        [self log:[NSString stringWithFormat:
+                            @"deathLatch CLEARED by movement: %@ e=0x%llX moved=%.1fm — alive again",
+                            p.name.length ? p.name : @"?",
+                            (unsigned long long)p.address, mv]];
+                    }
+                    p.alive = YES;
+                    p.charDead = NO;
+                    p.hp = (p.maxHp > 0) ? p.maxHp : 100;
+                    p.worldPos = wpD;
+                    p.headMeasAt = 0;   // stale head → re-measure fresh
+                    p.headBoneOK = NO;
+                    recycle = 0;       // stale byte — ignore it this tick
+                } else if (recycle) {   // entity removed → dead for good (#163 latch)
+                    FFDeathLatchSet(p.address);
+                    p.alive = NO;
+                    p.charDead = YES;
+                    p.hp = 0;
+                    continue;
+                }
+            } else if (recycle) {   // entity removed → dead for good (#163 latch)
                 FFDeathLatchSet(p.address);
                 p.alive = NO;
                 p.charDead = YES;
@@ -10165,6 +10269,7 @@ int FFRosterDeadForEntity(uint64_t addr);
         p.posCache = pc;
         BOOL ok = isfinite(wp.x) && isfinite(wp.y) && isfinite(wp.z) &&
                   !(wp.x == 0 && wp.y == 0 && wp.z == 0) &&
+                  wp.y > -50.f && wp.y < 300.f &&   // #273: garbage y (652) never plants
                   fabsf(wp.x) <= 2000.f && fabsf(wp.z) <= 2000.f;
         if (ok) {
             // #243 — previous measured offsets, for replanting on ticks
@@ -10176,6 +10281,19 @@ int FFRosterDeadForEntity(uint64_t addr);
                                    p.chestPos.y - p.worldPos.y,
                                    p.chestPos.z - p.worldPos.z };
             BOOL prevMeas = p.headBoneOK;
+            // #273 — ROUND-CHANGE DETECTOR: count bodies whose position
+            // jumped >25 m since the last pos tick (two or more at once
+            // = the whole roster teleported — a NEW ROUND in the SAME
+            // match; matchInstance does NOT change, which is why the
+            // #163 latch reset never fired between rounds).
+            {
+                float tjx = wp.x - p.worldPos.x, tjy = wp.y - p.worldPos.y,
+                      tjz = wp.z - p.worldPos.z;
+                BOOL hadP = !(p.worldPos.x == 0 && p.worldPos.y == 0 &&
+                              p.worldPos.z == 0);
+                if (hadP && (tjx * tjx + tjy * tjy + tjz * tjz) > 625.f)
+                    teleportN++;
+            }
             p.worldPos = wp;
             // 2026-12-18: stance is read every position tick (one int
             // read) and the head/chest come from the LIVE skeleton, not
@@ -10200,8 +10318,8 @@ int FFRosterDeadForEntity(uint64_t addr);
                   ddz = wp.z - _localPos[2];
             float dd2 = ddx * ddx + ddy * ddy + ddz * ddz;
             int hdiv = (p.address == [self ffAimLockAddr]) ? 1
-                     : (dd2 < 45.f * 45.f) ? 1
-                     : (dd2 < 90.f * 90.f) ? 2 : 3;
+                     : (dd2 < 60.f * 60.f) ? 1     // #273: was <45 m
+                     : (dd2 < 120.f * 120.f) ? 2 : 3;   // #273: was <90 m — head scans track real motion tighter
             BOOL headDue = (((sPosTick + (int)((p.address >> 12) & 0x3fff)) % hdiv) == 0);
             if (headDue) {
                 if (![self refreshHeadFor:p]) {
@@ -10226,6 +10344,26 @@ int FFRosterDeadForEntity(uint64_t addr);
         // transient read failure → keep last position (scan will drop
         // entries that stay invalid)
     }
+    // #273 — ROUND CHANGE: the whole roster teleported → new round.
+    // Forget every death latch and stale measurement so the new round
+    // starts clean; the fresh roster/hp/posture reads re-derive who is
+    // really dead within a tick ("tự sửa lại bình thường").
+    if (posPhase && teleportN >= 2) {
+        FFDeathLatchClearAll();
+        for (FFPlayer *q in players) {
+            q.charDead = NO;
+            q.alive = YES;
+            q.headMeasAt = 0;
+            q.headBoneOK = NO;
+            FFPosCache zc;
+            memset(&zc, 0, sizeof(zc));
+            q.posCache = zc;
+        }
+        [self log:[NSString stringWithFormat:
+            @"round change: %d bodies teleported — death latches + stale caches cleared",
+            teleportN]];
+    }
+
     // #254 — hand pooled-buffer "foreign" head reads to the bodies they
     // actually sit over (see ffCreditForeignHeads).
     [self ffCreditForeignHeads:players];

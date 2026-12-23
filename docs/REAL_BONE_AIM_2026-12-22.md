@@ -1193,3 +1193,58 @@ Expectation on device: `perf: up=` drops well below 1 ms typical, `reads=`
 falls by roughly an order of magnitude (warm cache) while ESP/aim run at
 display rate; log volume down ~80 %; aim lock + aimHead + boneFK + perf lines
 remain for verification.
+
+## Log 21:45–21:47 (build 272) — diagnosis of the user's 7 bug reports
+
+- **FOV ring wander**: `aimFoc: focK=1.05 (focal 359→377) … 0.98 (359→352)` — the
+  sFocK self-calibration drifted the effective focal DURING play; scope
+  transitions (`scope zoom on/off`, `scopeZoomHold` decay) moved the live
+  focal/zoom the ring was computed from → "tự nhỏ lại, mở scope nhỏ xong từ
+  từ hồi".
+- **Aim dies permanently**: `fireDiag: sf=0x0 bad (klass=0x10BFAB430, sfOff=-1)`
+  and `scene=0x0 bad` — readFireState returned NO forever and NEVER re-ran
+  classScan (cached klass stayed non-zero) → trigger dead → engage gate never
+  opens ("mất aim không ăn nữa luôn nhưng đa số vẫn ăn"). Post-death:
+  `eye: y=652.66 src=pose pose=-1 … eyeOK=0` stuck forever — garbage world-Y
+  passed the old `y<2000` bound.
+- **Gray-dead state persists across rounds**: Mayarchas e=0x147C0B000 —
+  `espDraw dead=1` + `alive-rej=1` the ENTIRE log while `boneFK … P4 sN99`
+  proved its skeleton alive and it TELEPORTED with the team at the round
+  change (21:45:57). Root cause: FFDeathLatchClearAll only fires on
+  matchInstance change — ROUNDS within a match don't change it; the recycle
+  byte + death latch are keyed by the pooled ADDRESS which survives rounds.
+
+## Build 273 — the seven fixes (user request 21:47)
+
+1. **FOV never changes during play**: `aimRadiusPxForFov` now LATCHES the hip
+   focal once (re-latches only on resolution change) — the drawn ring and the
+   aim cone are constant pixels from spawn to match end, scope open or not.
+   sFocK adaptation + aimFoc log REMOVED (focal used exactly as read).
+2. **Aim never dies again**: (a) readFireState SELF-HEALS — sf/scene bad →
+   cached klass dropped, classScan re-resolves immediately; (b) ENGAGE ON FOV
+   PRESENCE — the trigger gate moved AFTER the candidate scan: any measured
+   enemy inside the FOV ring engages the aim by itself (fire/ADS still engage
+   too); idle only when neither trigger nor in-FOV enemy exists.
+3. **Eye garbage fixed at the root**: every world-Y sanity bound tightened
+   2000→300 (map y observed 28–42 — garbage 652.66 can no longer plant); the
+   eye keeps its last good value when the local body read is torn.
+4. **Gray ESP / aim-reject across rounds fixed two ways**: (a) MOVEMENT IS
+   PROOF OF LIFE — a latched-dead/recycle-flagged body whose position moves
+   >1.2 m between pos ticks has its latch cleared + charDead=NO (and movement
+   outranks a stale roster isDead byte for 3 s via FFDeathSlot.mvAliveAt);
+   (b) ROUND-CHANGE DETECTOR — ≥2 bodies teleporting >25 m in one pos tick =
+   new round → FFDeathLatchClearAll + charDead/alive/headMeas/posCache reset,
+   fresh reads re-derive the real state within a tick.
+5. **Tighter head lock**: center-hold deadband 2.5→1.2 px, snap floor
+   1.0→0.6°, band gains 0.80→0.85 / 0.60→0.68, head-ladder cadence widened
+   (<60 m every tick, <120 m every 2) — fresher heads, smaller residual.
+6. **Touch/gyro interference filter**: while NOT firing, if the camera rotated
+   >2.5° away from our last commanded value, a finger/gyro is on the view —
+   the steer YIELDS 0.15 s and resumes from the current view instead of
+   fighting the thumb (the fight was the shake). During fire it keeps steering
+   (recoil excluded by design).
+7. **Obsolete/heavy logic removed**: the ~500-char aimCore dead-status line
+   (managed get_method MISSING / il2cpp syms / "external reader impossible" /
+   "sweep done, 0 candidates" ×2 / "sw=closed … fa=closed") replaced by a
+   one-liner; boneHead/bones: nodeDict/danceProbe/posePos-MISS/camLoop logs
+   gated behind FFDiagVerbose; eye line 8/2 s→30/12 s; posePos summary 20→45 s.

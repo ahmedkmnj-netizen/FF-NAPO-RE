@@ -525,24 +525,13 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
         float holdS = cfg.aimHoldSecs > 0.f ? cfg.aimHoldSecs : 0.15f;
         BOOL holdFire = (sLastFireAt > 0.0 &&
                          (nowT - sLastFireAt) <= (CFAbsoluteTime)holdS);
-        BOOL engage = trigFire || holdFire || (cfg.aimOnAds && trigAim != 0);
-        if (!engage) {
-            // #254 — ALWAYS log the idle gate at cadence (was: only after
-            // the first trigger sample ever seen). The 04:31 session
-            // produced ZERO aim lines for 100 s and the log could not say
-            // whether the aim was off, gated, or dead — this line now
-            // always answers, and names the fireDiag consequence.
-            if (nowT - sAimIdleLog > 4.0) {   // #272: was 2.5 s
-                sAimIdleLog = nowT;
-                void (^h)(NSString *) = reader.logHandler;
-                if (h) h([NSString stringWithFormat:
-                    @"aim(254) idle: fire=%d ads=%d hold=%d — trigger gates "
-                    @"hold (fire stuck 0 while you shoot ⇒ trigger source "
-                    @"dead — see fireDiag)",
-                    trigFire, trigAim, holdFire ? 1 : 0]);
-            }
-            return;
-        }
+        // #273 — THE ENGAGE DECISION IS MADE *AFTER* THE CANDIDATE SCAN
+        // (below). The old gate here required the fire/ADS trigger, and
+        // the trigger source dies whenever the match scene changes
+        // (sf/scene bad → fire=0 forever) — exactly the user's "mất aim
+        // không ăn nữa luôn". The user's spec now: an enemy INSIDE the
+        // FOV ring engages the aim by itself; fire/ADS still engage too.
+        BOOL engageTrig = trigFire || holdFire || (cfg.aimOnAds && trigAim != 0);
 
         // ---- screen geometry ------------------------------------------
         // #99: landscape-locked app → centre is (MAX/2, MIN/2). The old
@@ -831,6 +820,27 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
             // cannot inherit a stale grace window.
             if (!sAimLockAd) sLockInConeAt = 0;
             else if (sAimLockAd != prevLock) sLockInConeAt = nowT;
+        }
+        // #273 — ENGAGE ON FOV PRESENCE. best != nil = a real, measured,
+        // in-cone enemy exists RIGHT NOW; lockP != nil = the current
+        // lock is still being tracked (incl. the 0.75 s cone-grace).
+        // Only when NEITHER the trigger NOR an in-FOV enemy is present
+        // does the aim idle — and then the lock is released cleanly.
+        // This is what makes "địch có trong vòng fov là bắt tâm vào đầu"
+        // true regardless of the trigger source's health.
+        if (!(engageTrig || best != nil || lockP != nil)) {
+            sAimLockAd = 0;
+            sLockInConeAt = 0;
+            [reader ffSetAimLock:0];
+            if (nowT - sAimIdleLog > 4.0) {
+                sAimIdleLog = nowT;
+                void (^h)(NSString *) = reader.logHandler;
+                if (h) h([NSString stringWithFormat:
+                    @"aim(254) idle: fire=%d ads=%d hold=%d inFov=%d — no "
+                    @"trigger and no enemy inside the FOV ring",
+                    trigFire, trigAim, holdFire ? 1 : 0, rOK]);
+            }
+            return;
         }
         // #155: head-position refresh — the aim tick re-reads the CHOSEN
         // target's world position at ~30 Hz on the aim queue (the same
@@ -1743,7 +1753,7 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
         // inside a head-sized window the loop lands on it in ONE tick
         // instead of easing the last few pixels (the "cà giật" tail).
         float snapDeg = cfg.aimSnapDeg;
-        if (snapDeg < 1.0f) snapDeg = 1.0f;
+        if (snapDeg < 0.6f) snapDeg = 0.6f;   // #273: 1.0→0.6° — snap lands ON the head
         if (snapDeg > 0.f) {
             // deadband: once the target is inside the snap radius we
             // land on it in one tick (stops the aim orbiting a head)
@@ -1773,8 +1783,8 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
             // the "aim chặt hơn" the ask is about. Still capped at 1.0 —
             // never overdrive (see #210).
             if (e0 > band * 4.f)      gain = 1.f;
-            else if (e0 > band)       gain = MAX(gain, 0.80f);
-            else if (e0 > band * 0.4f) gain = MAX(gain, 0.60f);
+            else if (e0 > band)       gain = MAX(gain, 0.85f);   // #273: 0.80→0.85
+            else if (e0 > band * 0.4f) gain = MAX(gain, 0.68f);   // #273: 0.60→0.68
         }
         float maxStepRad = cfg.aimMaxTurnRate * 3.14159265f / 180.f * dt;
         if (maxStepRad < 0.05f) maxStepRad = 0.05f;   // ≥2.9° per tick (~170°/s)
@@ -2319,11 +2329,15 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                     // invisible in this line while the direct sweep says
                     // "0 candidates"; the next log must show whether the
                     // TRS sweep is latched, still running, or exhausted.
-                    if (hAC) hAC([NSString stringWithFormat:@"%@ | %@ | %@ | %@ | %@ | ok=%d",
-                                  FFAimCoreStatus(), FFMgrStatusString(),
-                                  FFBoneStatusString(), FFBoneSrcStatus(),
-                                  FFBoneTRSStatus(),
-                                  ok ? 1 : 0]);
+                    // #273 — the old line concatenated five DEAD
+                    // subsystem status strings (managed get_method
+                    // MISSING, il2cpp syms, "external reader …
+                    // impossible", "sweep done, 0 candidates" ×2,
+                    // "sw=closed … fa=closed dy<0.1 x50") — ~500 chars
+                    // of pure waste every few seconds. Compact now.
+                    if (hAC) hAC([NSString stringWithFormat:
+                        @"aimCore: raw yaw=%+.1f pitch=%+.1f ok=%d",
+                        wYaw, wPit, ok ? 1 : 0]);
                     if (hAC) hAC([NSString stringWithFormat:
                         @"aimChk: wrote=(%.1f,%.1f) readback=(%.1f,%.1f) "
                         @"cam=(%.1f,%.1f) camOK=%d dView=%.1f dStick=%.1f",
@@ -2407,56 +2421,16 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
         // and feed that to the step. Identity when they agree; clamped
         // 0.40–2.50 and EMA-smoothed so one bad frame cannot rescale it.
         // ============================================================
-        static float sFocK = 1.f;
+        // #273 — THE FOCAL NEVER WANDERS (user: "fix fov không bao giờ
+        // bị biến đổi trong quá trình chơi"). The sFocK self-calibration
+        // (f_true = pxErr / tan(viewErr), EMA-walked 0.75–1.35) was a
+        // diagnostic-era patch: the 21:45 log shows it drifting the
+        // effective focal 359 → 377 → 352 DURING play, which rescaled
+        // every steering step ("fov tự nhỏ lại"). The live VP focal
+        // (row lengths — rotation-invariant, see cameraFocalX:y:) is
+        // accurate; it is now used exactly as read. sFocK + the aimFoc
+        // log line are REMOVED ("xoá bỏ code logic thừa").
         float focalUseX = focalX, focalUseY = focalY;
-        if (haveScreen && haveFocal) {
-            float pex = (float)tScr.x - (float)screenCenter.x;
-            float pey = (float)tScr.y - (float)screenCenter.y;
-            float pxErr = sqrtf(pex * pex + pey * pey);
-            float vfz[3];
-            float vErrDeg = -1.f;
-            if (pxErr > 6.f && [reader viewForward:vfz]) {
-                float ax2 = tgt.x - aimSrc.x, ay2 = tgt.y - aimSrc.y,
-                      az2 = tgt.z - aimSrc.z;
-                float al2 = sqrtf(ax2*ax2 + ay2*ay2 + az2*az2);
-                if (al2 > 3.0f) {           // close range: the eye is a guess
-                    float c2 = (vfz[0]*ax2 + vfz[1]*ay2 + vfz[2]*az2) / al2;
-                    if (c2 > 1.f) c2 = 1.f; else if (c2 < -1.f) c2 = -1.f;
-                    vErrDeg = acosf(c2) * 57.29578f;
-                }
-            }
-            float angPxDeg = atanf(pxErr / MAX(focalY, 1.f)) * 57.29578f;
-            if (vErrDeg > 0.8f && angPxDeg > 0.8f) {
-                float r = angPxDeg / vErrDeg;    // how much the focal is off
-                // #211 — NARROW BAND. The 22:42 log's samples were
-                //   pxErr 70px→11.1° vs viewErr 15.0°  (r = 0.74)
-                //   pxErr 28px→ 4.5° vs viewErr  5.4°  (r = 0.83)
-                //   pxErr 68px→10.8° vs viewErr 11.5°  (r = 0.94)
-                // i.e. the focal we use is 6–35 % too small — a systematic,
-                // correctable error. But one bad frame produced r≈2 and
-                // walked focK to 1.83, which would double every step. The
-                // clamp is therefore 0.75–1.35: enough for the real error,
-                // not enough to destabilise the loop again (that mistake
-                // was #209).
-                if (r > 0.75f && r < 1.35f) {
-                    sFocK += (r - sFocK) * 0.05f;
-                    if (sFocK < 0.75f) sFocK = 0.75f;
-                    if (sFocK > 1.35f) sFocK = 1.35f;
-                }
-            }
-            focalUseX = focalX * sFocK;
-            focalUseY = focalY * sFocK;
-            static CFAbsoluteTime sFocLog = 0;
-            if (nowT - sFocLog > 10.0) {   // #272: was 5 s
-                sFocLog = nowT;
-                void (^hf)(NSString *) = reader.logHandler;
-                if (hf) hf([NSString stringWithFormat:
-                    @"aimFoc(245): focK=%.2f pxErr=%.0fpx→%.1fdeg viewErr=%.1fdeg "
-                    @"(focal %.0f → %.0f)",
-                    (double)sFocK, (double)pxErr, (double)angPxDeg,
-                    (double)vErrDeg, (double)focalY, (double)focalUseY]);
-            }
-        }
         if (haveScreen && haveFocal) {
             FFAimStepScreen(cur, (float)tScr.x, (float)tScr.y,
                             (float)screenCenter.x, (float)screenCenter.y,
@@ -2514,7 +2488,7 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
         // the head ("cà giật"); the loop re-engages the moment recoil
         // or the target's own motion re-opens the residual.
         if (!canSkip && haveScreen && sAimStuck &&
-            errPx >= 0.f && errPx < 2.5f) {
+            errPx >= 0.f && errPx < 1.2f) {   // #273: 2.5→1.2 px — keep tightening onto the head
             float slx = sLeadLastA[0], sly = sLeadLastA[1], slz = sLeadLastA[2];
             if (sqrtf(slx * slx + sly * sly + slz * slz) < 0.5f) canSkip = YES;
         }
@@ -2534,6 +2508,32 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                              @"(torn read / teleport), no write from a stale pivot");
             }
         }
+        // #273 — TOUCH/GYRO FILTER (user: "giảm thiểu sự can thiệp
+        // của cảm ứng … các tương tác làm aim bị rung được lọc đỡ").
+        // The user's thumb/gyro ALSO rotates the camera. Pre-273 the
+        // closed loop immediately steered BACK against that input every
+        // tick — the fight IS the rung. If the camera moved since OUR
+        // last commanded value by more than 2.5° while we were NOT
+        // firing (recoil excluded on purpose), a finger/gyro is on the
+        // view: yield 0.15 s and resume from the CURRENT view instead
+        // of dragging back.
+        float tVyaw = 0.f, tVpitch = 0.f;
+        BOOL tCamOK = [reader camYawPitchYaw:&tVyaw pitch:&tVpitch];
+        static float sCmdYaw = 0.f, sCmdPitch = 0.f;
+        static BOOL sCmdHave = NO;
+        static CFAbsoluteTime sTouchHoldAt = 0;
+        BOOL touchHold = NO;
+        if (tCamOK && sCmdHave && !trigFire) {
+            float uDy = tVyaw - sCmdYaw, uDp = tVpitch - sCmdPitch;
+            if (fabsf(uDy) > 0.0436f || fabsf(uDp) > 0.0436f)   // >2.5°
+                sTouchHoldAt = nowT;
+        }
+        if (nowT - sTouchHoldAt < 0.15) {
+            touchHold = YES;
+            if (tCamOK) { sCmdYaw = tVyaw; sCmdPitch = tVpitch; sCmdHave = YES; }
+        }
+        if (touchHold) canSkip = YES;   // finger on the view — don't fight it
+
         if (!canSkip) {
             if (![mem write:aimAddr from:q size:16]) {
                 static CFAbsoluteTime sAimFailAt = 0;
@@ -2629,10 +2629,15 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                     dYaw = (dYaw > 0.f ? maxStepRad : -maxStepRad);
                 if (fabsf(dPitch) > maxStepRad)
                     dPitch = (dPitch > 0.f ? maxStepRad : -maxStepRad);
-                if ([reader camRotDriveYaw:vyaw + dYaw pitch:vpitch + dPitch])
+                if (touchHold) {
+                    // #273 — finger on the view: re-anchor, do NOT fight.
+                    sCmdYaw = vyaw; sCmdPitch = vpitch; sCmdHave = YES;
+                } else if ([reader camRotDriveYaw:vyaw + dYaw pitch:vpitch + dPitch]) {
                     camLoopNow = 1;
+                    sCmdYaw = vyaw + dYaw; sCmdPitch = vpitch + dPitch; sCmdHave = YES;
+                }
                 static CFAbsoluteTime sCamLoopLogAt = 0;
-                if (nowT - sCamLoopLogAt > 2.0) {
+                if (FFDiagVerbose() && nowT - sCamLoopLogAt > 2.0) {   // #273
                     sCamLoopLogAt = nowT;
                     void (^hCL)(NSString *) = reader.logHandler;
                     if (hCL) hCL([NSString stringWithFormat:
