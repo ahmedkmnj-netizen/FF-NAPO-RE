@@ -713,3 +713,29 @@ Two-strike teleport đã thêm điều kiện Y (build 260). Nếu boneMat
 CONFIRMED → aim đi theo đúng lỗ sọ do game tự tính mỗi frame — mục
 tiêu "aim đầu thật vị trí thật" hoàn tất. Nếu exhausted → giữ record
 chains như hiện tại.
+
+---
+
+# 262 — boneMat: chuỗi node ĐÚNG, cần đọc THÔ để mổ layout
+
+Log 14:48 (build 261) — `boneMatProbe: node=0x142AFD240` **trùng khít**
+`bone_Head` từ dict 0x16B8 (`bones: head=0x142AFD240`) → offset 0x720
+và hop +0x10 CHÍNH XÁC. `t1=0x142AE4A60 T=0x288941870` đọc được.
+Nhưng r0–r5 = "-": probe 261 lọc sanity TRƯỚC khi in → mất dấu dữ liệu
+thô, không biết 0x38/0x40/0x18/0x20 chứa gì.
+
+## Build 262
+- **`ffBoneMatRaw` — dump KHÔNG LỌC** mỗi 60 s cho cả T lẫn t1: 6 float
+  @+0x38, u32 idx @+0x40, list @+0x18, +0x20; nếu list+idx hợp lệ in
+  M44r (hàng 12–14), M44c (cột 3,7,11), v12; nếu +0x38 là con trỏ in
+  M44 qua con trỏ. Log sau tự chỉ đúng chỗ toạ độ đầu nằm.
+- Ứng viên mở rộng: 2 base (T, t1) × 7 layout (inline, list*64 row,
+  list*12, ptr*M44 row, ptr*V3, list*64 COL, ptr*M44 COL) — idx đọc
+  **u32** (261 đọc u64 có thể sai). Xác minh trước khi phục vụ giữ
+  nguyên.
+- Lock 14:48–14:49 xác nhận aim phục vụ đúng khi CÓ đo (hSrc=track/pose,
+  err 8–10°, wrote=1); hold[none] còn lại do cache >15 s hoặc chuỗi
+  foreign — boneMat CONFIRMED sẽ lấp khoảng này.
+
+## Ghi nhớ
+`ffBoneMatRaw` output trong log sau = bằng chứng quyết định follow-up.
