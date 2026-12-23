@@ -5606,47 +5606,57 @@ static void ffDanceScanWin(const uint8_t *buf, int len,
 }
 
 // ============================================================================
-// #261-#264 — THE HEAD-BONE MATRIX READ (user-verified transform
-// offsets). 263 QWORD dump VERDICT (15:37:57 log):
-//   T+0x38 = S struct pointer (0x144AA9210), T+0x40 = transformIndex 42,
-//   T+0x30 = a SHARED object (same pointer on t1).
-//   S = { +0x10 count=108; +0x18 matrixList  +0x20 matrixIndices
-//         +0x28 +0x30 +0x48 +0x50 +0x60 more buffers }.
-//   Buffer gaps prove the layout: 5184 = 108 x 48  => 48-byte 3x4
-//   affine matrices at *(S+0x18); 432 = 108 x 4    => u32 index array
-//   at *(S+0x20). Matches the user config EXACTLY (matrixList +0x18,
-//   matrixIndices +0x20). 3x4 translation lives in the w column:
-//   floats at +12, +28, +44 (the 263 sweep only tried the last ROW
-//   m[12..14] of a 64-byte entry — wrong slot).
-// #264 recipe: realIdx = matrixIndices[transformIndex] (or the raw
-//   index), matrix = matrixList[realIdx] (stride 48 or 64), triple =
-//   (+12,+28,+44) / row3 (+48,+52,+56) / first three (+0,+4,+8).
-//   Same prove-before-serve; same no-fabrication ban.
+// #261-#265 — THE HEAD-BONE MATRIX READ (user-verified transform
+// offsets). 264 samp VERDICT (15:48:23 log):
+//   matrixIndices[42] = 41 (remap REAL); entry tri (12,28,44) =
+//   (0.00, 0.97, 0.00) — NOT world: LOCAL body-space offset. x/z ~ 0.
+//   Compose check: feet(68.8,11.4,16.0) + (0,0.97,0) = (68.8,12.37,16)
+//   vs measured head (68.83,12.78,15.96) — x/z within 3 cm! The
+//   missing step is the game's own compose world = root + R * local.
+// #265: (a) probe dumps the FULL 12 floats of entries 38..45 + the
+//   y-profile of all 108 entries + every S buffer at idx — the head
+//   entry (y ~ 1.34) becomes visible; (b) compose candidates
+//   world = feet + local and world = feet + Ryaw(root quat) * local,
+//   tri layouts (3,7,11) / (9,10,11) / (0,1,2) / (4,5,6).
+//   COMPOSE IS HELD TO A STRICTER PROOF: it must agree <= 0.35 m with
+//   the game's MEASURED head at least once (no dy-only escape) — a
+//   composed point that does not match the game's own head never
+//   serves. No fabricated coordinates, ever.
 // ============================================================================
 typedef struct {
     int      listSlot;      // S field holding the list ptr (0x18..0x60)
     int      remap;         // 1: idx = *(u32)(*(S+0x20) + idx*4)
     int      stride;        // 48, 64, 12, 16
-    int      tri;           // 0: +12,28,44  1: +48,52,56 (stride 64)  2: +0,4,8
+    int      tri;           // 0:(3,7,11) 1:(12,13,14) 2:(0,1,2) 3:(9,10,11) 4:(4,5,6)
+    int      compose;       // 0: raw world; 1: feet+local; 2: feet+Ryaw*local
 } FFBmRecipe;
 static const FFBmRecipe kBmR[] = {
-    { 0x18, 1, 48, 0 }, { 0x18, 0, 48, 0 },     // H1, H2 — the config chain
-    { 0x18, 1, 64, 0 }, { 0x18, 0, 64, 0 },     // H3, H4
-    { 0x18, 1, 64, 1 }, { 0x18, 0, 64, 1 },     // row3 variants
-    { 0x18, 1, 48, 2 }, { 0x18, 0, 48, 2 },     // pos-first variants
-    { 0x18, 1, 12, 0 }, { 0x18, 0, 12, 0 },     // V3 array variants
-    { 0x20, 0, 48, 0 }, { 0x20, 0, 64, 0 },
-    { 0x20, 0, 48, 2 }, { 0x20, 0, 12, 0 },
-    { 0x28, 0, 48, 0 }, { 0x28, 0, 64, 0 },
-    { 0x30, 0, 48, 0 }, { 0x30, 0, 64, 0 },
-    { 0x48, 0, 48, 0 }, { 0x48, 0, 64, 0 },
-    { 0x50, 0, 48, 0 }, { 0x50, 0, 64, 0 },
-    { 0x60, 0, 48, 0 }, { 0x60, 0, 64, 0 },
+    // — raw world candidates (264 table) —
+    { 0x18, 1, 48, 0, 0 }, { 0x18, 0, 48, 0, 0 },
+    { 0x18, 1, 64, 0, 0 }, { 0x18, 0, 64, 0, 0 },
+    { 0x18, 1, 64, 1, 0 }, { 0x18, 0, 64, 1, 0 },
+    { 0x18, 1, 48, 2, 0 }, { 0x18, 0, 48, 2, 0 },
+    { 0x18, 1, 12, 0, 0 }, { 0x18, 0, 12, 0, 0 },
+    { 0x20, 0, 48, 0, 0 }, { 0x20, 0, 64, 0, 0 },
+    { 0x20, 0, 48, 2, 0 }, { 0x20, 0, 12, 0, 0 },
+    { 0x28, 0, 48, 0, 0 }, { 0x28, 0, 64, 0, 0 },
+    { 0x30, 0, 48, 0, 0 }, { 0x30, 0, 64, 0, 0 },
+    { 0x48, 0, 48, 0, 0 }, { 0x48, 0, 64, 0, 0 },
+    { 0x50, 0, 48, 0, 0 }, { 0x50, 0, 64, 0, 0 },
+    { 0x60, 0, 48, 0, 0 }, { 0x60, 0, 64, 0, 0 },
+    // — COMPOSE candidates (the 265 hypothesis) —
+    { 0x18, 1, 48, 0, 1 }, { 0x18, 0, 48, 0, 1 },
+    { 0x18, 1, 48, 3, 1 }, { 0x18, 0, 48, 3, 1 },
+    { 0x18, 1, 48, 2, 1 }, { 0x18, 0, 48, 2, 1 },
+    { 0x18, 1, 48, 4, 1 }, { 0x18, 0, 48, 4, 1 },
+    { 0x18, 1, 64, 0, 1 }, { 0x18, 0, 64, 0, 1 },
+    { 0x18, 1, 48, 0, 2 }, { 0x18, 0, 48, 0, 2 },
+    { 0x18, 1, 48, 3, 2 }, { 0x18, 0, 48, 3, 2 },
 };
 #define KBM_RN ((int)(sizeof(kBmR) / sizeof(kBmR[0])))
 
 typedef struct {
-    int      rid;           // index into kBmR
+    int      rid;
     FFVector3 last;
     FFVector3 lastFeet;
     int      agree, measAgree;
@@ -5685,10 +5695,45 @@ static int ffBmValid(float x, float y, float z) {
     return 1;
 }
 
-// The game's own read: S = *(T+0x38); idx = *(u32)(T+0x40);
-// realIdx = matrixIndices[idx] (optional); slot = matrixList[realIdx].
-static int ffBoneMatTry(FFMemory *mem, uint64_t T, const FFBmRecipe *r,
-                        FFVector3 *out) {
+// Raw triple from one list entry. tri: 0:(3,7,11) 1:(12,13,14) 2:(0,1,2)
+// 3:(9,10,11) 4:(4,5,6).
+static int ffBmEntryTri(FFMemory *mem, uint64_t list, uint32_t idx,
+                        int stride, int tri, FFVector3 *out) {
+    if (stride == 12 || stride == 16) {
+        float w[3];
+        if (![mem read:list + (uint64_t)idx * (uint64_t)stride to:w size:12])
+            return 0;
+        if (!ffBmValid(w[0], w[1], w[2])) return 0;
+        *out = (FFVector3){ w[0], w[1], w[2] };
+        return 1;
+    }
+    if (stride == 48) {
+        float m[12];
+        if (![mem read:list + (uint64_t)idx * 48ULL to:m size:48]) return 0;
+        float w[3];
+        if (tri == 2)      { w[0] = m[0]; w[1] = m[1]; w[2] = m[2]; }
+        else if (tri == 3) { w[0] = m[9]; w[1] = m[10]; w[2] = m[11]; }
+        else if (tri == 4) { w[0] = m[4]; w[1] = m[5]; w[2] = m[6]; }
+        else               { w[0] = m[3]; w[1] = m[7]; w[2] = m[11]; }
+        if (!ffBmValid(w[0], w[1], w[2])) return 0;
+        *out = (FFVector3){ w[0], w[1], w[2] };
+        return 1;
+    }
+    float m[16];
+    if (![mem read:list + (uint64_t)idx * 64ULL to:m size:64]) return 0;
+    float w[3];
+    if (tri == 1)      { w[0] = m[12]; w[1] = m[13]; w[2] = m[14]; }
+    else if (tri == 2) { w[0] = m[0];  w[1] = m[1];  w[2] = m[2]; }
+    else               { w[0] = m[3];  w[1] = m[7];  w[2] = m[11]; }
+    if (!ffBmValid(w[0], w[1], w[2])) return 0;
+    *out = (FFVector3){ w[0], w[1], w[2] };
+    return 1;
+}
+
+// The game's own read, extended with the grounded compose:
+// world = rootPos (+ Ryaw) * local. Returns the WORLD triple.
+static int ffBoneMatTry(FFMemory *mem, uint64_t T, uint64_t rootT,
+                        const FFBmRecipe *r, FFVector3 feet, FFVector3 *out) {
     if (!T) return 0;
     uint64_t S = 0, list = 0, inds = 0;
     uint32_t idx = 0, realIdx;
@@ -5707,30 +5752,32 @@ static int ffBoneMatTry(FFMemory *mem, uint64_t T, const FFBmRecipe *r,
         if (ri > 4096u) return 0;
         realIdx = ri;
     }
-    uint64_t slot = list + (uint64_t)realIdx * (uint64_t)r->stride;
-    float w[3];
-    if (r->stride == 12) {
-        if (![mem read:slot to:w size:12]) return 0;
-    } else if (r->stride == 16) {
-        if (![mem read:slot to:w size:12]) return 0;
-    } else if (r->stride == 48) {
-        float m[12];
-        if (![mem read:slot to:m size:48]) return 0;
-        if (r->tri == 2) { w[0] = m[0]; w[1] = m[1]; w[2] = m[2]; }
-        else             { w[0] = m[3]; w[1] = m[7]; w[2] = m[11]; }
-    } else {
-        float m[16];
-        if (![mem read:slot to:m size:64]) return 0;
-        if (r->tri == 1)      { w[0] = m[12]; w[1] = m[13]; w[2] = m[14]; }
-        else if (r->tri == 2) { w[0] = m[0];  w[1] = m[1];  w[2] = m[2]; }
-        else                  { w[0] = m[3];  w[1] = m[7];  w[2] = m[11]; }
+    FFVector3 l;
+    if (!ffBmEntryTri(mem, list, realIdx, r->stride, r->tri, &l)) return 0;
+    if (r->compose == 0) {
+        *out = l;
+        return 1;
     }
-    if (!ffBmValid(w[0], w[1], w[2])) return 0;
-    *out = (FFVector3){ w[0], w[1], w[2] };
+    FFVector3 w = l;
+    if (r->compose == 2) {
+        // Body yaw from the root node's rotation (trs rot @ node+0xDC).
+        float q[4] = {0.f, 0.f, 0.f, 1.f};
+        if (rootT && [mem read:rootT to:q size:16] &&
+            isfinite(q[0]) && isfinite(q[1]) && isfinite(q[2]) && isfinite(q[3])) {
+            float yaw = atan2f(2.f * (q[3] * q[1] + q[0] * q[2]),
+                               1.f - 2.f * (q[1] * q[1] + q[2] * q[2]));
+            float c = cosf(yaw), s = sinf(yaw);
+            w.x = l.x * c + l.z * s;
+            w.z = -l.x * s + l.z * c;
+        }
+    }
+    w.x += feet.x; w.y += feet.y; w.z += feet.z;
+    if (!ffBmValid(w.x, w.y, w.z)) return 0;
+    *out = w;
     return 1;
 }
 
-// RAW qword dump — never filtered.
+// RAW dumps — never filtered.
 static NSString *ffBoneMatQ(FFMemory *mem, uint64_t base) {
     if (!base) return @"-";
     NSMutableString *s = [NSMutableString new];
@@ -5742,42 +5789,14 @@ static NSString *ffBoneMatQ(FFMemory *mem, uint64_t base) {
     return s;
 }
 
-// Live samples of the top hypotheses — never filtered.
-static NSString *ffBoneMatSamp(FFMemory *mem, uint64_t T) {
-    uint64_t S = 0, list = 0, inds = 0;
-    uint32_t idx = 0, ri = 0;
-    if (![mem read:T + OFF_XFORM_MATRIX to:&S size:8]) return @"-";
-    if (![mem read:T + OFF_XFORM_INDEX to:&idx size:4]) return @"-";
-    if (![mem read:S + OFF_XFORM_MATRIX_LIST to:&list size:8]) return @"-";
-    [mem read:S + OFF_XFORM_MATRIX_INDICES to:&inds size:8];
-    if (inds > 0x100000000ULL && inds < 0x800000000ULL)
-        [mem read:inds + (uint64_t)idx * 4ULL to:&ri size:4];
-    NSMutableString *s = [NSMutableString stringWithFormat:
-        @"idx=%u remap=%u list=0x%llX inds=0x%llX", (unsigned)idx,
-        (unsigned)ri, (unsigned long long)list, (unsigned long long)inds];
-    if (list > 0x100000000ULL && list < 0x800000000ULL && idx < 4096u) {
-        uint32_t ids[2] = { ri, idx };
-        for (int k = 0; k < 2; k++) {
-            if (!k && !ri) continue;
-            uint64_t e48 = list + (uint64_t)ids[k] * 48ULL;
-            uint64_t e64 = list + (uint64_t)ids[k] * 64ULL;
-            float a[3] = {0}, b[3] = {0}, c[3] = {0}, d[3] = {0};
-            [mem read:e48 + 12ULL to:a size:12];   // +12,+28,+44 as 3 reads? no: contiguous 12 at +12 is +12,16,20
-            [mem read:e48 + 28ULL to:b size:12];
-            float f48[12];
-            if ([mem read:e48 to:f48 size:48])
-                [s appendFormat:@" | r48%s=(%.2f,%.2f,%.2f)",
-                 k ? "@idx" : "@remap", (double)f48[3], (double)f48[7],
-                 (double)f48[11]];
-            float f64[16];
-            if ([mem read:e64 to:f64 size:64])
-                [s appendFormat:@" r64=(%.2f,%.2f,%.2f|%.2f,%.2f,%.2f)",
-                 (double)f64[3], (double)f64[7], (double)f64[11],
-                 (double)f64[12], (double)f64[13], (double)f64[14]];
-            (void)a; (void)b; (void)c; (void)d;
-        }
-    }
-    return s;
+static NSString *ffBm12(FFMemory *mem, uint64_t a) {
+    float f[12] = {0};
+    [mem read:a to:f size:48];
+    return [NSString stringWithFormat:
+        @"(%.2f,%.2f,%.2f,%.2f|%.2f,%.2f,%.2f,%.2f|%.2f,%.2f,%.2f,%.2f)",
+        (double)f[0], (double)f[1], (double)f[2], (double)f[3],
+        (double)f[4], (double)f[5], (double)f[6], (double)f[7],
+        (double)f[8], (double)f[9], (double)f[10], (double)f[11]];
 }
 
 - (BOOL)ffBoneMatHeadFor:(uint64_t)ent feet:(FFVector3)feet out:(FFVector3 *)out {
@@ -5787,27 +5806,90 @@ static NSString *ffBoneMatSamp(FFMemory *mem, uint64_t T) {
 
     uint64_t node = 0, t1 = 0;
     uint64_t T = ffBoneMatT(mem, ent, OFF_PLAYER_HEAD_NODE, &node, &t1);
+    uint64_t rootT = 0;     // bone_Root node +0xDC rotation base
+    {
+        uint64_t dn = 0, rn = 0;
+        if ([mem read:ent + 0x16B8 to:&dn size:8] &&
+            dn > 0x100000000ULL && dn < 0x800000000ULL) {
+            // dict layout (user config): entries +0x18, count +0x20,
+            // entry stride 0x18, value +0x10. First key = bone_Root.
+            uint64_t de = 0;
+            if ([mem read:dn + 0x18 to:&de size:8] &&
+                de > 0x100000000ULL && de < 0x800000000ULL) {
+                uint64_t vv = 0;
+                if ([mem read:de + 0x10 to:&vv size:8] &&
+                    vv > 0x100000000ULL && vv < 0x800000000ULL) {
+                    rn = vv;   // entry 0 value = bone_Root node
+                }
+            }
+            if (rn) {
+                uint64_t t = 0;
+                if ([mem read:rn + OFF_NODE_TRANSFORM to:&t size:8] &&
+                    t > 0x100000000ULL && t < 0x800000000ULL) {
+                    uint64_t nat = 0;
+                    if ([mem read:t + OFF_MANAGED_CACHED_PTR to:&nat size:8] &&
+                        nat > 0x100000000ULL && nat < 0x800000000ULL)
+                        rootT = nat + 0xDC;   // trs rot (aimCore map)
+                    else
+                        rootT = t + 0xDC;
+                }
+            }
+        }
+    }
 
     // ---- 60 s RAW probe — NEVER silent, NEVER filtered -----------
     if (now - sBmDumpAt > 60.0) {
         sBmDumpAt = now;
-        uint64_t S = 0, G = 0;
+        uint64_t S = 0, list = 0, inds = 0;
+        uint32_t idx = 0, ri = 0;
         [mem read:T + OFF_XFORM_MATRIX to:&S size:8];
-        [mem read:T + 0x30 to:&G size:8];
-        NSMutableString *ms = [NSMutableString stringWithFormat:
-            @"boneMatProbe: e=0x%llX node=0x%llX t1=0x%llX T=0x%llX",
-            (unsigned long long)ent, (unsigned long long)node,
-            (unsigned long long)t1, (unsigned long long)T];
-        [ms appendFormat:@" | T:%@", ffBoneMatQ(mem, T)];
-        [ms appendFormat:@" | S=0x%llX:%@",
-         (unsigned long long)S, ffBoneMatQ(mem, S)];
-        if (G > 0x100000000ULL && G < 0x800000000ULL)
-            [ms appendFormat:@" | G=*(T+30) 0x%llX:%@",
-             (unsigned long long)G, ffBoneMatQ(mem, G)];
-        [ms appendFormat:@" | samp %@", ffBoneMatSamp(mem, T)];
-        [ms appendFormat:@" cand=%d conf=%d", sBmN, sBmConf >= 0 ? 1 : 0];
+        [mem read:T + OFF_XFORM_INDEX to:&idx size:4];
+        if (S) {
+            [mem read:S + OFF_XFORM_MATRIX_LIST to:&list size:8];
+            [mem read:S + OFF_XFORM_MATRIX_INDICES to:&inds size:8];
+        }
+        if (inds > 0x100000000ULL && inds < 0x800000000ULL)
+            [mem read:inds + (uint64_t)idx * 4ULL to:&ri size:4];
         void (^hd)(NSString *) = self.logHandler;
-        if (hd) hd(ms);
+        if (hd) hd([NSString stringWithFormat:
+            @"boneMatProbe: e=0x%llX node=0x%llX t1=0x%llX T=0x%llX S=0x%llX "
+            @"idx=%u remap=%u list=0x%llX rootT=0x%llX",
+            (unsigned long long)ent, (unsigned long long)node,
+            (unsigned long long)t1, (unsigned long long)T,
+            (unsigned long long)S, (unsigned)idx, (unsigned)ri,
+            (unsigned long long)list, (unsigned long long)rootT]);
+        if (list > 0x100000000ULL && list < 0x800000000ULL && idx < 4096u) {
+            for (uint32_t k = (ri > 38u ? ri - 38u : 0u); k < 46u; k++) {
+                if (!hd) break;
+                hd([NSString stringWithFormat:
+                    @"bmE%u: %@", k, ffBm12(mem, list + (uint64_t)k * 48ULL)]);
+            }
+            NSMutableString *ys = [NSMutableString stringWithString:@"bmYScan:"];
+            for (uint32_t k = 0; k < 108u; k++) {
+                float y = 0.f;
+                [mem read:list + (uint64_t)k * 48ULL + 28ULL to:&y size:4];
+                [ys appendFormat:@" %u=%.2f", k, (double)y];
+            }
+            if (hd) hd(ys);
+        }
+        if (S) {
+            static const int kSlot[5] = { 0x28, 0x30, 0x48, 0x50, 0x60 };
+            for (int s = 0; s < 5; s++) {
+                uint64_t bp = 0;
+                [mem read:S + (uint64_t)kSlot[s] to:&bp size:8];
+                if (bp < 0x100000000ULL || bp > 0x800000000ULL) continue;
+                FFVector3 a = {0, 0, 0}, b = {0, 0, 0}, c = {0, 0, 0};
+                ffBmEntryTri(mem, bp, ri, 48, 0, &a);
+                ffBmEntryTri(mem, bp, ri, 64, 0, &b);
+                ffBmEntryTri(mem, bp, ri, 12, 0, &c);
+                if (hd) hd([NSString stringWithFormat:
+                    @"bmBuf%X@%u: 48=(%.2f,%.2f,%.2f) 64=(%.2f,%.2f,%.2f) "
+                    @"12=(%.2f,%.2f,%.2f)", kSlot[s], ri,
+                    (double)a.x, (double)a.y, (double)a.z,
+                    (double)b.x, (double)b.y, (double)b.z,
+                    (double)c.x, (double)c.y, (double)c.z]);
+            }
+        }
     }
 
     if (!T) return NO;
@@ -5815,7 +5897,7 @@ static NSString *ffBoneMatSamp(FFMemory *mem, uint64_t T) {
     // ---- CONFIRMED: straight read + the standard gates -----------
     if (sBmConf >= 0) {
         FFVector3 w;
-        if (!ffBoneMatTry(mem, T, &kBmR[sBmConf], &w)) return NO;
+        if (!ffBoneMatTry(mem, T, rootT, &kBmR[sBmConf], feet, &w)) return NO;
         float dy = w.y - feet.y;
         float dx = w.x - feet.x, dz = w.z - feet.z;
         float lat = sqrtf(dx * dx + dz * dz);
@@ -5838,16 +5920,16 @@ static NSString *ffBoneMatSamp(FFMemory *mem, uint64_t T) {
         if (sBmSweepTry >= 6) return NO;
         if (now - sBmSweepAt < 0.25) return NO;
         sBmSweepAt = now; sBmSweepTry++;
-        for (int ri = 0; ri < KBM_RN && sBmN < 8; ri++) {
+        for (int ri2 = 0; ri2 < KBM_RN && sBmN < 8; ri2++) {
             FFVector3 w;
-            if (!ffBoneMatTry(mem, T, &kBmR[ri], &w)) continue;
+            if (!ffBoneMatTry(mem, T, rootT, &kBmR[ri2], feet, &w)) continue;
             float dy = w.y - feet.y;
             float dx = w.x - feet.x, dz = w.z - feet.z;
             if (dy < 0.35f || dy > 2.35f) continue;
             if (dx * dx + dz * dz > 0.50f * 0.50f) continue;
             FFBoneMatCand *cc = &sBm[sBmN++];
             memset(cc, 0, sizeof(*cc));
-            cc->rid = ri;
+            cc->rid = ri2;
             cc->last = w; cc->lastFeet = feet; cc->at = now;
         }
         void (^hd)(NSString *) = self.logHandler;
@@ -5856,7 +5938,7 @@ static NSString *ffBoneMatSamp(FFMemory *mem, uint64_t T) {
                 @"boneMat: %d candidate recipe(s) in band (sweep %d) — "
                 @"validating against feet + measured head", sBmN, sBmSweepTry]);
         } else if (sBmSweepTry >= 6) {
-            if (hd) hd(@"boneMat: sweep EXHAUSTED — no matrixList+idx recipe "
+            if (hd) hd(@"boneMat: sweep EXHAUSTED — no matrixList recipe "
                        @"carries a feet-anchored world head triple; record "
                        @"chains stay the head source");
         }
@@ -5871,7 +5953,7 @@ static NSString *ffBoneMatSamp(FFMemory *mem, uint64_t T) {
     for (int i = 0; i < sBmN; i++) {
         FFBoneMatCand *cc = &sBm[i];
         FFVector3 w;
-        if (!ffBoneMatTry(mem, T, &kBmR[cc->rid], &w))
+        if (!ffBoneMatTry(mem, T, rootT, &kBmR[cc->rid], feet, &w))
             continue;
         float dfeet = sqrtf((w.x - cc->lastFeet.x) * (w.x - cc->lastFeet.x) +
                             (w.z - cc->lastFeet.z) * (w.z - cc->lastFeet.z));
@@ -5891,7 +5973,10 @@ static NSString *ffBoneMatSamp(FFMemory *mem, uint64_t T) {
         float lat = sqrtf(dx * dx + dz * dz);
         if (dy < 0.35f || dy > 2.35f || lat > 0.50f) continue;
         if (cc->agree < 3) continue;
-        if (cc->measAgree < 1 && dy < 0.95f) continue;
+        if (kBmR[cc->rid].compose) {
+            // COMPOSE must match the game's measured head — no escape.
+            if (cc->measAgree < 1) continue;
+        } else if (cc->measAgree < 1 && dy < 0.95f) continue;
         if (okIdx < 0 || cc->last.y > sBm[okIdx].last.y) okIdx = i;
     }
     if (okIdx >= 0) {
@@ -5901,12 +5986,12 @@ static NSString *ffBoneMatSamp(FFMemory *mem, uint64_t T) {
         void (^hd)(NSString *) = self.logHandler;
         if (hd) hd([NSString stringWithFormat:
             @"boneMat: CONFIRMED e=0x%llX head=(%.2f,%.2f,%.2f) dy=%.2f "
-            @"rid=%d slot=%X remap=%d stride=%d tri=%d agree=%d measAgree=%d "
-            @"— the game's own head-bone matrix now serves the aim",
+            @"rid=%d slot=%X remap=%d stride=%d tri=%d compose=%d agree=%d "
+            @"measAgree=%d — the game's own head-bone matrix now serves the aim",
             (unsigned long long)ent, (double)cc->last.x, (double)cc->last.y,
             (double)cc->last.z, (double)(cc->last.y - feet.y),
             cc->rid, kBmR[cc->rid].listSlot, kBmR[cc->rid].remap,
-            kBmR[cc->rid].stride, kBmR[cc->rid].tri,
+            kBmR[cc->rid].stride, kBmR[cc->rid].tri, kBmR[cc->rid].compose,
             cc->agree, cc->measAgree]);
         return YES;
     }

@@ -798,3 +798,33 @@ giữ nguyên. Probe in `samp r48/r64` = toạ độ SỐNG của 2 hypothesis
 Aim chain-based 15:37–15:38 vẫn ăn tốt (err 0.0–6°, hSrc=track).
 boneMat CONFIRMED = đầu thật từ ma trận xương game tự tính — hoàn tất
 mục tiêu. Nếu samp ra toạ độ đúng mà validate fail → nới band dfeet.
+
+---
+
+# 265 — samp 264: entry là LOCAL body-space — cần compose world = root + R·local
+
+Samp 15:48:23 (build 264):
+```
+idx=42 remap=41 (matrixIndices[42]=41 — REMAP THẬT, chuỗi đúng)
+r48@remap=(0.00,0.97,0.00)  r48@idx=(0.00,0.99,0.00)
+```
+Entry ma trận KHÔNG phải world — là offset LOCAL (x/z≈0). Soi nhanh:
+feet(68.8,11.4,16.0) + (0,0.97,0) = (68.8,12.37,16.0) vs head đo
+(68.83,12.78,15.96) — **x/z khớp 3cm**, y lệch 0.41 (có thể sai entry
+— 41/42 có thể là hips/neck, head entry cần quét mới thấy).
+
+## Build 265
+- Probe: **12 float thô của entry 38–45** + **y-scan toàn bộ 108 entry**
+  + mọi buffer S@idx — entry đầu (y≈1.34) sẽ hiện rõ trong log sau.
+- **Compose candidates** (bước game tự làm): world = feet + local,
+  world = feet + Ryaw(bone_Root quat @node+0xDC)·local × tri
+  (3,7,11)/(9,10,11)/(0,1,2)/(4,5,6).
+- **Siết chống giả lập**: compose BẮT BUỘC đồng ý ≤0.35 m với head đo
+  được ≥1 lần (không có cửa thoát dy) — điểm compose không khớp head
+  game tự đo thì KHÔNG bao giờ phục vụ.
+
+## Ghi nhớ
+Sweep 264 EXHAUSTED là đúng (entry local fail band world). Aim
+chain-based vẫn phục vụ (locks err 1–12° hSrc=track). Log sau:
+`bmE…` + `bmYScan` = bản đồ xương đầy đủ; nếu compose CONFIRMED →
+nguồn đầu thật toàn thời gian.
