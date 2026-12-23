@@ -1414,14 +1414,16 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                 [reader boneMapDiag:best];
             }
         }
+        // #270 — THE AIM POINT IS ALWAYS THE REAL HEAD COORDINATE.
+        // The user's standing, repeated order: "aim đưa tâm tới toạ độ
+        // đầu chứ ko phải đo độ lệch xong tuỳ chỉnh head point cho aim"
+        // and "tôi cấm aim vào chest". The old cfg.aimBone branch
+        // (1 = chestPos — a 0.72x-synthesized point; 2 = worldPos+0.90 —
+        // a FIXED HEIGHT) is REMOVED: whatever the config says, tgt is
+        // the MEASURED head coordinate the game produced. When no real
+        // head exists for the target, the ladder above HOLDS (writes
+        // nothing) — never a chest, never a constant, never a column.
         FFVector3 tgt = best.headPos;
-        int ab = cfg.aimBone;   // 0 head, 1 chest, 2 body, 3 neck
-        if (ab == 2) {
-            tgt = best.worldPos;
-            tgt.y += best.knocked ? HH_KNOCKDOWN : 0.90f;   // torso, not feet
-        } else if (ab == 1) {
-            tgt = best.chestPos;
-        }
         // ab == 0 / 3 → headPos (chestPos is the neck when the head bone
         // is unavailable, so aimBone 3 degrades gracefully).
 

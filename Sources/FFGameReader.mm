@@ -5769,7 +5769,7 @@ typedef struct {
     int       meas[FK_NCAND];
     CFAbsoluteTime at;
 } FkSlot;
-static FkSlot sFk[8];
+static FkSlot sFk[32];
 static int sFkN = 0;
 
 // Named-dict cache (per entity): the 7 chain nodes.
@@ -6252,19 +6252,19 @@ static int ffBmChainUp(FFMemory *mem, uint64_t node, FFVector3 feet,
         memset(cq[c], 0, sizeof(cq[c]));
     }
     {
-        int lvA = 0, lvB = 0, lvC = 0;
-        float adA = -1.f, adB = -1.f, adC = -1.f;
-        FFVector3 wA, wB, wC;
-        uint64_t n718 = 0;
-        [mem read:ent + OFF_PLAYER_NODE_GROUP0 to:&n718 size:8];
+        int lvA = 0, lvB = 0;
+        float adA = -1.f, adB = -1.f;
+        FFVector3 wA, wB;
+        // #270 — c2 (Player+0x718 chain) REMOVED: on device it composed a
+        // point at dy 0.66-0.86 (chest level) — close enough to a
+        // crouched measured head to pass measAgree (<=0.50 m) and thus
+        // a real risk of serving the CHEST. Only the two verified
+        // head-node paths remain (they agreed to 0.00 m on every entity).
         if (ffBmChainUp(mem, node, feet, &wA, &lvA, &adA)) {
             cw[0] = wA; clv[0] = lvA; cok[0] = 1; cAd[0] = adA;
         }
         if (nk[6] && ffBmChainUp(mem, nk[6], feet, &wB, &lvB, &adB)) {
             cw[1] = wB; clv[1] = lvB; cok[1] = 1; cAd[1] = adB;
-        }
-        if (n718 && ffBmChainUp(mem, n718, feet, &wC, &lvC, &adC)) {
-            cw[2] = wC; clv[2] = lvC; cok[2] = 1; cAd[2] = adC;
         }
     }
 
@@ -6276,11 +6276,17 @@ static int ffBmChainUp(FFMemory *mem, uint64_t node, FFVector3 feet,
     int slot = -1;
     for (int i = 0; i < sFkN; i++) if (sFk[i].addr == ent) { slot = i; break; }
     if (slot < 0) {
-        if (sFkN >= 8) {
-            memmove(&sFk[0], &sFk[1], 7 * sizeof(FkSlot));
-            sFkN = 7;
+        if (sFkN >= 32) {
+            // #270 — evict the LEAST RECENTLY UPDATED slot, not FIFO:
+            // with 14+ entities the old 8-slot table wiped proof
+            // progress before the second agreeing tick could land.
+            int victim = 0;
+            for (int i = 1; i < sFkN; i++)
+                if (sFk[i].at < sFk[victim].at) victim = i;
+            slot = victim;
+        } else {
+            slot = sFkN++;
         }
-        slot = sFkN++;
         memset(&sFk[slot], 0, sizeof(FkSlot));
         sFk[slot].addr = ent;
     }
@@ -6298,11 +6304,21 @@ static int ffBmChainUp(FFMemory *mem, uint64_t node, FFVector3 feet,
         double dy = (double)cw[c].y - (double)feet.y;
         double lat = hypot(dx, dz);
         int inBand = (dy >= 0.28 && dy <= 2.35 && lat <= 0.75);
-        int measAgree = (hasM && mAge < 12.f &&
+        // #270 — structural cross-check: the two head-node paths must
+        // agree with EACH OTHER (<=0.25 m) or neither may prove — an
+        // unusual skeleton layout holds instead of serving.
+        int crossOK = 1;
+        if (cok[0] && cok[1]) {
+            double xdx = (double)cw[0].x - (double)cw[1].x;
+            double xdy = (double)cw[0].y - (double)cw[1].y;
+            double xdz = (double)cw[0].z - (double)cw[1].z;
+            if (xdx * xdx + xdy * xdy + xdz * xdz > 0.0625) crossOK = 0;
+        }
+        int measAgree = (hasM && mAge < 30.f &&
             (double)((cw[c].x-meas.x)*(cw[c].x-meas.x) +
                      (cw[c].y-meas.y)*(cw[c].y-meas.y) +
                      (cw[c].z-meas.z)*(cw[c].z-meas.z)) <= 0.25);
-        if (inBand && measAgree && distinct) {
+        if (inBand && measAgree && distinct && crossOK) {
             if (sFk[slot].agree[c] < 99) sFk[slot].agree[c]++;
             if (sFk[slot].meas[c] < 99) sFk[slot].meas[c]++;
         }
@@ -6316,7 +6332,7 @@ static int ffBmChainUp(FFMemory *mem, uint64_t node, FFVector3 feet,
             sFk[slot].agree[c] = 1;
         }
         if (sFk[slot].agree[c] >= 2 && sFk[slot].meas[c] >= 1 &&
-            sFk[slot].agree[c] > bestAgree) {
+            crossOK && sFk[slot].agree[c] > bestAgree) {
             bestAgree = sFk[slot].agree[c];
             bestC = c;
             best = cw[c];

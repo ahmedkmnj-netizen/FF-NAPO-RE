@@ -1026,3 +1026,58 @@ for every proven enemy, independent of hitbox chains.** Any divergence
 from a fresh measured head demotes it; unproven enemies HOLD (never a
 wrong serve).
 
+---
+
+## Log 20:24–20:25 (build 269) — THE FK WORKS ON DEVICE; build 270 = aim-target
+## ban enforced + proof-gate hardening for ALL enemies
+
+**THE BREAKTHROUGH — the game's own skeleton math, validated on device:**
+
+1. `bmUp0: OK lv=10 ad=0.00 head=(67.32,12.77,12.83) dy=1.29` — chain-up
+   compose: 10 levels, world anchor EXACT (ad=0.00 m).
+2. `boneFK: e=0x143826000 hasMeas=1(0.1s) c0=(...)dy1.26 ad0.00 a1/m1` —
+   **a1/m1 = the composed head MATCHED a measured head on device.** The
+   proof gate PASSED. `src=boneMatrix` then SERVED real heads:
+   `boneHead: Tougn1M1@8k head=(1.90,9.51,86.03) dy=1.16 lat=0.25
+   src=boneMatrix (headNode matrix)` — real X/Z lean (0.25–0.33 m), not a
+   fake 0.00 column. Three serves in 25 s.
+3. c0 == c1 identically on every entity (two independent head-node
+   paths agree to 0.00 m) — the skeleton compose is CONFIRMED correct.
+4. Transient anomalies (e.g. dy=0.11 during an animation transition) are
+   rejected by the band check — no wrong serves observed.
+
+**Remaining blockers found in the same log:**
+
+- `cfg.aimBone` branch in the aim target (FFCheat.mm): `ab==1 → tgt =
+  chestPos` (a 0.72×-synthesized point) and `ab==2 → worldPos+0.90` (a
+  FIXED HEIGHT constant) — the literal "aim vào chest / chỗ cố định" the
+  user BANNED. The lead was already neutralized (#250) and aimT==headBest
+  in the logs, but this branch could steer the target to the chest.
+- FkSlot table (8 slots, FIFO eviction) < 14 entities → proof progress
+  wiped before the second agreeing tick (a1/m1 → a0/m0 cycling).
+- measAgree window 12 s < the intermittent cadence of posePos
+  measurements → second agreement tick often never landed.
+- c2 (Player+0x718 chain) composed dy 0.66–0.86 = CHEST level — close
+  enough to a crouched measured head (≤0.50 m) to risk false-proving.
+
+## Build 270 — the ban enforced + proof that survives
+
+1. **AIM TARGET = REAL HEAD, PERIOD (FFCheat.mm)**: the cfg.aimBone
+   branch is DELETED — `tgt = best.headPos` unconditionally. No chest,
+   no fixed height, no column — the user's explicit standing order. When
+   no real head exists, the ladder holds (writes nothing).
+2. **c2 candidate REMOVED** (chest-level false-prove risk). Only the two
+   verified head-node paths remain.
+3. **c0/c1 mutual cross-check**: the two paths must agree ≤0.25 m or
+   neither proves (unusual skeleton → hold, never a wrong serve).
+4. **FkSlot 8 → 32 + LRU eviction** (least-recently-updated): proof
+   survives across 14+ entities.
+5. **measAgree window 12 s → 30 s** — safe because the fresh-demote
+   (<3 s, divergence >0.85 m) still demotes instantly, and a stale
+   measurement of a MOVED enemy fails the 0.50 m distance anyway.
+
+**Expected next log**: `boneFK … c0=(…)dy1.2x a2/m2` on many entities,
+`boneHead … src=boneMatrix` serving per target, and aim locks whose
+`aimT==headBest` is the true head (real lat 0.0–0.4 m) — the aim at the
+REAL moving head on every enemy, with holds wherever no real head exists.
+
