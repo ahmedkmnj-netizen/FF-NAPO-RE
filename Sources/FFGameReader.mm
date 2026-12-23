@@ -5979,6 +5979,7 @@ static int ffBmNodeLevel(FFMemory *mem, uint64_t node,
     if (t1 < 0x100000000ULL || t1 > 0x800000000ULL) return 0;
     uint64_t list = 0; uint32_t ri = 0;
     if (!ffBmResolve(mem, t1, &list, &ri)) return 0;
+    if (outRi) *outRi = ri;
     return ffBmEntry(mem, list, ri, pos, quat);
 }
 
@@ -5995,6 +5996,83 @@ static int ffBmRootLevel(FFMemory *mem, uint64_t ent,
     uint64_t list = 0; uint32_t ri = 0;
     if (!ffBmResolve(mem, root, &list, &ri)) return 0;
     return ffBmEntry(mem, list, ri, pos, quat);
+}
+
+// #269 — THE REAL FK COMPOSE, grounded in the 268 bmHop device probe:
+// matrixIndices[] is the game's own PARENT-LINK chain over the 48-byte
+// TRS entries (int32, -1 = end). Starting at a node's own entry
+// (T+0x40) and applying each level's FULL TRS — pos + quat + SCALE —
+// while following inds[] walks the bone UP to the chain root, and that
+// root entry carries the entity's WORLD transform (measured on device:
+// e0.pos == worldPos to 0.05 m, e0.quat == world yaw). The accumulated
+// result IS the bone's world position — the exact computation the game
+// itself performs. No feet anchor, no constants: pure game data. The
+// terminal entry is verified against THIS entity's feet (<= 2.0 m) so a
+// foreign / unanchored matrix list can never pass.
+static int ffBmChainUp(FFMemory *mem, uint64_t node, FFVector3 feet,
+                       FFVector3 *out, int *lvOut, float *anchorDist) {
+    if (!node) return 0;
+    uint64_t t1 = 0, T = 0, S = 0, list = 0, inds = 0;
+    uint32_t idx = 0;
+    if (![mem read:node + OFF_NODE_TRANSFORM to:&t1 size:8]) return 0;
+    if (t1 < 0x100000000ULL || t1 > 0x800000000ULL) return 0;
+    if (![mem read:t1 + OFF_MANAGED_CACHED_PTR to:&T size:8]) return 0;
+    if (T < 0x100000000ULL || T > 0x800000000ULL) return 0;
+    if (![mem read:T + OFF_XFORM_MATRIX to:&S size:8]) return 0;
+    if (![mem read:T + OFF_XFORM_INDEX to:&idx size:4]) return 0;
+    if (S < 0x100000000ULL || S > 0x800000000ULL) return 0;
+    if (idx > 4096u) return 0;
+    if (![mem read:S + OFF_XFORM_MATRIX_LIST to:&list size:8]) return 0;
+    if (![mem read:S + OFF_XFORM_MATRIX_INDICES to:&inds size:8]) return 0;
+    if (list < 0x100000000ULL || list > 0x800000000ULL ||
+        inds < 0x100000000ULL || inds > 0x800000000ULL) return 0;
+    float ent48[12];
+    if (![mem read:list + (uint64_t)idx * 48ULL to:ent48 size:48]) return 0;
+    float res[3] = { ent48[0], ent48[1], ent48[2] };
+    int32_t ti = 0;
+    if (![mem read:inds + (uint64_t)idx * 4ULL to:&ti size:4]) return 0;
+    int lv = 1, hops = 0;
+    int32_t last = (int32_t)idx;
+    BOOL okc = YES;
+    while (ti >= 0 && hops++ < 24) {
+        if (ti > 4096) { okc = NO; break; }
+        float m48[12];
+        if (![mem read:list + (uint64_t)ti * 48ULL to:m48 size:48]) { okc = NO; break; }
+        float px = m48[0], py = m48[1], pz = m48[2];
+        float rx = m48[4], ry = m48[5], rz = m48[6], rw = m48[7];
+        float sx = m48[8], sy = m48[9], sz = m48[10];
+        float qn = rx * rx + ry * ry + rz * rz + rw * rw;
+        if (!(qn > 0.5f && qn < 1.5f)) { okc = NO; break; }
+        float vx = res[0] * sx, vy = res[1] * sy, vz = res[2] * sz;
+        float tx = vx * (1.f - 2.f * ry * ry - 2.f * rz * rz)
+                 + vy * (2.f * rx * ry - 2.f * rw * rz)
+                 + vz * (2.f * rx * rz + 2.f * rw * ry);
+        float ty = vx * (2.f * rx * ry + 2.f * rw * rz)
+                 + vy * (1.f - 2.f * rx * rx - 2.f * rz * rz)
+                 + vz * (2.f * ry * rz - 2.f * rw * rx);
+        float tz = vx * (2.f * rx * rz - 2.f * rw * ry)
+                 + vy * (2.f * ry * rz + 2.f * rw * rx)
+                 + vz * (1.f - 2.f * rx * rx - 2.f * ry * ry);
+        res[0] = px + tx; res[1] = py + ty; res[2] = pz + tz;
+        last = ti;
+        lv++;
+        int32_t nt = -1;
+        if (![mem read:inds + (uint64_t)ti * 4ULL to:&nt size:4]) break;
+        ti = nt;
+    }
+    if (!okc || lv < 2) return 0;
+    if (!isfinite(res[0]) || !isfinite(res[1]) || !isfinite(res[2])) return 0;
+    // world-anchor check: the chain's TERMINAL entry must carry this
+    // entity's own world position (measured: entry0.pos == feet).
+    float tpos[3];
+    if (![mem read:list + (uint64_t)last * 48ULL to:tpos size:12]) return 0;
+    float ax = tpos[0] - feet.x, ay = tpos[1] - feet.y, az = tpos[2] - feet.z;
+    float ad = sqrtf(ax * ax + ay * ay + az * az);
+    if (!(ad <= 2.0f)) return 0;
+    out->x = res[0]; out->y = res[1]; out->z = res[2];
+    if (lvOut) *lvOut = lv;
+    if (anchorDist) *anchorDist = ad;
+    return 1;
 }
 
 - (BOOL)ffBoneMatHeadFor:(uint64_t)ent feet:(FFVector3)feet out:(FFVector3 *)out {
@@ -6104,6 +6182,27 @@ static int ffBmRootLevel(FFMemory *mem, uint64_t ent,
                 (double)rrp[0], (double)rrp[1], (double)rrp[2],
                 (double)rrq[0], (double)rrq[1], (double)rrq[2], (double)rrq[3]]);
         }
+        // #269 chain-up compose — the game's own parent-link walk.
+        {
+            FFVector3 wU; int lvU = 0; float adU = -1.f;
+            if (ffBmChainUp(mem, node, feet, &wU, &lvU, &adU) && hd)
+                hd([NSString stringWithFormat:
+                    @"bmUp0: OK lv=%d ad=%.2f head=(%.2f,%.2f,%.2f) dy=%.2f",
+                    lvU, (double)adU, (double)wU.x, (double)wU.y, (double)wU.z,
+                    (double)(wU.y - feet.y)]);
+            else if (hd)
+                hd(@"bmUp0: REJ");
+            if (nk[6]) {
+                FFVector3 wD; int lvD = 0; float adD = -1.f;
+                if (ffBmChainUp(mem, nk[6], feet, &wD, &lvD, &adD) && hd)
+                    hd([NSString stringWithFormat:
+                        @"bmUp1: OK lv=%d ad=%.2f head=(%.2f,%.2f,%.2f) dy=%.2f",
+                        lvD, (double)adD, (double)wD.x, (double)wD.y,
+                        (double)wD.z, (double)(wD.y - feet.y)]);
+                else if (hd)
+                    hd(@"bmUp1: REJ");
+            }
+        }
         // named-skeleton one-liner (compact: every paste should capture it).
         if (hd) {
             NSMutableString *nd = [NSMutableString stringWithString:@"bmNodes:"];
@@ -6137,59 +6236,35 @@ static int ffBmRootLevel(FFMemory *mem, uint64_t ent,
         }
     }
 
-    // ---- candidates: 2 parent walks + 4 named chains --------------
+    // ---- #269 candidates: THE GAME'S OWN CHAIN-UP COMPOSE ------------
+    // c0 = head node (Player+0x720), c1 = dict bone_Head node, c2 = the
+    // other head transform (Player+0x718). Each walks the matrixIndices
+    // parent links UP to the world entry (ffBmChainUp) — the exact
+    // computation the game performs. No anchor math, no constants.
     float cp[FK_NCAND][8][3], cq[FK_NCAND][8][4];
     int clv[FK_NCAND];
     FFVector3 cw[FK_NCAND];
     int cok[FK_NCAND];
+    float cAd[FK_NCAND];
     for (int c = 0; c < FK_NCAND; c++) {
-        clv[c] = 0; cok[c] = 0;
+        clv[c] = 0; cok[c] = 0; cAd[c] = -1.f;
         memset(cp[c], 0, sizeof(cp[c]));
         memset(cq[c], 0, sizeof(cq[c]));
     }
-    clv[0] = ffBmWalk(mem, node, 0, cp[0], cq[0], NULL, nil);
-    clv[1] = ffBmWalk(mem, node, 1, cp[1], cq[1], NULL, nil);
-    static const int kChain[4][7] = {
-        { 2, 3, 4, 5, 6, -1, -1 },        // bone_Root -> bone_Head
-        { 0, 1, 2, 3, 4, 5, 6 },          // Root/Bip01 -> bone_Head
-        { 3, 4, 5, 6, -1, -1, -1 },       // bone_Hips -> bone_Head
-        { 4, 5, 6, -1, -1, -1, -1 },      // bone_Spine -> bone_Head
-    };
-    for (int b = 0; b < 4; b++) {
-        int c = 2 + b, n = 0;
-        for (int i = 0; i < 7; i++) {
-            int idx = kChain[b][i];
-            if (idx < 0) break;
-            if (!nk[idx]) { n = 0; break; }
-            if (!ffBmNodeLevel(mem, nk[idx], cp[c][n], cq[c][n], NULL)) { n = 0; break; }
-            n++;
-        }
-        clv[c] = n;
-    }
-    // c6-c9: the m_boneRoot level PREPENDED to the named chains — the rig
-    // root's local TRS is the level the plain chains were missing (the 267
-    // log showed them short by ~0.68 m on Y with X/Z matching measured).
     {
-        float rp0[3] = {0}, rq0[4] = {0};
-        uint32_t rri = 0;
-        int hasRoot = ffBmRootLevel(mem, ent, rp0, rq0, &rri);
-        if (hasRoot) {
-            for (int b = 0; b < 4; b++) {
-                int c = 6 + b, n = 1;
-                cp[c][0][0] = rp0[0]; cp[c][0][1] = rp0[1]; cp[c][0][2] = rp0[2];
-                cq[c][0][0] = rq0[0]; cq[c][0][1] = rq0[1];
-                cq[c][0][2] = rq0[2]; cq[c][0][3] = rq0[3];
-                for (int i = 0; i < 7; i++) {
-                    int idx = kChain[b][i];
-                    if (idx < 0) break;
-                    if (!nk[idx]) { n = 0; break; }
-                    if (!ffBmNodeLevel(mem, nk[idx], cp[c][n], cq[c][n], NULL)) {
-                        n = 0; break;
-                    }
-                    n++;
-                }
-                clv[c] = n;
-            }
+        int lvA = 0, lvB = 0, lvC = 0;
+        float adA = -1.f, adB = -1.f, adC = -1.f;
+        FFVector3 wA, wB, wC;
+        uint64_t n718 = 0;
+        [mem read:ent + OFF_PLAYER_NODE_GROUP0 to:&n718 size:8];
+        if (ffBmChainUp(mem, node, feet, &wA, &lvA, &adA)) {
+            cw[0] = wA; clv[0] = lvA; cok[0] = 1; cAd[0] = adA;
+        }
+        if (nk[6] && ffBmChainUp(mem, nk[6], feet, &wB, &lvB, &adB)) {
+            cw[1] = wB; clv[1] = lvB; cok[1] = 1; cAd[1] = adB;
+        }
+        if (n718 && ffBmChainUp(mem, n718, feet, &wC, &lvC, &adC)) {
+            cw[2] = wC; clv[2] = lvC; cok[2] = 1; cAd[2] = adC;
         }
     }
 
@@ -6213,15 +6288,16 @@ static int ffBmRootLevel(FFMemory *mem, uint64_t ent,
     FFVector3 best; int bestC = -1, bestAgree = 0;
 
     for (int c = 0; c < FK_NCAND; c++) {
-        if (clv[c] < 2) continue;
-        if (!ffBmCompose(cp[c], cq[c], clv[c], feet, &cw[c])) continue;
-        cok[c] = 1;
+        if (!cok[c]) {
+            if (clv[c] < 2) continue;
+            if (!ffBmCompose(cp[c], cq[c], clv[c], feet, &cw[c])) continue;
+            cok[c] = 1;
+        }
         double dx = (double)cw[c].x - (double)feet.x;
         double dz = (double)cw[c].z - (double)feet.z;
         double dy = (double)cw[c].y - (double)feet.y;
         double lat = hypot(dx, dz);
-        int inBand = (dy >= 0.28 && dy <= 2.35 && lat <= 0.50 &&
-                      hypot(dx, dz) > 0.012);
+        int inBand = (dy >= 0.28 && dy <= 2.35 && lat <= 0.75);
         int measAgree = (hasM && mAge < 12.f &&
             (double)((cw[c].x-meas.x)*(cw[c].x-meas.x) +
                      (cw[c].y-meas.y)*(cw[c].y-meas.y) +
@@ -6262,11 +6338,18 @@ static int ffBmRootLevel(FFMemory *mem, uint64_t ent,
             for (int c = 0; c < FK_NCAND; c++) {
                 if (clv[c] < 2) { [ls appendFormat:@" c%d=-", c]; continue; }
                 if (!cok[c]) { [ls appendFormat:@" c%d=REJ(lv%d)", c, clv[c]]; continue; }
-                [ls appendFormat:
-                    @" c%d=(%.2f,%.2f,%.2f)dy%.2f a%d/m%d",
-                    c, (double)cw[c].x, (double)cw[c].y, (double)cw[c].z,
-                    (double)(cw[c].y - feet.y),
-                    sFk[slot].agree[c], sFk[slot].meas[c]];
+                if (cAd[c] >= 0.f)
+                    [ls appendFormat:
+                        @" c%d=(%.2f,%.2f,%.2f)dy%.2f ad%.2f a%d/m%d",
+                        c, (double)cw[c].x, (double)cw[c].y, (double)cw[c].z,
+                        (double)(cw[c].y - feet.y), (double)cAd[c],
+                        sFk[slot].agree[c], sFk[slot].meas[c]];
+                else
+                    [ls appendFormat:
+                        @" c%d=(%.2f,%.2f,%.2f)dy%.2f a%d/m%d",
+                        c, (double)cw[c].x, (double)cw[c].y, (double)cw[c].z,
+                        (double)(cw[c].y - feet.y),
+                        sFk[slot].agree[c], sFk[slot].meas[c]];
             }
             hd(ls);
         }

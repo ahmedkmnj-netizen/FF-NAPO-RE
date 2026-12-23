@@ -963,3 +963,66 @@ fail (FK needs measurements only to PROVE, not to serve). If not: the
 bmHop chain (every hop's entry + terminator) pinpoints the exact walk
 the game's own Fl0rk compose performs, next fix is mechanical.
 
+---
+
+## Log 20:07–20:08 (build 268) — THE SMOKING GUN: the game's own parent-link
+## chain; build 269 = chain-up compose (the real FK)
+
+**The `bmHop` line (20:08:03) revealed the ENTIRE skeleton data structure:**
+
+```
+e38(-0.04,0,0|…) → e37(-0.12,-0.02,0|…) → e9(neck) → e8 → e7(spine)
+→ e6(hips, z=0.55) → e4(Bip01) → e3(bone_Root) → e2(Root, SCALE 1.49)
+→ e0=(60.75,12.12,22.21 | yaw quat (0.14,-0.64,0,0.75)) → end -1
+```
+
+**Entry 0's local pos IS the entity's WORLD position** — measured on
+device: e0.pos=(60.75,12.12,22.21) vs feet=(60.7,12.1,22.2), and
+bmPY `0=12.12` == feet.y. **e0.quat = the world yaw.** The chain is:
+matrixIndices[i] = the PARENT entry (int32, −1 = root); every entry is a
+full TRS — pos + unit quat + SCALE (e2 carries s=1.49!). The head node's
+own entry (T+0x40) starts the walk and it terminates in the WORLD itself.
+
+**Why every earlier compose was short by ~0.68 m (fully explained):**
+my named-chain compose went top-down from a feet anchor but (a) skipped
+the Root level's **1.49 scale** and (b) never included the world level
+e0 (position + yaw). Hand-computing the TRUE chain on the logged data
+(bmHop values, scale included) gives head=(60.52,13.34,22.48) →
+dy=1.22, dx=-0.23, dz=+0.27 — exactly the measured head range (log shows
+measured dy 0.87–1.63, dx/dz up to ±0.4 depending on stance). The old
+Fl0rk compose's rotation also had sign errors in y/z components.
+
+**Also in this log:** measured heads FLOW now — `posePos +0x710>+0x104`
+gives real heads with real X/Z (dy=1.37 dx=-0.09 dz=-0.01; dy=1.63
+dx=0.41 dz=-0.15; DOWN stances dy=0.87–0.94), `hasMeas=1(0.0s)` appears
+in boneFK, `posePos credited=74` (credit mechanism), and the aim LOCKED
+and steered at real heads (`lock: ngthinhuyy>< … hSrc=track err=1.0deg
+wrote=1 … aimT==headBest`). The FK candidates were the only wrong thing.
+
+## Build 269 — ffBmChainUp: the game's own computation, zero constants
+
+1. **`ffBmChainUp`** — starts at a node's own entry (T+0x40), applies
+   each level's FULL TRS (pos + quat + **scale**) following
+   `ti = matrixIndices[ti]` until −1. The result IS the bone's world
+   position (the chain root carries the world transform). **No feet
+   anchor, no fabricated constants — pure game data + standard quat
+   math.** Terminal entry verified against the entity's own feet
+   (≤2.0 m) so a foreign/unanchored list can never pass.
+2. **Three independent candidates**: c0 = head node (Player+0x720),
+   c1 = dict bone_Head node, c2 = second head transform (Player+0x718).
+   Each goes through the unchanged proof gate (2 distinct ticks +
+   measAgree ≤0.50 m vs a live measured head + band 0.28–2.35/lat≤0.75).
+3. **Band fixes grounded in measured data**: removed the `hypot>0.012`
+   requirement (real standing heads ARE exactly over the column —
+   `dy=1.34 dx=0.00 dz=0.00 stand`); lat widened to 0.75 (LM/leaning
+   heads measured at 0.44).
+4. Fixed `ffBmNodeLevel` never writing `*outRi` (the ri0 probe artifact);
+   new `bmUp0:/bmUp1:` probe lines log the chain-up result + level count
+   + anchor distance.
+
+**If c0–c2 prove against measured heads (they should match within
+~0.05–0.15 m — same game data), the FK serves the TRUE head every tick,
+for every proven enemy, independent of hitbox chains.** Any divergence
+from a fresh measured head demotes it; unproven enemies HOLD (never a
+wrong serve).
+
