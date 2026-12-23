@@ -347,7 +347,8 @@ typedef struct {
     CFAbsoluteTime at;
 } FFMeasSlot;
 
-#define FFMEAS_SLOTS 8
+#define FFMEAS_SLOTS 24   // #259: 8 slots evicted the lock's own entry
+                          // under 14–16 entity churn (hold[none] 651)
 static FFMeasSlot sMeasCache[FFMEAS_SLOTS];
 // #251 — rung-8 hold diagnostics: WHY the measured coordinate was
 // refused (age/column/dy) or whether there was none at all.
@@ -1215,9 +1216,30 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                             hjJump = YES;
                     }
                     if (hjJump) {
+                        // #259 — KEEP SERVING THE KEPT POINT WHEN IT STILL
+                        // BELONGS TO THE BODY. Zeroing sTrkSrc froze the
+                        // camera for ticks on every legit fast head move
+                        // (12:18 log: hold bursts interleaved with writes
+                        // inside the same second, hold[none] climbing while
+                        // the lock line showed hSrc=track one tick earlier).
+                        // The kept point is a RECENT MEASURED coordinate —
+                        // the #250 rule allows serving it as-is while it
+                        // sits on the body's live column; a teleported or
+                        // recycled body fails the column test and the aim
+                        // still holds (the two-strike append guard upstream
+                        // re-seeds the tracker within a second).
+                        float hjD = sHjPrev.y - wp.y;
+                        float hjL = sqrtf((sHjPrev.x - wp.x) * (sHjPrev.x - wp.x) +
+                                          (sHjPrev.z - wp.z) * (sHjPrev.z - wp.z));
                         t.headPos    = sHjPrev;
-                        t.headBoneOK = NO;
-                        sTrkSrc = 0;
+                        t.headHeight = hjD;
+                        if (hjD > 0.28f && hjD < 2.35f && hjL < 0.75f) {
+                            t.headBoneOK = YES;
+                            sTrkSrc = 8;
+                        } else {
+                            t.headBoneOK = NO;
+                            sTrkSrc = 0;
+                        }
                         // #250: keep the cache on the last GOOD coordinate
                         sMeasStore(t.address, sHjPrev, sHjFeet, sHjAt);
                         static CFAbsoluteTime sHjLog = 0;
@@ -1354,11 +1376,22 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                 if (nowT - sNoMLog > 1.5) {
                     sNoMLog = nowT;
                     void (^hnm)(NSString *) = reader.logHandler;
+                    // #259 — DISCRIMINATOR: the 12:18 log left651 holds
+                    // unexplained (cache empty? tracker reset? gate?). The
+                    // line now reports the age of BOTH held sources: the
+                    // aim's own measured-coordinate cache and the tracker's
+                    // published head (-1 = the source has NO entry at all).
+                    FFMeasSlot *msD = sMeasFind(best.address);
+                    FFVector3 thD = {0.f, 0.f, 0.f};
+                    float tAgeD = -1.f;
+                    if (![reader ffAimLockHead:&thD ageS:&tAgeD]) tAgeD = -1.f;
                     if (hnm) hnm([NSString stringWithFormat:
                         @"aim(245): NO measured head (hSrc=none pick-rej=%d "
-                        @"hold[none/age/col/dy]=%d/%d/%d/%d) — "
-                        @"aim holds, nothing written (no fixed-height fallback)",
-                        rNoMeas, sRjNone8, sRjAge8, sRjCol8, sRjDy8]);
+                        @"hold[none/age/col/dy]=%d/%d/%d/%d cacheAge=%.2f "
+                        @"trkAge=%.2f) — aim holds, nothing written "
+                        @"(no fixed-height fallback)",
+                        rNoMeas, sRjNone8, sRjAge8, sRjCol8, sRjDy8,
+                        msD ? (float)(nowT - msD->at) : -1.f, tAgeD]);
                 }
                 return;
             }

@@ -594,3 +594,51 @@ wrong offsets, NOT against this resolver.
 
 ## Trạng thái: build 258 local xanh. Đầu THẬT = record chain (giữ nguyên);
 hitbox/collider path mở rộng + có chẩn đoán; tuyệt đối không fabricate.
+
+---
+
+# 259 — Log 12:17–12:18 (build 258): dance đã phân định, giữ lock mượt, hết "steer held" oan
+
+## Bốn fix 258 đều XÁC NHẬN chạy
+- `danceProbe:` NỔ: `dance=0x0 capA=0x0 capB=0x0 single=0x145ABEDC0
+  list=0x145ABF570 natives=12 cand=0 conf=0` — **DanceGroupHitbox KHÔNG
+  tồn tại trên build game này**; 0xBD8/0xC00 sống (12 collider natives)
+  nhưng **0 world-triple trong 6 lượt sweep** (direct + hop-1 + hop-2) —
+  collider windows chỉ chứa local-frame extents. **Khóa hồ sơ: đường
+  collider-native TẠM DỪNG (exhausted); đường đo đầu thật = record chains
+  (0x710/0xBB8/0xF18/0xF20); avenue còn lại = SkinnedMeshRenderer@0x14B0
+  matrix buffer.**
+- Không còn `steer held — camera pivot` oan (fix nguồn-giống hoạt động).
+- dView wrap đúng [-180,180].
+- Không còn lock zombie trên entity recycle.
+
+## Chất lượng đo đầu: TUYỆT VỜI khi có dữ liệu
+lock err 11.6→4.0→0.4→0.0°, `hH=1.28–1.36` có lean thật
+(`off=(0.24,1.36,0.04)`), bám mục tiêu chạy 4.3 m/s ở 49 m với err 0.9°.
+
+## Vấn đề còn lại: hold[none]=651 (29% tick) — 3 nhóm
+1. **Lock trên địch CHƯA TỪNG đo được** (TùngAn749h/quai123 — chains
+   foreign, game chưa populate per-entity records) → hold ĐÚNG (cấm
+   fabricate). Quyết định cũ: fix bằng coverage, KHÔNG đổi lock.
+2. **Feet rác từ pump làm sập latch**: pump đọc feet của 0x1459C2000
+   ở y=17.4 / lệch 50 m trong khi aim đọc đúng → guard >25 m cũ trips
+   liên tục (`offOK=0 lastSrc=0`) → ffAimLockHead NO → rung 8 trắng.
+3. **Head-jump guard (0.8 m/80 ms) zero sTrkSrc** giữa các tick đang đo
+   tốt → hold burst ngay trong lúc bắn (log 12:18:23–25: lock line
+   hSrc=track xen kẽ NO-measured).
+
+## Fix 259
+- **ffTrkAppendFeet two-strike teleport**: mẫu feet phân kỳ đầu tiên bị
+  BỎ QUA (không vào ring, không đụng latch); mẫu thứ hai xác nhận vị
+  trí nhảy → mới hủy latch (recycle thật). Kèm ngưỡng |dy| > 4 m.
+- **Head-jump guard**: điểm giữ lại (sHjPrev) được kiểm cột sống
+  (dy 0.28–2.35, lat <0.75) — đạt → tiếp tục phục vụ src=8 (không đóng
+  băng camera); không đạt (teleport/recycle) → hold như cũ.
+- **FFMEAS_SLOTS 8→24** (loại nghi vấn evict cache giữa 14–16 entity).
+- **NO-measured line thêm cacheAge/trkAge** (-1 = nguồn trắng) — log sau
+  tự phân biệt cache-miss vs tracker-reset vs gate.
+
+## tin khác
+fireDiag `sfOff=-1` (static fire-state không resolve; button fb/sb/cb
+vẫn đọc được fire/ads) — để mục sau. posePos foreign=97% = chains trỏ
+vị trí cũ/khác body — ring-match + col gate đang lọc đúng.

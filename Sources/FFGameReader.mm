@@ -4827,6 +4827,11 @@ typedef struct {
     float          pendDy;
     CFAbsoluteTime pendAt;
     int            pendOK;
+    // #259 — two-strike teleport detection (see ffTrkAppendFeet): the
+    // first divergent feet sample is SKIPPED, a second sample agreeing
+    // with the jump confirms a real recycle and kills the latch.
+    FFVector3      pendJump;
+    CFAbsoluteTime pendJumpAt;
 } FFHeadTrk;
 
 static FFHeadTrk sTrk[FF_TRK_SLOTS];
@@ -4972,11 +4977,35 @@ static void ffTrkAppendFeet(FFHeadTrk *s, const FFVector3 *feet,
     if (!(s->n == 0 || now - s->at[last] > 0.002)) return;
     if (s->n > 0 && (now - s->at[last]) < 2.0) {
         float tx = feet->x - s->feet[last].x;
+        float ty = feet->y - s->feet[last].y;
         float tz = feet->z - s->feet[last].z;
-        if (tx * tx + tz * tz > 25.0f * 25.0f) {
-            s->offOK = 0;
-            s->lastSrc = 0;
-            s->missN++;
+        // #259 — TWO-STRIKE TELEPORT. The ring is fed by THREE
+        // appenders (the aim's 60 Hz refresh, the round-robin seed, the
+        // ESP pump) and one garbage sample from a slow feeder used to
+        // kill the latch of a healthy body — the 12:18 log: the pump's
+        // feet for 0x1459C2000 read y=17.4 / 50 m off while the aim
+        // read them fine, and every pump append tripped the old >25 m
+        // guard (`offOK=0 lastSrc=0`), starving the aim's held rung
+        // (hold[none] 651). A real recycle/teleport is CONFIRMED by a
+        // second sample agreeing with the jumped position; the first
+        // divergent sample is skipped entirely — it never enters the
+        // ring and never touches the latch. (A y jump > 4 m between
+        // consecutive samples is as impossible as a 25 m xz jump.)
+        if ((tx * tx + tz * tz > 25.0f * 25.0f) || fabsf(ty) > 4.0f) {
+            if (s->pendJumpAt > 0 && now - s->pendJumpAt < 1.0 &&
+                fabsf(feet->x - s->pendJump.x) < 3.f &&
+                fabsf(feet->z - s->pendJump.z) < 3.f) {
+                s->offOK = 0;
+                s->lastSrc = 0;
+                s->missN++;
+                s->pendJumpAt = 0;
+            } else {
+                s->pendJump = *feet;
+                s->pendJumpAt = now;
+                return;                 // skip the suspect sample
+            }
+        } else {
+            s->pendJumpAt = 0;
         }
     }
     s->feet[s->head] = *feet;
