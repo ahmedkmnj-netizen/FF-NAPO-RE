@@ -51,7 +51,8 @@ dispatch_queue_t FFAimQueue(void);
 
 @implementation FFCheat {
     NSTimer *_tickTimer;
-    NSTimer *_aimTimer;
+    NSTimer *_aimTimer;      // #272: no longer scheduled (kept for ABI)
+    dispatch_source_t _aimPump;   // #272 — 60 Hz GCD clock ON FFAimQueue
     AVAudioPlayer *_keepAudio;   // silent loop = background keep-alive (no dialog)
 }
 
@@ -148,8 +149,24 @@ static NSData *FFSilentWAVData(void) {
     // #136: aim at 60 Hz (was 30 Hz) — a 33 ms write interval is
     // half the frame budget and reads as "aim giật"; the tick is cheap
     // (1-3 reads + 1 write) and runs on its own queue.
-    _aimTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 / 60.0
-        target:self selector:@selector(aimTick) userInfo:nil repeats:YES];
+    // #272 — the aim clock is now a GCD timer on FFAimQueue ITSELF (was
+    // an NSTimer on the MAIN run loop): the main thread is busy painting
+    // the ESP (drawRect) and the old timer's fire times jittered with
+    // it. Same 60 Hz cadence, same per-tick aim math — but the tick is
+    // paced like the display instead of like UIKit, and FFAimQueue is
+    // serial so ticks can never overlap (the old single-flight guard
+    // in aimTick is now structural).
+    _aimPump = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                      FFAimQueue());
+    dispatch_source_set_timer(_aimPump, dispatch_time(DISPATCH_TIME_NOW, 0),
+                              NSEC_PER_SEC / 60, NSEC_PER_SEC / 1000);
+    __weak FFCheat *wHeat = self;
+    dispatch_source_set_event_handler(_aimPump, ^{
+        FFCheat *s = wHeat;
+        if (!s) return;
+        @autoreleasepool { [s aimPumpFired]; }
+    });
+    dispatch_resume(_aimPump);
 
     // NOTE: parent-death monitor REMOVED — standalone iOS apps always have
     // ppid == 1 (launchd), so the old `cur == 1 → exit(0)` self-killed the
@@ -166,6 +183,7 @@ static CFAbsoluteTime sSteerAt = 0;
     _running = NO;
     [_tickTimer invalidate];
     [_aimTimer invalidate];
+    if (_aimPump) { dispatch_source_cancel(_aimPump); _aimPump = nil; }   // #272
     [self stopKeepAlive];
     // #220 — never leave the assist yielded across a stop: if the last
     // state was the steer (3), restore the game's catch before teardown.
@@ -283,6 +301,25 @@ static CFAbsoluteTime sSteerAt = 0;
 //     game ghi đè), counter (bắt engine nhận rotation mới)
 //  5) đọc ngược ngay sau khi ghi để biết giá trị có "dính" không
 // ============================================================
+// #272 — fired by the 60 Hz GCD pump ON FFAimQueue (serial queue ⇒
+// ticks never overlap; aimTick's single-flight guard is now structural).
+// Runs the exact same gates as the old NSTimer path, then the work
+// DIRECTLY (the old path re-dispatched onto the same queue we are on).
+- (void)aimPumpFired {
+    if (!_running) return;
+    if (![FFConfig shared].aimEnabled) {
+        static CFAbsoluteTime sOffLog = 0;
+        CFAbsoluteTime tOff = CFAbsoluteTimeGetCurrent();
+        if (tOff - sOffLog > 3.0) {
+            sOffLog = tOff;
+            void (^hOff)(NSString *) = [FFGameReader shared].logHandler;
+            if (hOff) hOff(@"aim(254): aim toggle OFF — aimTick gated");
+        }
+        return;
+    }
+    [self aimTickWork];
+}
+
 - (void)aimTick {
     if (!_running) return;
     FFConfig *cfg = [FFConfig shared];
@@ -495,7 +532,7 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
             // produced ZERO aim lines for 100 s and the log could not say
             // whether the aim was off, gated, or dead — this line now
             // always answers, and names the fireDiag consequence.
-            if (nowT - sAimIdleLog > 2.5) {
+            if (nowT - sAimIdleLog > 4.0) {   // #272: was 2.5 s
                 sAimIdleLog = nowT;
                 void (^h)(NSString *) = reader.logHandler;
                 if (h) h([NSString stringWithFormat:
@@ -2111,7 +2148,7 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                 // move (spectate switch, respawn), never a bad read, so
                 // the eye-jump guard must not pin the old point.
                 static CFAbsoluteTime sPivotOkLog = 0;
-                if (nowT - sPivotOkLog > 10.0) {
+                if (FFDiagVerbose() && nowT - sPivotOkLog > 10.0) {   // #272
                     sPivotOkLog = nowT;
                     void (^hp3)(NSString *) = reader.logHandler;
                     if (hp3) hp3([NSString stringWithFormat:
@@ -2253,7 +2290,7 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                     }
                 }
                 static CFAbsoluteTime sACLog = 0;
-                if (nowT - sACLog > 4.0) {
+                if (nowT - sACLog > 8.0) {   // #272: was 4 s — 3 lines each (aimCore/aimChk/aimView)
                     sACLog = nowT;
                     // #178 — the two questions this line answers:
                     //   1) does the write STICK?      readback vs wrote
@@ -2410,7 +2447,7 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
             focalUseX = focalX * sFocK;
             focalUseY = focalY * sFocK;
             static CFAbsoluteTime sFocLog = 0;
-            if (nowT - sFocLog > 5.0) {
+            if (nowT - sFocLog > 10.0) {   // #272: was 5 s
                 sFocLog = nowT;
                 void (^hf)(NSString *) = reader.logHandler;
                 if (hf) hf([NSString stringWithFormat:

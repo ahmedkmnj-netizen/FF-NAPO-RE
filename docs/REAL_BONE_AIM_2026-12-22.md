@@ -1137,3 +1137,59 @@ Expected next log: `P2+ sN3+` with c0 serving on previously-starving
 entities, and aim locks on ALL enemies with `hSrc=held/meas` and
 `aimT==headBest`.
 
+
+## Log 21:00–21:01 (build 271) — Tier B confirmed working
+
+- `boneFK: … P4 sN99 c0=(…)dy1.29 ad0.00 a99/m99 c1=(…)a99/m99` on multiple
+  entities — the structural-proof path serves on real skeleton data with
+  zero contradiction; aim locks `aimT==headBest` err 0.3–2.8°, `hSrc=meas/held`;
+  kills landed on Mèodden119 / top1tg8t9m2 / HoaDa8Y5S5Y7 / XuKa4F1n8.
+- Perf baseline from the same log: `perf: up=0.84–13.56ms reads=30677–110775/s`
+  — every read is one `vm_read_overwrite` syscall, and the two matrix-chain
+  walks (`posExtIdx`, `ffBmChainUp`) issued 2 syscalls PER HOP. The diagnostic
+  probes were ~85 % of log lines.
+
+## Build 272 — PERFORMANCE (user request 21:02: faster reads + processing,
+## ESP/aim 60 Hz smooth near GPU rate, tighter head tracking, remove
+## redundant logic)
+
+1. **Bulk walk + topology cache — `posExtIdx`** (the ESP position walk):
+   the 48-byte TRS entries live in ONE contiguous `list` array and the parent
+   links in ONE int array `idxs`. Cold resolve now reads the idxs block once +
+   the list block once (2 syscalls vs ~25–40). The resolved topology
+   (list/idxs pointers + parent-index chain, stable per living transform) is
+   cached 1 s → a warm walk is **ONE vm_read** (was 2/hop). Compose math is
+   byte-identical (`ffPosComposeBuf`); every original guard (quat norms,
+   finite, |x|/|z| ≤ 2000, y band) still runs on the composed result — a stale
+   or torn cache can only fail them and fall back to the original per-hop
+   loop (kept verbatim). 24-slot cache, atomic_flag spinlock (ESP + aim queues
+   walk concurrently); torn slot ⇒ failed read ⇒ fallback, never a wrong serve.
+2. **Bulk walk + topology cache — `ffBmChainUp`** (the head-bone FK): same
+   treatment, node-keyed 32-slot cache, `ffFkComposeBuf` byte-identical math
+   (correct-sign rotation, terminal-vs-feet anchor ≤ 2.0 m kept). ~27 syscalls
+   per call → ~1 warm. This is the path behind `boneFK … c0/c1`.
+3. **Diagnostic gate `FFDiagVerbose()`** (FFOffsets.h, default 0 → compiler
+   strips the calls): gated natBox239 ent/LOC, headBox SYNTH/cands, bone2/
+   bone2V/bone3 sweeps, boneMatProbe + bmE/bmPY/bmNode×7/bmWalk*/bmPar/bmRoot/
+   bmNodes/bmHop/bmUp0/1 (22 lines per new entity), chase#/TR-flt/NAT-flt,
+   aimProbe (3-line dumps + hunts), boneMapDiag, corpse lines, aimPivot.
+   Cadence cuts: viewDiag/espDraw+espK 2 s→5 s, aimCore/aimChk/aimView 4 s→8 s,
+   aimFoc 5 s→10 s, aim-idle 2.5 s→4 s. KEPT at 1 Hz: aim lock + aimHead +
+   headTrk (the verification lines) and the 10 s `perf:` line.
+4. **Aim clock → GCD 60 Hz on FFAimQueue** (was NSTimer on the MAIN run loop,
+   which jitters with drawRect/UIKit): same 60 Hz, same per-tick aim math and
+   gains, fires with 1 ms leeway independent of the main thread; serial queue
+   makes the old single-flight guard structural.
+5. **ESP pump → 120 Hz GCD** (was 60 Hz) with frame-hash skip kept: static
+   scene = one cheap hash per tick; moving scene = drawRect fed twice the data
+   rate (half the latency on 60 Hz panels, true 120 on ProMotion). Compensated
+   so the read budget does NOT grow: posDiv/hp/ads/warm divisors all doubled —
+   same positions/HP per second, fresher presentation.
+6. Redundant-logic audit: ffGraphHunt/ffNodeDump/ffHeadHunt already empty
+   stubs (`FF_DIAG_BONES 0`); FFBoneReal has zero log calls; aimBone/c2 paths
+   removed in 270 stayed removed.
+
+Expectation on device: `perf: up=` drops well below 1 ms typical, `reads=`
+falls by roughly an order of magnitude (warm cache) while ESP/aim run at
+display rate; log volume down ~80 %; aim lock + aimHead + boneFK + perf lines
+remain for verification.

@@ -480,3 +480,16 @@
 #define OFF_PLAYER_ROOTNODE_ROOTTF      0x748  // AAPGFKBKNCI RootTF() → bone_Root
 #define OFF_PLAYER_ROOTNODE_BONEROOT    0x750  // DPLNKFDAHPP get_BoneRootTransform
 #define OFF_PLAYER_ANIMATOR             0x1AB0 // (runtime map, BoneOffsets.md §5)
+
+// ============================================================
+// #272 — DIAGNOSTIC GATE.
+// Build-271 device log (21:00-21:01): the aim locks real heads
+// (err 0.3-2.8 deg, kills landed on 4+ enemies) and the boneFK Tier-B
+// proof works (P4 sN99 a99/m99). The probes that got us here were then
+// ~85 % of all log lines and a real CPU cost (NSString formatting +
+// logHandler dispatch per line, on the same queues the 60 Hz aim
+// rides). Default NO = the compiler STRIPS every gated call from the
+// binary (user: "xoa bo cac code logic thua"). Flip YES only while
+// investigating a regression.
+// ============================================================
+static inline int FFDiagVerbose(void) { return 0; }   // 0 = diagnostics stripped (#272)

@@ -198,12 +198,19 @@ CGPoint FFESPProject(FFGameReader *reader, FFVector3 w, CGFloat VW, CGFloat VH);
         _scratch = [FFESPFrame new];
         _paintTick = 0;
 
-        // #97 single 60 Hz pump (CADisplayLink throttles when the app is
-        // backgrounded → choppy ESP; GCD timers keep firing with audio bg).
+        // #97/#272 — single GCD pump, now 120 Hz (was 60): the frame
+        // hash skips the repaint when nothing moved, so a static scene
+        // costs one hash per tick, while a MOVING scene hands drawRect
+        // twice the data rate — the boxes track the GPU instead of
+        // sampling it (user: "vẽ esp 60Hz mượt mà tiệm cận tốc độ vẽ
+        // của GPU"). 60 Hz panels get the same frames with half the
+        // latency; 120 Hz ProMotion panels get true 120 Hz ESP.
+        // (CADisplayLink throttles when the app is backgrounded → choppy
+        // ESP; GCD timers keep firing with audio bg.)
         _pump = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
                                         FFESPQueue());   // #129 off main
         dispatch_source_set_timer(_pump, dispatch_time(DISPATCH_TIME_NOW, 0),
-                                  NSEC_PER_SEC / 60, NSEC_PER_SEC / 240);
+                                  NSEC_PER_SEC / 120, NSEC_PER_SEC / 480);
         __weak FFESPView *wself = self;
         dispatch_source_set_event_handler(_pump, ^{
             FFESPView *s = wself;
@@ -614,7 +621,7 @@ CGPoint FFESPHipProject(FFGameReader *reader, FFVector3 w,
     // typical closing speeds without doubling the read cost.
     if (!cfg.espEnabled && players.count && cfg.aimEnabled) {
         static int sWarmTick = 0;
-        if ((sWarmTick++ % 2) == 0) [reader refreshFrame:players];
+        if ((sWarmTick++ % 4) == 0) [reader refreshFrame:players];   // #272 — pump 120 Hz → still ~30 Hz warm
     }
 
     // #150: per-gate rejection counters for the ESP draw. The detailed
@@ -739,7 +746,7 @@ CGPoint FFESPHipProject(FFGameReader *reader, FFVector3 w,
     // pixels they drew, which projection path carried them, and WHY the
     // rest were dropped (the answer to "esp lỗi khi mở scope / nằm xuống").
     static CFAbsoluteTime sDrawLogAt = 0;
-    if (tNow - sDrawLogAt > 2.0) {
+    if (tNow - sDrawLogAt > 5.0) {   // #272: was 2 s — two long lines each (espDraw + espK)
         sDrawLogAt = tNow;
         FFOLog([NSString stringWithFormat:
             @"espDraw(150): boxes=%lu drawn=%d dead=%d mate=%d kn=%d nFinite=%d oob=%d tiny=%d vp=%d/%d/%d zoom=%.2f tanH=%.2f eye=%.2f bone=%d vpNat=0x%llX vpOff=0x%X scr=(%.0f,%.0f) dot=(%.0f,%.0f)px n=%d",

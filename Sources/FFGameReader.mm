@@ -850,11 +850,138 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag,
 // transform's local quat is FROZEN (C flt 48/4C/50/54 identical across
 // matches) while its parent rotates live — the composition yields the
 // LIVE camera orientation. outQ = zeros on rotation failure.
+
+// ============================================================
+// #272 — THE BULK WALK (user: "toc do read nhanh hon, tang toc do xu
+// ly"). The 48-byte TRS entries live in ONE contiguous array (`list`)
+// and the parent links in ONE int array (`idxs`) — but the pre-272
+// walk issued TWO vm_read syscalls PER HOP (up to ~40 per call; the
+// #126 comment itself called this "the single biggest CPU cost in the
+// ESP path"). Two changes, ZERO math changes:
+//   1) every resolve reads the idxs block ONCE and the list block
+//      ONCE (2 syscalls) instead of per-hop;
+//   2) the resolved TOPOLOGY (list/idxs pointers + the parent-index
+//      chain, stable per living transform) is cached 1 s, so a warm
+//      walk is a SINGLE vm_read of the list block.
+// Every composed result still passes ALL the original guards (quat
+// norms, finite, |x|/|z| <= 2000, y band) — a stale or torn cache can
+// only FAIL them and fall back to the full re-resolve below, never
+// produce a wrong serve. sPwcLock: the ESP queue and the aim queue
+// both walk transforms concurrently; a torn slot must never compose
+// another entity's chain.
+// ============================================================
+typedef struct {
+    uint64_t tr, nat, list, idxs;
+    int mo, idx, nChain;
+    int32_t chain[40];
+    CFAbsoluteTime at;
+} FFPosWalkCache;
+static FFPosWalkCache sPwc[24];
+static atomic_flag sPwcLock;   // #272: static storage = zero-init = clear (C11 7.17.8)
+
+// compose a world position (+ optional world rotation) from a list
+// buffer and a parent chain. chain[0] = the node's own entry, then each
+// parent. Math is byte-identical to the pre-272 per-hop loop.
+static BOOL ffPosComposeBuf(const float *lb, int lbN, const int32_t *chain,
+                            int nChain, FFVector3 *outPos, float *outQ) {
+    FFVector3 bad = {0, 0, 0};
+    if (outPos) *outPos = bad;
+    if (nChain < 1 || chain[0] < 0 || chain[0] >= lbN) return NO;
+    const float *e0 = lb + (size_t)chain[0] * 12;
+    FFVector3 result = {e0[0], e0[1], e0[2]};
+    float wq[4] = {0, 0, 0, 1};
+    BOOL rotOK = (outQ != NULL);
+    if (rotOK) {
+        const float *nq = e0 + 4;
+        float n2 = nq[0]*nq[0] + nq[1]*nq[1] + nq[2]*nq[2] + nq[3]*nq[3];
+        if (!(n2 > 0.5f && n2 < 1.5f)) rotOK = NO;
+        else { wq[0] = nq[0]; wq[1] = nq[1]; wq[2] = nq[2]; wq[3] = nq[3]; }
+    }
+    for (int k = 1; k < nChain; k++) {
+        int32_t ti = chain[k];
+        if (ti < 0 || ti >= lbN) return NO;
+        const float *m48 = lb + (size_t)ti * 12;
+        float px = m48[0], py = m48[1], pz = m48[2];
+        float rx = m48[4], ry = m48[5], rz = m48[6], rw = m48[7];
+        float sx = m48[8], sy = m48[9], sz = m48[10];
+        float qn = rx * rx + ry * ry + rz * rz + rw * rw;
+        if (!(qn > 0.5f && qn < 1.5f)) return NO;  // wrong offset guard
+        if (rotOK) {
+            float x1 = rx, y1 = ry, z1 = rz, w1 = rw;
+            float x2 = wq[0], y2 = wq[1], z2 = wq[2], w2 = wq[3];
+            wq[0] = w1*x2 + x1*w2 + y1*z2 - z1*y2;
+            wq[1] = w1*y2 - x1*z2 + y1*w2 + z1*x2;
+            wq[2] = w1*z2 + x1*y2 - y1*x2 + z1*w2;
+            wq[3] = w1*w2 - x1*x2 - y1*y2 - z1*z2;
+        }
+        float scaleX = result.x * sx;
+        float scaleY = result.y * sy;
+        float scaleZ = result.z * sz;
+        result.x = px + scaleX +
+            (scaleX * ((ry * ry * -2.0f) - (rz * rz * 2.0f))) +
+            (scaleY * ((rw * rz * -2.0f) - (ry * rx * -2.0f))) +
+            (scaleZ * ((rz * rx * 2.0f) - (rw * ry * -2.0f)));
+        result.y = py + scaleY +
+            (scaleX * ((rx * ry * 2.0f) - (rw * rz * -2.0f))) +
+            (scaleY * ((rz * rz * 2.0f) - (rx * rx * 2.0f))) +
+            (scaleZ * ((rw * ry * -2.0f) - (rz * rx * 2.0f)));
+        result.z = pz + scaleZ +
+            (scaleX * ((rw * rz * 2.0f) - (ry * rx * -2.0f))) +
+            (scaleY * ((rw * ry * -2.0f) - (rz * rx * 2.0f))) +
+            (scaleZ * ((rx * rx * -2.0f) - (ry * ry * 2.0f)));
+    }
+    if (!isfinite(result.x) || !isfinite(result.y) || !isfinite(result.z)) return NO;
+    if (fabsf(result.x) > 2000.f || fabsf(result.z) > 2000.f) return NO;
+    if (result.y < -100.f || result.y > 2000.f) return NO;
+    if (outQ && rotOK) {
+        float n2 = wq[0]*wq[0] + wq[1]*wq[1] + wq[2]*wq[2] + wq[3]*wq[3];
+        if (n2 > 0.25f && n2 < 4.f) {
+            outQ[0] = wq[0]; outQ[1] = wq[1]; outQ[2] = wq[2]; outQ[3] = wq[3];
+        }
+    }
+    if (outPos) *outPos = result;
+    return YES;
+}
+
 - (BOOL)posExtIdx:(uint64_t)transManaged index:(int)forceIdx pos:(FFVector3 *)outPos rot:(float *)outQ {
     FFVector3 bad = {0, 0, 0};
     if (outPos) *outPos = bad;
     if (outQ) { outQ[0] = outQ[1] = outQ[2] = outQ[3] = 0; }
     FFMemory *mem = [FFMemory shared];
+
+    // ---- #272 WARM WALK: cached topology → ONE vm_read of the list ----
+    if (forceIdx < 0 && transManaged) {
+        FFPosWalkCache hc; BOOL have = NO;
+        while (atomic_flag_test_and_set(&sPwcLock)) { /* spin */ }
+        for (int i = 0; i < 24; i++) {
+            if (sPwc[i].tr == transManaged) { hc = sPwc[i]; have = YES; break; }
+        }
+        atomic_flag_clear(&sPwcLock);
+        if (have) {
+            CFAbsoluteTime nowW = CFAbsoluteTimeGetCurrent();
+            BOOL cOK = (nowW - hc.at <= 1.0) && hc.list && hc.idxs &&
+                       hc.idx >= 0 && hc.idx < 64 &&
+                       hc.nChain >= 1 && hc.nChain <= 40;
+            int32_t chain2[40];
+            int maxI = hc.idx;
+            chain2[0] = hc.idx;
+            for (int k = 1; cOK && k < hc.nChain; k++) {
+                chain2[k] = hc.chain[k];
+                if (chain2[k] > maxI) maxI = chain2[k];
+            }
+            if (cOK && maxI < 64) {
+                float lb[64 * 12];
+                if ([mem read:hc.list to:lb size:sizeof(lb)] &&
+                    ffPosComposeBuf(lb, 64, chain2, hc.nChain, outPos, outQ))
+                    return YES;
+            }
+            while (atomic_flag_test_and_set(&sPwcLock)) { /* spin */ }
+            for (int i = 0; i < 24; i++)
+                if (sPwc[i].tr == transManaged) { sPwc[i].tr = 0; break; }
+            atomic_flag_clear(&sPwcLock);
+        }
+    }
+
     static int sMOff = -1;                    // probed native layout (global)
     uint64_t nat = 0;
     [mem read:transManaged + OFF_MANAGED_CACHED_PTR to:&nat size:8];
@@ -877,6 +1004,69 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag,
         [mem read:matrix + 0x20 to:&idxs size:8];
         if (list  < 0x100000000ULL || list  > 0x800000000ULL) continue;
         if (idxs  < 0x100000000ULL || idxs  > 0x800000000ULL) continue;
+
+        // #272 — BULK WALK: parent chain from ONE idxs-block read, then
+        // compose from ONE list-block read (was 2 syscalls PER HOP).
+        // Any index >= 64, failed read or failed guard falls straight
+        // into the ORIGINAL per-hop loop below, unchanged.
+        {
+            int32_t chain[40]; int nChain = 0; BOOL bulkOK = NO;
+            chain[nChain++] = (int32_t)index;
+            if (index < 64) {
+                int32_t ib[64];
+                if ([mem read:idxs to:ib size:sizeof(ib)]) {
+                    int32_t ti = ib[index]; int hops = 0;
+                    bulkOK = YES;
+                    while (ti >= 0 && hops++ < 32) {
+                        if (ti >= 64 || nChain >= 40) { bulkOK = NO; break; }
+                        chain[nChain++] = ti;
+                        ti = ib[ti];
+                    }
+                    if (ti >= 0) bulkOK = NO;
+                }
+            }
+            if (bulkOK) {
+                int maxI = chain[0];
+                for (int k = 1; k < nChain; k++) if (chain[k] > maxI) maxI = chain[k];
+                float lb[64 * 12];
+                if (maxI >= 64 || ![mem read:list to:lb size:sizeof(lb)]) bulkOK = NO;
+                else {
+                    BOOL fqOK = YES;
+                    if (forceIdx >= 0) {   // forced entry: quat guard so
+                        const float *sq = lb + (size_t)index * 12 + 4;  // unused/garbage
+                        float qn0 = sq[0]*sq[0] + sq[1]*sq[1] + sq[2]*sq[2] + sq[3]*sq[3];
+                        if (!(qn0 > 0.5f && qn0 < 1.5f)) fqOK = NO;
+                    }
+                    FFVector3 rr; float rq[4] = {0, 0, 0, 0};
+                    if (fqOK && ffPosComposeBuf(lb, 64, chain, nChain, &rr, outQ ? rq : NULL)) {
+                        if (outQ) { outQ[0] = rq[0]; outQ[1] = rq[1]; outQ[2] = rq[2]; outQ[3] = rq[3]; }
+                        if (sMOff != mo) {
+                            sMOff = mo;
+                            [self log:[NSString stringWithFormat:
+                                @"posExt layout: nat+0x%X/+0x%X OK (%.1f,%.1f,%.1f)",
+                                mo, io, rr.x, rr.y, rr.z]];
+                        }
+                        if (forceIdx < 0) {   // warm-cache this topology
+                            while (atomic_flag_test_and_set(&sPwcLock)) { /* spin */ }
+                            int slot = 0; CFAbsoluteTime oldA = sPwc[0].at;
+                            for (int i = 0; i < 24; i++) {
+                                if (sPwc[i].tr == transManaged) { slot = i; break; }
+                                if (sPwc[i].at < oldA) { oldA = sPwc[i].at; slot = i; }
+                            }
+                            FFPosWalkCache *cc = &sPwc[slot];
+                            cc->tr = transManaged; cc->nat = nat; cc->list = list;
+                            cc->idxs = idxs; cc->mo = mo; cc->idx = (int)index;
+                            cc->nChain = nChain;
+                            for (int k = 0; k < nChain && k < 40; k++) cc->chain[k] = chain[k];
+                            cc->at = CFAbsoluteTimeGetCurrent();
+                            atomic_flag_clear(&sPwcLock);
+                        }
+                        if (outPos) *outPos = rr;
+                        return YES;
+                    }
+                }
+            }
+        }
 
         float p4[4] = {0, 0, 0, 0};
         if (![mem read:list + (uint64_t)48 * index to:p4 size:16]) continue;
@@ -1138,7 +1328,7 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag,
     // post-calibration — shows where the entity position actually lives
     // (run85: tr/nat both valid pointers but nat+0x58 read (0,0,0)).
     static int chaseDiag = 0;
-    if (chaseDiag < 3 && _posOffset > 0) {
+    if (FFDiagVerbose() && chaseDiag < 3 && _posOffset > 0) {   // #272 — kills chase#/TR-flt/NAT-flt
         chaseDiag++;
         [self log:[NSString stringWithFormat:
             @"chase#%d: e=0x%llX tr=0x%llX nat=0x%llX off=0x%X rd=%d raw=(%.1f,%.1f,%.1f)",
@@ -5440,6 +5630,7 @@ static BOOL ffPoseDyLookup(uint64_t ent, float *dy) {
 }
 
 - (void)ffNatBoxProbe:(uint64_t)ent tag:(const char *)tag {
+    if (!FFDiagVerbose()) return;   // #272 — natBox239 probe: served its purpose
     int slot = (tag && tag[0] == 'L') ? 1 : 0;   // separate throttle per tag
     static CFAbsoluteTime sNatAt[2] = {0, 0};
     CFAbsoluteTime tN = CFAbsoluteTimeGetCurrent();
@@ -6017,9 +6208,113 @@ static int ffBmRootLevel(FFMemory *mem, uint64_t ent,
 // itself performs. No feet anchor, no constants: pure game data. The
 // terminal entry is verified against THIS entity's feet (<= 2.0 m) so a
 // foreign / unanchored matrix list can never pass.
+
+// ============================================================
+// #272 — THE FK BULK WALK. Same disease as posExtIdx: the chain-up did
+// TWO vm_reads PER HOP (~27 syscalls per call, called per candidate x
+// per entity x tick). Same cure, ZERO math changes: cache the node's
+// resolved topology (list/inds pointers + the parent-index chain —
+// stable while the body lives) for 1 s and read the whole list block
+// in ONE vm_read per call. All original guards stay (per-entry quat
+// norm, finite, terminal-vs-feet anchor <= 2.0 m) — a stale or torn
+// cache only FAILS them and falls back to the full resolve below.
+// sFkTopoLock: the ESP roster refresh and the aim queue's ladder both
+// call this concurrently for DIFFERENT entities.
+// ============================================================
+typedef struct {
+    uint64_t node, list, inds;
+    uint32_t idx;
+    int nChain;
+    int32_t chain[26];
+    int32_t term;
+    CFAbsoluteTime at;
+} FkTopo;
+static FkTopo sFkTopo[32];
+static atomic_flag sFkTopoLock;   // #272: static storage = zero-init = clear (C11 7.17.8)
+
+// compose the FK chain-up from a list buffer. chain[0] = the node's own
+// entry, then each parent link. Math is byte-identical to the pre-272
+// per-hop loop (full TRS: pos + quat + scale, correct-sign rotation).
+static int ffFkComposeBuf(const float *lb, int lbN, const int32_t *chain,
+                          int nChain, FFVector3 feet, FFVector3 *out,
+                          int *lvOut, float *anchorDist) {
+    if (nChain < 2 || chain[0] < 0 || chain[0] >= lbN) return 0;
+    const float *e0 = lb + (size_t)chain[0] * 12;
+    float res[3] = { e0[0], e0[1], e0[2] };
+    int lv = 1;
+    int32_t last = chain[0];
+    for (int k = 1; k < nChain; k++) {
+        int32_t ti = chain[k];
+        if (ti < 0 || ti >= lbN) return 0;
+        const float *m48 = lb + (size_t)ti * 12;
+        float px = m48[0], py = m48[1], pz = m48[2];
+        float rx = m48[4], ry = m48[5], rz = m48[6], rw = m48[7];
+        float sx = m48[8], sy = m48[9], sz = m48[10];
+        float qn = rx * rx + ry * ry + rz * rz + rw * rw;
+        if (!(qn > 0.5f && qn < 1.5f)) return 0;
+        float vx = res[0] * sx, vy = res[1] * sy, vz = res[2] * sz;
+        float tx = vx * (1.f - 2.f * ry * ry - 2.f * rz * rz)
+                 + vy * (2.f * rx * ry - 2.f * rw * rz)
+                 + vz * (2.f * rx * rz + 2.f * rw * ry);
+        float ty = vx * (2.f * rx * ry + 2.f * rw * rz)
+                 + vy * (1.f - 2.f * rx * rx - 2.f * rz * rz)
+                 + vz * (2.f * ry * rz - 2.f * rw * rx);
+        float tz = vx * (2.f * rx * rz - 2.f * rw * ry)
+                 + vy * (2.f * ry * rz + 2.f * rw * rx)
+                 + vz * (1.f - 2.f * rx * rx - 2.f * ry * ry);
+        res[0] = px + tx; res[1] = py + ty; res[2] = pz + tz;
+        last = ti;
+        lv++;
+    }
+    if (lv < 2) return 0;
+    if (!isfinite(res[0]) || !isfinite(res[1]) || !isfinite(res[2])) return 0;
+    // world-anchor check: the chain's TERMINAL entry must carry this
+    // entity's own world position (measured: entry0.pos == feet).
+    if (last < 0 || last >= lbN) return 0;
+    const float *tp = lb + (size_t)last * 12;
+    float ax = tp[0] - feet.x, ay = tp[1] - feet.y, az = tp[2] - feet.z;
+    float ad = sqrtf(ax * ax + ay * ay + az * az);
+    if (!(ad <= 2.0f)) return 0;
+    out->x = res[0]; out->y = res[1]; out->z = res[2];
+    if (lvOut) *lvOut = lv;
+    if (anchorDist) *anchorDist = ad;
+    return 1;
+}
+
 static int ffBmChainUp(FFMemory *mem, uint64_t node, FFVector3 feet,
                        FFVector3 *out, int *lvOut, float *anchorDist) {
     if (!node) return 0;
+
+    // ---- #272 WARM WALK: cached topology → ONE vm_read of the list ----
+    {
+        FkTopo hc; BOOL have = NO;
+        while (atomic_flag_test_and_set(&sFkTopoLock)) { /* spin */ }
+        for (int i = 0; i < 32; i++) {
+            if (sFkTopo[i].node == node) { hc = sFkTopo[i]; have = YES; break; }
+        }
+        atomic_flag_clear(&sFkTopoLock);
+        if (have) {
+            CFAbsoluteTime nowF = CFAbsoluteTimeGetCurrent();
+            BOOL cOK = (nowF - hc.at <= 1.0) && hc.list && hc.inds &&
+                       hc.idx < 64 && hc.term >= 0 && hc.term < 64 &&
+                       hc.nChain >= 2 && hc.nChain <= 26;
+            int32_t chain2[26]; int maxI = (int)hc.idx;
+            for (int k = 0; cOK && k < hc.nChain; k++) {
+                chain2[k] = hc.chain[k];
+                if (chain2[k] > maxI) maxI = chain2[k];
+            }
+            if (cOK && maxI < 64) {
+                float lb[64 * 12];
+                if ([mem read:hc.list to:lb size:sizeof(lb)] &&
+                    ffFkComposeBuf(lb, 64, chain2, hc.nChain, feet, out, lvOut, anchorDist))
+                    return 1;
+            }
+            while (atomic_flag_test_and_set(&sFkTopoLock)) { /* spin */ }
+            for (int i = 0; i < 32; i++)
+                if (sFkTopo[i].node == node) { sFkTopo[i].node = 0; break; }
+            atomic_flag_clear(&sFkTopoLock);
+        }
+    }
     uint64_t t1 = 0, T = 0, S = 0, list = 0, inds = 0;
     uint32_t idx = 0;
     if (![mem read:node + OFF_NODE_TRANSFORM to:&t1 size:8]) return 0;
@@ -6034,6 +6329,49 @@ static int ffBmChainUp(FFMemory *mem, uint64_t node, FFVector3 feet,
     if (![mem read:S + OFF_XFORM_MATRIX_INDICES to:&inds size:8]) return 0;
     if (list < 0x100000000ULL || list > 0x800000000ULL ||
         inds < 0x100000000ULL || inds > 0x800000000ULL) return 0;
+
+    // #272 — BULK WALK: parent chain from ONE inds-block read, then
+    // compose from ONE list-block read (was 2 syscalls PER HOP). Any
+    // index >= 64, failed read or failed guard falls straight into the
+    // ORIGINAL per-hop loop below, unchanged.
+    if (idx < 64) {
+        int32_t chain[26]; int nChain = 0; BOOL bulkOK = NO;
+        chain[nChain++] = (int32_t)idx;
+        int32_t ib[64];
+        if ([mem read:inds to:ib size:sizeof(ib)]) {
+            int32_t ti = ib[idx]; int hops = 0;
+            bulkOK = YES;
+            while (ti >= 0 && hops++ < 24) {
+                if (ti >= 64 || nChain >= 26) { bulkOK = NO; break; }
+                chain[nChain++] = ti;
+                ti = ib[ti];
+            }
+            if (ti >= 0) bulkOK = NO;
+        }
+        if (bulkOK) {
+            int maxI = chain[0];
+            for (int k = 1; k < nChain; k++) if (chain[k] > maxI) maxI = chain[k];
+            float lb[64 * 12];
+            if (maxI >= 64 || ![mem read:list to:lb size:sizeof(lb)]) bulkOK = NO;
+            else if (ffFkComposeBuf(lb, 64, chain, nChain, feet, out, lvOut, anchorDist)) {
+                // warm-cache this topology for the node
+                while (atomic_flag_test_and_set(&sFkTopoLock)) { /* spin */ }
+                int slot = 0; CFAbsoluteTime oldA = sFkTopo[0].at;
+                for (int i = 0; i < 32; i++) {
+                    if (sFkTopo[i].node == node) { slot = i; break; }
+                    if (sFkTopo[i].at < oldA) { oldA = sFkTopo[i].at; slot = i; }
+                }
+                FkTopo *cc = &sFkTopo[slot];
+                cc->node = node; cc->list = list; cc->inds = inds; cc->idx = idx;
+                cc->nChain = nChain; cc->term = chain[nChain - 1];
+                for (int k = 0; k < nChain && k < 26; k++) cc->chain[k] = chain[k];
+                cc->at = CFAbsoluteTimeGetCurrent();
+                atomic_flag_clear(&sFkTopoLock);
+                return 1;
+            }
+        }
+    }
+
     float ent48[12];
     if (![mem read:list + (uint64_t)idx * 48ULL to:ent48 size:48]) return 0;
     float res[3] = { ent48[0], ent48[1], ent48[2] };
@@ -6103,7 +6441,7 @@ static int ffBmChainUp(FFMemory *mem, uint64_t node, FFVector3 feet,
     if (isNew && sBmSeenN < 12) sBmSeen[sBmSeenN++] = ent;
     if (isNew && sBmSeenCap >= 12) isNew = 0;
     if (isNew) sBmSeenCap++;
-    if (now - sBmDumpAt > 60.0 || isNew) {
+    if (FFDiagVerbose() && (now - sBmDumpAt > 60.0 || isNew)) {   // #272 — kills boneMatProbe/bmE*/bmPY/bmNode*/bmWalk*/bmPar/bmRoot/bmNodes/bmHop (22 lines per new entity)
         sBmDumpAt = now;
         uint64_t S = 0, list = 0, inds = 0;
         uint32_t idx = 0, ri = 0;
@@ -6985,7 +7323,7 @@ static int ffBmChainUp(FFMemory *mem, uint64_t node, FFVector3 feet,
                 }
             }
             void (^hb)(NSString *) = self.logHandler;
-            if (hb) hb([NSString stringWithFormat:
+            if (hb && FFDiagVerbose()) hb([NSString stringWithFormat:   // #272
                 @"headBox: e=0x%llX feet=(%.1f,%.1f,%.1f) cands=%d nat0=0x%llX "
                 @"aabb=+0x%X%s dy=[%.2f %.2f %.2f %.2f] lat=[%.2f %.2f %.2f %.2f] "
                 @"ys=[%.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f] → src=%d dy=%.2f lat=%.2f extY=%.2f winBv=(%.2f,%.2f,%.2f) cal=%.2f",
@@ -7092,6 +7430,7 @@ static FFLadderCd *ffLadderCdFor(uint64_t ent) {
 // One line per 10 s for a near enemy or the locked target.
 // ============================================================
 - (void)ffBone3Diag:(FFPlayer *)p {
+    if (!FFDiagVerbose()) return;   // #272 — bone3 window scans proved dead 268-270
     static CFAbsoluteTime sB3At = 0;
     CFAbsoluteTime nowB3 = CFAbsoluteTimeGetCurrent();
     if (nowB3 - sB3At < 10.0) return;
@@ -7242,6 +7581,7 @@ static FFLadderCd *ffLadderCdFor(uint64_t ent) {
 }
 
 - (void)ffBone2Diag:(FFPlayer *)p {
+    if (!FFDiagVerbose()) return;   // #272 — bone2/bone2V sweeps were pure log cost
     static CFAbsoluteTime sB2At = 0;
     CFAbsoluteTime nowB2 = CFAbsoluteTimeGetCurrent();
     if (nowB2 - sB2At < 10.0) return;
@@ -8160,7 +8500,7 @@ static FFLadderCd *ffLadderCdFor(uint64_t ent) {
                     (sHbEnt != p.address || (tHb2 - sHbAt) > 15.0)) {
                     sHbEnt = p.address; sHbAt = tHb2;
                     void (^hbx)(NSString *) = self.logHandler;
-                    if (hbx) hbx([NSString stringWithFormat:
+                    if (hbx && FFDiagVerbose()) hbx([NSString stringWithFormat:   // #272 — "SYNTH (height-only, NEVER aims)" spam
                         @"headBox %@: %@ src=%d dy=%.2f lat=%.2f head=(%.2f,%.2f,%.2f)",
                         (hbSrc >= 30) ? @"SYNTH (height-only, NEVER aims)"
                                       : @"MEASURED",
@@ -9056,6 +9396,7 @@ static int sHbVKey[8], sHbVVal[8], sHbVN = 0;
 //       on a remote.
 // ============================================================
 - (void)ffLockProbe:(uint64_t)entity name:(NSString *)name feet:(FFVector3)feet {
+    if (!FFDiagVerbose()) return;   // #272 — aimProbe: 3-line dump + node/graph hunts per lock
     static CFAbsoluteTime sAt = 0;
     static uint64_t sEnt = 0;
     static CFAbsoluteTime sAnyAt = 0;
@@ -9451,6 +9792,7 @@ static int sHbVKey[8], sHbVVal[8], sHbVN = 0;
 
 - (void)boneMapDiag:(FFPlayer *)p {
     if (!p || !p.address) return;
+    if (!FFDiagVerbose()) return;   // #272
     // 2026-12-18: the aim tick called this EVERY frame for the locked
     // target, so the log filled with "no head node … (dict=0)" lines at
     // 60 Hz and hid everything else. One line per entity per 10 s.
@@ -9722,7 +10064,7 @@ int FFRosterDeadForEntity(uint64_t addr);
 
     // #131 ADS/scope edge check at ~4 Hz (refreshFrame = 60 Hz).
     static int sAdsTick = 0;
-    if ((sAdsTick++ % 15) == 0) [self adsEdgeTick:NO];
+    if ((sAdsTick++ % 30) == 0) [self adsEdgeTick:NO];   // #272 — pump 120 Hz → same ~4 Hz edge check
 
     // #135/#126: refresh cadence adapts to the roster. Every position
     // read is a vm_read_overwrite INTO the game process; at 60 players
@@ -9730,10 +10072,13 @@ int FFRosterDeadForEntity(uint64_t addr);
     // biggest CPU cost in the ESP path. Scaling the divisor keeps the
     // overlay tracking while the load stays flat.
     int nPlayers = (int)players.count;
-    int posDiv = 1;
-    if (nPlayers > 24) posDiv = 4;
-    else if (nPlayers > 14) posDiv = 3;
-    else if (nPlayers > 7) posDiv = 2;   // #243 (was >12→3)
+    // #272 — the ESP pump ticks at 120 Hz now (GPU-paced), so every
+    // divisor DOUBLES to keep the SAME per-second read budget (the
+    // user asked for FASTER reads, not more of them).
+    int posDiv = 2;
+    if (nPlayers > 24) posDiv = 8;
+    else if (nPlayers > 14) posDiv = 6;
+    else if (nPlayers > 7) posDiv = 4;   // #243 (was >12→3)
     static int sPosTick = 0;
     BOOL posPhase = ((sPosTick++ % posDiv) == 0);
 
@@ -9766,7 +10111,7 @@ int FFRosterDeadForEntity(uint64_t addr);
     // div = angle between camera pose fwd and aim-quat fwd.
     static CFAbsoluteTime sVdAt = 0;
     CFAbsoluteTime tVd = CFAbsoluteTimeGetCurrent();
-    if (tVd - sVdAt > 2.0) {
+    if (tVd - sVdAt > 5.0) {   // #272: was 2 s
         sVdAt = tVd;
         float div = -1.f;
         if (_camPoseOK && _eyeFwdOK) {
@@ -9810,7 +10155,7 @@ int FFRosterDeadForEntity(uint64_t addr);
         // the posture, so a corpse can never show a "half" bar again.
         // Throttled to ~15 Hz: HP does not need 60 Hz (position does).
         static int sHpTick = 0;
-        if ((sHpTick++ % 4) == 0) [self readHpFor:p];
+        if ((sHpTick++ % 8) == 0) [self readHpFor:p];   // #272 — 120 Hz pump → same ~15 Hz HP
 
         if (!p.alive) continue;
         if (!posPhase) continue;   // #126 remote pos @30 Hz
@@ -11430,7 +11775,7 @@ NSString *FFRosterKeyDiag(uint64_t addr) {   // #120 one-shot key compare
         if (!p.alive) {
             skipDead++;
             if (samples < 2) { samples++;
-                [self log:[NSString stringWithFormat:
+                if (FFDiagVerbose()) [self log:[NSString stringWithFormat:   // #272
                     @"corpse: hp=%d max=%d name=%@ attr=0x%llX nmp=0x%llX",
                     p.hp, p.maxHp, p.name ?: @"(nil)", p.address,
                     ({ uint64_t _n = 0;
