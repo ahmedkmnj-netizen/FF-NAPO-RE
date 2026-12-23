@@ -5733,21 +5733,21 @@ static int ffBmEntryTri(FFMemory *mem, uint64_t list, uint32_t idx,
 // The game's own read, extended with the grounded compose:
 // world = rootPos (+ Ryaw) * local. Returns the WORLD triple.
 // ============================================================================
-// #261-#266 — THE HEAD-BONE MATRIX READ (layout decoded by the 263-265 probes)
-//   S = *(T+OFF_XFORM_MATRIX); transformIndex = *(u32)(T+OFF_XFORM_INDEX);
-//   realIdx = matrixIndices[transformIndex]; entry = matrixList[realIdx],
-//   each entry 48 bytes of LOCAL TRS (264/265 trap: the (12,28,44) triple is
-//   (pad, quat.w, pad) — quat.w ≈ 1.00 on an unrotated bone produced the fake
-//   constant "head at feet+1.00" = the chest aim):
-//     f[0..2] local position, f[3] pad,
-//     f[4..7] local rotation QUATERNION, f[8..10] scale, f[11] pad.
-//   The head world = FORWARD KINEMATICS over the transform parent chain
-//   (t1 = *(node+OFF_NODE_TRANSFORM); parent = *(t1+0x90)): each level adds
-//   its local position rotated by the accumulated parent rotation, anchored
-//   at the entity's feet (the top level's parent = the entity transform).
-//   Serve gate: the compose MUST agree with a measured head (≤0.50 m over
-//   ≥2 distinct ticks) — never trusted blind, never fabricated. If the chain
-//   or its anchor is unreadable the call fails and the ladder holds.
+// #261-#267 — THE HEAD-BONE MATRIX READ (layout decoded by 263-266 probes)
+//   node (TransformNode) +0x10 -> t1 (managed Transform) +0x10 -> T (native).
+//   T: +0x38 = S (matrix holder), +0x40 = transformIndex; S: +0x18 matrixList
+//   (108 x 48-byte LOCAL TRS entries), +0x20 matrixIndices (108 x u32).
+//   Entry = [pos(3) pad | quat(4) | scale(3) pad] — 264/265 trap: the
+//   (12,28,44) triple is (pad, quat.w, pad): the fake constant feet+1.00
+//   (chest aim) came from quat.w of an unrotated bone.
+//   Head world = FORWARD KINEMATICS: W = feet + sum(R_i * p_i) with R the
+//   accumulated parent rotation. Two grounded chain sources, both proven
+//   against measured heads before serving (measAgree <= 0.50 m, >= 2 ticks):
+//     (a) parent walk — the trs sweep pins parent=+0x90 on the NATIVE
+//         transform (266 walked t1+0x90, the managed object: 1 level only);
+//     (b) named chain from the Player+0x16B8 bone dict (bone_Root, Root,
+//         Bip01, bone_Hips, bone_Spine, bone_Neck, bone_Head — exact keys).
+//   Unproven candidates never serve; if none prove, the ladder holds.
 // ============================================================================
 
 static NSString *ffBm12(FFMemory *mem, uint64_t a) {
@@ -5760,13 +5760,22 @@ static NSString *ffBm12(FFMemory *mem, uint64_t a) {
         (double)f[8], (double)f[9], (double)f[10], (double)f[11]];
 }
 
-static uint64_t sFkAddr[8];
-static FFVector3 sFkLast[8];
-static FFVector3 sFkLastFeet[8];
-static int       sFkAgree[8];
-static int       sFkMeas[8];
-static CFAbsoluteTime sFkAt[8];
-static int       sFkN = 0;
+#define FK_NCAND 6
+typedef struct {
+    uint64_t addr;
+    FFVector3 last;
+    FFVector3 lastFeet;
+    int       agree[FK_NCAND];
+    int       meas[FK_NCAND];
+    CFAbsoluteTime at;
+} FkSlot;
+static FkSlot sFk[8];
+static int sFkN = 0;
+
+// Named-dict cache (per entity): the 7 chain nodes.
+static uint64_t sNkAddr = 0;
+static uint64_t sNk[7];
+static CFAbsoluteTime sNkAt = 0;
 
 // One 48-byte local-TRS entry: position + unit quaternion.
 static int ffBmEntry(FFMemory *mem, uint64_t list, uint32_t realIdx,
@@ -5782,17 +5791,15 @@ static int ffBmEntry(FFMemory *mem, uint64_t list, uint32_t realIdx,
     return 1;
 }
 
-// One transform (t1) -> its matrix-list entry slot.
-static int ffBmResolve(FFMemory *mem, uint64_t t1,
-                       uint64_t *outList, uint32_t *outRi) {
-    uint64_t T = 0, S = 0, list = 0, inds = 0;
+// Native transform -> its matrix-list entry slot.
+static int ffBmResolveN(FFMemory *mem, uint64_t Tn,
+                        uint64_t *outList, uint32_t *outRi) {
+    uint64_t S = 0, list = 0, inds = 0;
     uint32_t idx = 0, ri = 0;
-    if (!t1) return 0;
-    if (![mem read:t1 + OFF_MANAGED_CACHED_PTR to:&T size:8]) return 0;
-    if (T < 0x100000000ULL || T > 0x800000000ULL) return 0;
-    if (![mem read:T + OFF_XFORM_MATRIX to:&S size:8]) return 0;
+    if (!Tn) return 0;
+    if (![mem read:Tn + OFF_XFORM_MATRIX to:&S size:8]) return 0;
     if (S < 0x100000000ULL || S > 0x800000000ULL) return 0;
-    if (![mem read:T + OFF_XFORM_INDEX to:&idx size:4]) return 0;
+    if (![mem read:Tn + OFF_XFORM_INDEX to:&idx size:4]) return 0;
     if (idx > 4096u) return 0;
     if (![mem read:S + OFF_XFORM_MATRIX_LIST to:&list size:8]) return 0;
     if (list < 0x100000000ULL || list > 0x800000000ULL) return 0;
@@ -5803,6 +5810,16 @@ static int ffBmResolve(FFMemory *mem, uint64_t t1,
     if (outList) *outList = list;
     if (outRi) *outRi = ri;
     return 1;
+}
+
+// Managed transform (t1) -> entry slot (via its native).
+static int ffBmResolve(FFMemory *mem, uint64_t t1,
+                       uint64_t *outList, uint32_t *outRi) {
+    uint64_t Tn = 0;
+    if (!t1) return 0;
+    if (![mem read:t1 + OFF_MANAGED_CACHED_PTR to:&Tn size:8]) return 0;
+    if (Tn < 0x100000000ULL || Tn > 0x800000000ULL) return 0;
+    return ffBmResolveN(mem, Tn, outList, outRi);
 }
 
 static void ffBmQMul(const float a[4], const float b[4], float o[4]) {
@@ -5824,66 +5841,145 @@ static void ffBmQRot(const float q[4], const float v[3], float o[3]) {
     o[2] = v[2] + s*t[2] + (u[0]*t[1] - u[1]*t[0]);
 }
 
-// Forward kinematics over the transform parent chain -> head world.
-// Returns level count (>0 on success). trace (optional) gets the per-level
-// dump. Anchor rule: the walk must terminate at a parentless transform or at
-// a parent that has no matrix entry (the entity transform) — otherwise the
-// chain is truncated mid-rig and the compose is REJECTED (unknown anchor).
-static int ffBmFk(FFMemory *mem, uint64_t headNode, FFVector3 feet,
-                  FFVector3 *out, NSMutableString *trace) {
-    typedef struct { float p[3]; float q[4]; uint32_t ri; } FkBmLv;
-    FkBmLv lv[8];
+// Compose levels stored ANCHOR-FIRST (root -> head): W = feet + sum R*p.
+static int ffBmCompose(const float pos[][3], const float quat[][4], int n,
+                       FFVector3 feet, FFVector3 *out) {
+    if (n < 2 || n > 8) return 0;
+    const float *tp = pos[0];            // root-like offset from entity
+    if (fabsf(tp[0]) > 1.2f || fabsf(tp[2]) > 1.2f ||
+        tp[1] < -0.25f || tp[1] > 1.75f) return 0;
+    float W[3] = { feet.x, feet.y, feet.z };
+    float R[4] = { 0.f, 0.f, 0.f, 1.f };
+    for (int i = 0; i < n; i++) {
+        float rp[3], rq[4];
+        ffBmQRot(R, pos[i], rp);
+        W[0] += rp[0]; W[1] += rp[1]; W[2] += rp[2];
+        ffBmQMul(R, quat[i], rq);
+        for (int k = 0; k < 4; k++) R[k] = rq[k];
+    }
+    if (!ffBmValid(W[0], W[1], W[2])) return 0;
+    out->x = W[0]; out->y = W[1]; out->z = W[2];
+    return 1;
+}
+
+// Parent walk from the head node. mode 0: parent ptr on the NATIVE
+// transform (+0x90, the trs-validated field). mode 1: on the managed t1
+// (the 266 walk). Levels are stored ANCHOR-FIRST on return.
+static int ffBmWalk(FFMemory *mem, uint64_t headNode, int mode,
+                    float pos[][3], float quat[][4],
+                    uint32_t *riOut, NSMutableString *trace) {
+    float tp[8][3], tq[8][4];
+    uint32_t tr[8];
     int n = 0, anchor = 0;
-    uint64_t t1 = 0;
+    uint64_t t1 = 0, Tn = 0;
     if (!headNode) return 0;
     if (![mem read:headNode + OFF_NODE_TRANSFORM to:&t1 size:8]) return 0;
     if (t1 < 0x100000000ULL || t1 > 0x800000000ULL) return 0;
+    if (![mem read:t1 + OFF_MANAGED_CACHED_PTR to:&Tn size:8]) return 0;
+    if (Tn < 0x100000000ULL || Tn > 0x800000000ULL) return 0;
     while (n < 8) {
         uint64_t list = 0; uint32_t ri = 0;
-        if (!ffBmResolve(mem, t1, &list, &ri)) break;
-        if (!ffBmEntry(mem, list, ri, lv[n].p, lv[n].q)) break;
-        lv[n].ri = ri;
+        if (!ffBmResolveN(mem, Tn, &list, &ri)) break;
+        if (!ffBmEntry(mem, list, ri, tp[n], tq[n])) break;
+        tr[n] = ri;
         if (trace) [trace appendFormat:
-            @" L%d/ri%u(%.2f,%.2f,%.2f|q%.2f,%.2f,%.2f,%.2f)", n, (unsigned)ri,
-            (double)lv[n].p[0], (double)lv[n].p[1], (double)lv[n].p[2],
-            (double)lv[n].q[0], (double)lv[n].q[1], (double)lv[n].q[2],
-            (double)lv[n].q[3]];
+            @" L%d/ri%u(%.2f,%.2f,%.2f)", n, (unsigned)ri,
+            (double)tp[n][0], (double)tp[n][1], (double)tp[n][2]];
         n++;
         uint64_t par = 0;
-        if (![mem read:t1 + 0x90 to:&par size:8]) break;
+        if (mode == 0) {
+            if (![mem read:Tn + 0x90 to:&par size:8]) break;
+        } else {
+            if (![mem read:t1 + 0x90 to:&par size:8]) break;
+        }
         if (par < 0x100000000ULL || par > 0x800000000ULL) { anchor = 1; break; }
         uint64_t l2 = 0; uint32_t r2 = 0;
-        if (!ffBmResolve(mem, par, &l2, &r2)) { anchor = 1; break; }
-        t1 = par;
-    }
-    while (n > 0) {                       // drop zero entity-level entries
-        float *tp = lv[n-1].p;
-        if (fabsf(tp[0]) + fabsf(tp[1]) + fabsf(tp[2]) < 0.06f) { n--; continue; }
-        break;
+        int ok = (mode == 0) ? ffBmResolveN(mem, par, &l2, &r2)
+                             : ffBmResolve(mem, par, &l2, &r2);
+        if (!ok) { anchor = 1; break; }
+        if (mode == 0) { Tn = par; }
+        else { t1 = par; [mem read:par + OFF_MANAGED_CACHED_PTR to:&Tn size:8]; }
     }
     if (!anchor || n < 2) {
         if (trace) [trace appendFormat:@" REJ(lv=%d anchor=%d)", n, anchor];
         return 0;
     }
-    float *tp = lv[n-1].p;                // top level = root-like offset
-    if (fabsf(tp[0]) > 1.2f || fabsf(tp[2]) > 1.2f ||
-        tp[1] < 0.15f || tp[1] > 1.75f) {
-        if (trace) [trace appendFormat:
-            @" REJtop(%.2f,%.2f,%.2f)", (double)tp[0], (double)tp[1], (double)tp[2]];
-        return 0;
+    for (int i = 0; i < n; i++) {         // reverse to anchor-first
+        int j = n - 1 - i;
+        for (int k = 0; k < 3; k++) { pos[i][k] = tp[j][k]; }
+        for (int k = 0; k < 4; k++) { quat[i][k] = tq[j][k]; }
+        if (riOut) riOut[i] = tr[j];
     }
-    float W[3] = { feet.x, feet.y, feet.z };
-    float R[4] = { 0.f, 0.f, 0.f, 1.f };
-    for (int i = n - 1; i >= 0; i--) {
-        float rp[3], rq[4];
-        ffBmQRot(R, lv[i].p, rp);
-        W[0] += rp[0]; W[1] += rp[1]; W[2] += rp[2];
-        ffBmQMul(R, lv[i].q, rq);
-        for (int k = 0; k < 4; k++) R[k] = rq[k];
-    }
-    if (!ffBmValid(W[0], W[1], W[2])) return 0;
-    out->x = W[0]; out->y = W[1]; out->z = W[2];
     return n;
+}
+
+// Named-chain nodes from the Player+0x16B8 bone dict. Order of kNames:
+// 0 Root, 1 Bip01, 2 bone_Root, 3 bone_Hips, 4 bone_Spine, 5 bone_Neck,
+// 6 bone_Head. Returns count found. Cached 2 s per entity.
+static int ffBmNamedNodes(FFMemory *mem, uint64_t ent, uint64_t nkOut[7]) {
+    static const char *kNames[7] = {
+        "Root", "Bip01", "bone_Root", "bone_Hips",
+        "bone_Spine", "bone_Neck", "bone_Head" };
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (sNkAddr == ent && now - sNkAt < 2.0) {
+        for (int i = 0; i < 7; i++) nkOut[i] = sNk[i];
+        int c = 0;
+        for (int i = 0; i < 7; i++) if (sNk[i]) c++;
+        return c;
+    }
+    uint64_t nk[7] = {0};
+    uint64_t helper = 0, dict = 0;
+    int found = 0;
+    if ([mem read:ent + OFF_PLAYER_BONE_HELPER to:&helper size:8] &&
+        helper > 0x100000000ULL && helper < 0x800000000ULL &&
+        [mem read:helper + OFF_BONE_HELPER_DICT to:&dict size:8] &&
+        dict > 0x100000000ULL && dict < 0x800000000ULL) {
+        int32_t count = 0;
+        if ([mem read:dict + OFF_DICT_COUNT to:&count size:4] &&
+            count > 0 && count <= 512) {
+            uint64_t entries = 0;
+            if ([mem read:dict + OFF_DICT_ENTRIES to:&entries size:8] &&
+                entries > 0x100000000ULL && entries < 0x800000000ULL) {
+                int32_t alen = 0;
+                [mem read:entries + OFF_ARRAY_LENGTH to:&alen size:4];
+                if (alen <= 0 || alen > 512) alen = count;
+                if (alen > 512) alen = 512;
+                for (int i = 0; i < alen && found < 7; i++) {
+                    uint64_t k = 0, v = 0;
+                    uint64_t e = entries + OFF_ARRAY_DATA +
+                                 (uint64_t)i * OFF_DICT_ENTRY_STRIDE;
+                    if (![mem read:e + OFF_DICT_ENTRY_KEY to:&k size:8]) continue;
+                    if (![mem read:e + OFF_DICT_ENTRY_VALUE to:&v size:8]) continue;
+                    if (k < 0x100000000ULL || k > 0x800000000ULL) continue;
+                    if (v < 0x100000000ULL || v > 0x800000000ULL) continue;
+                    NSString *s = [mem readIL2CPPString:k];
+                    if (!s.length || s.length > 64) continue;
+                    const char *cs = s.UTF8String;
+                    if (!cs) continue;
+                    for (int m = 0; m < 7; m++) {
+                        if (nk[m]) continue;
+                        if (strcmp(cs, kNames[m]) == 0) { nk[m] = v; found++; break; }
+                    }
+                }
+            }
+        }
+    }
+    sNkAddr = ent;
+    sNkAt = now;
+    for (int i = 0; i < 7; i++) { sNk[i] = nk[i]; nkOut[i] = nk[i]; }
+    return found;
+}
+
+// Named-node -> its local TRS entry.
+static int ffBmNodeLevel(FFMemory *mem, uint64_t node,
+                         float pos[3], float quat[4], uint32_t *outRi) {
+    uint64_t t1 = 0;
+    if (!node) return 0;
+    if (![mem read:node + OFF_NODE_TRANSFORM to:&t1 size:8]) return 0;
+    if (t1 < 0x100000000ULL || t1 > 0x800000000ULL) return 0;
+    uint64_t list = 0; uint32_t ri = 0;
+    if (!ffBmResolve(mem, t1, &list, &ri)) return 0;
+    return ffBmEntry(mem, list, ri, pos, quat);
 }
 
 - (BOOL)ffBoneMatHeadFor:(uint64_t)ent feet:(FFVector3)feet out:(FFVector3 *)out {
@@ -5895,7 +5991,10 @@ static int ffBmFk(FFMemory *mem, uint64_t headNode, FFVector3 feet,
     uint64_t T = ffBoneMatT(mem, ent, OFF_PLAYER_HEAD_NODE, &node, &t1);
     if (!T || !node) return NO;
 
-    // ---- 60 s RAW probe — the skeleton map + entry dumps -----------
+    uint64_t nk[7] = {0};
+    ffBmNamedNodes(mem, ent, nk);
+
+    // ---- 60 s RAW probe — skeleton map + entry dumps -------------
     if (now - sBmDumpAt > 60.0) {
         sBmDumpAt = now;
         uint64_t S = 0, list = 0, inds = 0;
@@ -5911,11 +6010,13 @@ static int ffBmFk(FFMemory *mem, uint64_t headNode, FFVector3 feet,
         void (^hd)(NSString *) = self.logHandler;
         if (hd) hd([NSString stringWithFormat:
             @"boneMatProbe: e=0x%llX node=0x%llX t1=0x%llX T=0x%llX S=0x%llX "
-            @"idx=%u remap=%u list=0x%llX",
+            @"idx=%u remap=%u list=0x%llX nk=%d%d%d%d%d%d%d",
             (unsigned long long)ent, (unsigned long long)node,
             (unsigned long long)t1, (unsigned long long)T,
             (unsigned long long)S, (unsigned)idx, (unsigned)ri,
-            (unsigned long long)list]);
+            (unsigned long long)list,
+            nk[0] ? 1 : 0, nk[1] ? 1 : 0, nk[2] ? 1 : 0, nk[3] ? 1 : 0,
+            nk[4] ? 1 : 0, nk[5] ? 1 : 0, nk[6] ? 1 : 0]);
         if (list > 0x100000000ULL && list < 0x800000000ULL && idx < 4096u) {
             for (uint32_t k = 38u; k < 46u; k++) {
                 if (!hd) break;
@@ -5925,90 +6026,171 @@ static int ffBmFk(FFMemory *mem, uint64_t headNode, FFVector3 feet,
             NSMutableString *ys = [NSMutableString stringWithString:@"bmPY(localY):"];
             for (uint32_t k = 0; k < 108u; k++) {
                 float y = 0.f;
-                // f[1] = local POS Y at byte +4 (265 read +28 = quat.w!)
                 [mem read:list + (uint64_t)k * 48ULL + 4ULL to:&y size:4];
                 [ys appendFormat:@" %u=%.2f", k, (double)y];
             }
             if (hd) hd(ys);
         }
-        NSMutableString *tr = [NSMutableString stringWithString:@"bmChain:"];
+        // The named skeleton map: name -> entry -> local TRS.
+        static const char *kNm[7] = {
+            "Root", "Bip01", "bone_Root", "bone_Hips",
+            "bone_Spine", "bone_Neck", "bone_Head" };
+        for (int m = 0; m < 7; m++) {
+            if (!hd) break;
+            if (!nk[m]) { hd([NSString stringWithFormat:@"bmNode %s: -", kNm[m]]); continue; }
+            float p[3] = {0}, q[4] = {0};
+            uint32_t r = 0;
+            if (ffBmNodeLevel(mem, nk[m], p, q, &r)) {
+                hd([NSString stringWithFormat:
+                    @"bmNode %s: n=0x%llX ri%u pos=(%.2f,%.2f,%.2f) "
+                    @"q=(%.2f,%.2f,%.2f,%.2f)",
+                    kNm[m], (unsigned long long)nk[m], (unsigned)r,
+                    (double)p[0], (double)p[1], (double)p[2],
+                    (double)q[0], (double)q[1], (double)q[2], (double)q[3]]);
+            } else {
+                hd([NSString stringWithFormat:
+                    @"bmNode %s: n=0x%llX (no entry)", kNm[m],
+                    (unsigned long long)nk[m]]);
+            }
+        }
+        // Parent-pointer probe: which +0x90 walks?
+        uint64_t parT = 0, parT1 = 0;
+        [mem read:T + 0x90 to:&parT size:8];
+        [mem read:t1 + 0x90 to:&parT1 size:8];
+        NSMutableString *trN = [NSMutableString stringWithString:@"bmWalkN:"];
+        float wp[8][3], wq[8][4];
+        int ln = ffBmWalk(mem, node, 0, wp, wq, NULL, trN);
         FFVector3 fw;
-        int nlv = ffBmFk(mem, node, feet, &fw, tr);
-        [tr appendFormat:@" -> lv=%d w=(%.2f,%.2f,%.2f)", nlv,
-            (double)fw.x, (double)fw.y, (double)fw.z];
-        if (hd) hd(tr);
+        if (ln >= 2) ffBmCompose(wp, wq, ln, feet, &fw);
+        [trN appendFormat:@" -> lv=%d", ln];
+        if (hd) hd(trN);
+        NSMutableString *trM = [NSMutableString stringWithString:@"bmWalkM:"];
+        int lm = ffBmWalk(mem, node, 1, wp, wq, NULL, trM);
+        [trM appendFormat:@" -> lv=%d", lm];
+        if (hd) hd(trM);
+        if (hd) hd([NSString stringWithFormat:
+            @"bmPar: T+90=0x%llX t1+90=0x%llX",
+            (unsigned long long)parT, (unsigned long long)parT1]);
     }
 
-    // ---- FK compose = the real head world (never fabricated) ------
-    FFVector3 w;
-    int nlv = ffBmFk(mem, node, feet, &w, nil);
-    if (nlv < 2) return NO;
+    // ---- candidates: 2 parent walks + 4 named chains --------------
+    float cp[FK_NCAND][8][3], cq[FK_NCAND][8][4];
+    int clv[FK_NCAND];
+    FFVector3 cw[FK_NCAND];
+    int cok[FK_NCAND];
+    for (int c = 0; c < FK_NCAND; c++) {
+        clv[c] = 0; cok[c] = 0;
+        memset(cp[c], 0, sizeof(cp[c]));
+        memset(cq[c], 0, sizeof(cq[c]));
+    }
+    clv[0] = ffBmWalk(mem, node, 0, cp[0], cq[0], NULL, nil);
+    clv[1] = ffBmWalk(mem, node, 1, cp[1], cq[1], NULL, nil);
+    static const int kChain[4][7] = {
+        { 2, 3, 4, 5, 6, -1, -1 },        // bone_Root -> bone_Head
+        { 0, 1, 2, 3, 4, 5, 6 },          // Root/Bip01 -> bone_Head
+        { 3, 4, 5, 6, -1, -1, -1 },       // bone_Hips -> bone_Head
+        { 4, 5, 6, -1, -1, -1, -1 },      // bone_Spine -> bone_Head
+    };
+    for (int b = 0; b < 4; b++) {
+        int c = 2 + b, n = 0;
+        for (int i = 0; i < 7; i++) {
+            int idx = kChain[b][i];
+            if (idx < 0) break;
+            if (!nk[idx]) { n = 0; break; }
+            if (!ffBmNodeLevel(mem, nk[idx], cp[c][n], cq[c][n], NULL)) { n = 0; break; }
+            n++;
+        }
+        clv[c] = n;
+    }
 
     FFVector3 meas; float mAge = 1e9f;
     BOOL hasM = [self ffLastHeadFor:ent head:&meas ageS:&mAge];
-    double dx = (double)w.x - (double)feet.x;
-    double dz = (double)w.z - (double)feet.z;
-    double dy = (double)w.y - (double)feet.y;
-    double lat = hypot(dx, dz);
-    int inBand = (dy >= 0.28 && dy <= 2.35 && lat <= 0.50 &&
-                  hypot(dx, dz) > 0.012);
-    int measAgree = (hasM && mAge < 12.f &&
-        (double)((w.x-meas.x)*(w.x-meas.x) + (w.y-meas.y)*(w.y-meas.y) +
-                 (w.z-meas.z)*(w.z-meas.z)) <= 0.25);
-    // The compose MUST agree with a measured head — no dy-only escape.
-    int agree = (inBand && measAgree);
+    int measFresh = (hasM && mAge < 3.f);
 
-    // ---- candidate registry (one slot per target) ------------------
+    int distinct = 0;
     int slot = -1;
-    for (int i = 0; i < sFkN; i++) if (sFkAddr[i] == ent) { slot = i; break; }
+    for (int i = 0; i < sFkN; i++) if (sFk[i].addr == ent) { slot = i; break; }
     if (slot < 0) {
         if (sFkN >= 8) {
-            memmove(&sFkAddr[0], &sFkAddr[1], 7 * sizeof(uint64_t));
-            memmove(&sFkLast[0], &sFkLast[1], 7 * sizeof(FFVector3));
-            memmove(&sFkLastFeet[0], &sFkLastFeet[1], 7 * sizeof(FFVector3));
-            memmove(&sFkAgree[0], &sFkAgree[1], 7 * sizeof(int));
-            memmove(&sFkMeas[0], &sFkMeas[1], 7 * sizeof(int));
-            memmove(&sFkAt[0], &sFkAt[1], 7 * sizeof(CFAbsoluteTime));
+            memmove(&sFk[0], &sFk[1], 7 * sizeof(FkSlot));
             sFkN = 7;
         }
         slot = sFkN++;
-        sFkAddr[slot] = ent;
-        sFkAgree[slot] = 0;
-        sFkMeas[slot] = 0;
-        sFkAt[slot] = 0;
-        sFkLast[slot] = w;
-        sFkLastFeet[slot] = feet;
+        memset(&sFk[slot], 0, sizeof(FkSlot));
+        sFk[slot].addr = ent;
     }
-    int distinct = (now - sFkAt[slot] > 0.25 ||
-        fabsf(w.x - sFkLast[slot].x) + fabsf(w.y - sFkLast[slot].y) +
-        fabsf(w.z - sFkLast[slot].z) > 0.02f);
-    if (distinct) {
-        if (agree) {
-            if (sFkAgree[slot] < 99) sFkAgree[slot]++;
-            if (measAgree && sFkMeas[slot] < 99) sFkMeas[slot]++;
+    distinct = (now - sFk[slot].at > 0.25);
+    FFVector3 best; int bestC = -1, bestAgree = 0;
+
+    for (int c = 0; c < FK_NCAND; c++) {
+        if (clv[c] < 2) continue;
+        if (!ffBmCompose(cp[c], cq[c], clv[c], feet, &cw[c])) continue;
+        cok[c] = 1;
+        double dx = (double)cw[c].x - (double)feet.x;
+        double dz = (double)cw[c].z - (double)feet.z;
+        double dy = (double)cw[c].y - (double)feet.y;
+        double lat = hypot(dx, dz);
+        int inBand = (dy >= 0.28 && dy <= 2.35 && lat <= 0.50 &&
+                      hypot(dx, dz) > 0.012);
+        int measAgree = (hasM && mAge < 12.f &&
+            (double)((cw[c].x-meas.x)*(cw[c].x-meas.x) +
+                     (cw[c].y-meas.y)*(cw[c].y-meas.y) +
+                     (cw[c].z-meas.z)*(cw[c].z-meas.z)) <= 0.25);
+        if (inBand && measAgree && distinct) {
+            if (sFk[slot].agree[c] < 99) sFk[slot].agree[c]++;
+            if (sFk[slot].meas[c] < 99) sFk[slot].meas[c]++;
         }
-        sFkLast[slot] = w;
-        sFkLastFeet[slot] = feet;
-        sFkAt[slot] = now;
+        // runtime sanity: a fresh measured head far from a proven compose
+        // (teleport / respawn) demotes the candidate back to unproven.
+        if (measFresh &&
+            (double)((cw[c].x-meas.x)*(cw[c].x-meas.x) +
+                     (cw[c].y-meas.y)*(cw[c].y-meas.y) +
+                     (cw[c].z-meas.z)*(cw[c].z-meas.z)) > 0.7225 &&
+            sFk[slot].agree[c] > 1) {
+            sFk[slot].agree[c] = 1;
+        }
+        if (sFk[slot].agree[c] >= 2 && sFk[slot].meas[c] >= 1 &&
+            sFk[slot].agree[c] > bestAgree) {
+            bestAgree = sFk[slot].agree[c];
+            bestC = c;
+            best = cw[c];
+        }
+    }
+    if (distinct) {
+        sFk[slot].lastFeet = feet;
+        sFk[slot].at = now;
+        if (bestC >= 0) sFk[slot].last = best;
     }
 
     if (now - sBmLogAt > 3.0) {
         sBmLogAt = now;
         void (^hd)(NSString *) = self.logHandler;
-        if (hd) hd([NSString stringWithFormat:
-            @"boneFK: e=0x%llX lv=%d w=(%.2f,%.2f,%.2f) dy=%.2f lat=%.2f "
-            @"band=%d meas=%d(%.1fs) agree=%d/%d measAgree=%d",
-            (unsigned long long)ent, nlv,
-            (double)w.x, (double)w.y, (double)w.z, dy, lat,
-            inBand, hasM ? 1 : 0, (double)mAge,
-            sFkAgree[slot], sFkMeas[slot], measAgree]);
+        if (hd) {
+            NSMutableString *ls = [NSMutableString stringWithFormat:
+                @"boneFK: e=0x%llX hasMeas=%d(%.1fs)",
+                (unsigned long long)ent, hasM ? 1 : 0, (double)mAge];
+            for (int c = 0; c < FK_NCAND; c++) {
+                if (clv[c] < 2) { [ls appendFormat:@" c%d=-", c]; continue; }
+                if (!cok[c]) { [ls appendFormat:@" c%d=REJ(lv%d)", c, clv[c]]; continue; }
+                [ls appendFormat:
+                    @" c%d=(%.2f,%.2f,%.2f)dy%.2f a%d/m%d",
+                    c, (double)cw[c].x, (double)cw[c].y, (double)cw[c].z,
+                    (double)(cw[c].y - feet.y),
+                    sFk[slot].agree[c], sFk[slot].meas[c]];
+            }
+            hd(ls);
+        }
     }
 
-    // ---- prove before serve --------------------------------------
-    if (sFkAgree[slot] >= 2 && sFkMeas[slot] >= 1 &&
-        dy >= 0.28 && dy <= 2.35 && lat <= 0.75 && measAgree) {
-        *out = w;
-        return YES;
+    // ---- serve only a proven candidate ---------------------------
+    if (bestC >= 0) {
+        double dy = (double)best.y - (double)feet.y;
+        double lat = hypot((double)best.x - (double)feet.x,
+                           (double)best.z - (double)feet.z);
+        if (dy >= 0.28 && dy <= 2.35 && lat <= 0.75) {
+            *out = best;
+            return YES;
+        }
     }
     return NO;
 }

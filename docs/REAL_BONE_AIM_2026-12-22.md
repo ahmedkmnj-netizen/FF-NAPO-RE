@@ -857,3 +857,37 @@ Log 16:13–16:14 (build 265) giải mã xong:
 Build 265 đã aim vào **ngực** (hằng số feet+1.00) — đúng như bạn báo. Build
 266 xoá nó hoàn toàn; nếu FK chuỗi xương khớp đo đạc → aim đi theo đầu thật
 của game; nếu không khớp → giữ yên (không bao giờ aim sai).
+
+---
+
+# 267 — bmChain 266: walk parent sai đối tượng — FK 2 đường + chuỗi node TÊN
+
+Log 19:17–19:18 (build 266):
+- `bmChain: L0/ri41(-0.14,-0.01,0|q0.25,0,0.11,0.96) REJ(lv=1 anchor=1)` —
+  chuỗi parent CHỈ 1 cấp. Nguyên nhân: `ffBoneMatT` đi node+0x10 → t1
+  (managed) → t1+0x10 → T (native); trs sweep xác nhận **parent=+0x90 trên
+  NATIVE (T)** — 266 walk `t1+0x90` (managed) → sai đối tượng.
+- `bmPY(localY)` thật: entry 0=8.57 (armature root), 91=0.60, 6=0.36,
+  43/44=∓0.08… — xương local offset nhỏ, chiều cao đầu TÍCH LUỸ qua chuỗi
+  parent (bắt buộc FK, không có entry nào là "y đầu" tuyệt đối).
+- Dict 18 node resolve ổn định (bone_Root…bone_Neck, bone_Head). Aim thật
+  đang phục vụ qua track (hSrc=track dy 1.18–1.38) — hết hằng số ngực ✓.
+
+## Build 267 — FK 6 ứng viên, đều chứng minh trước khi serve
+- **c0**: walk parent trên NATIVE `T+0x90` (đúng trường trs xác nhận).
+- **c1**: walk parent trên managed `t1+0x90` (giữ làm đối chứng).
+- **c2–c5**: chuỗi node TÊN từ dict `Player+0x16B8`:
+  bone_Root→bone_Hips→bone_Spine→bone_Neck→bone_Head;
+  Root→Bip01→…; bone_Hips→…; bone_Spine→…
+  (mỗi node đọc entry local TRS thật qua transformIndex → matrixIndices).
+- Compose: `W = feet + Σ R·p_local` (R tích luỹ quaternion), anchor = entity.
+- **Chứng minh**: ứng viên phải đồng ý ≤0.50 m với head đo được ≥2 tick rời
+  mới serve; đo đạc tươi mà compose lệch >0.85 m → hạ cấp (teleport/respawn).
+  Không ứng viên nào chứng minh → HOLD. Không bao giờ phục vụ điểm chưa chứng.
+- Probe 60 s: `bmNode <tên>:` entry + local pos + quat (BẢN ĐỒ XƯƠNG đầy đủ),
+  `bmWalkN/M:` chuỗi thực đi được, `bmPar:` con trỏ parent ở T+90 vs t1+90.
+
+## Ghi nhớ
+Đoạn aim trong log 266: hSrc=track err 0.4–11°, hằng số ngực đã biến mất,
+hold khi chain foreign (headMiss lat 30–64 m) — đúng an toàn. 267 lấp lỗ
+phủ đo (FK chứng minh) thay vì hạ chuẩn an toàn.
