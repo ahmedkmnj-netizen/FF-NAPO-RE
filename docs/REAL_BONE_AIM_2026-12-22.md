@@ -642,3 +642,36 @@ lock err 11.6→4.0→0.4→0.0°, `hH=1.28–1.36` có lean thật
 fireDiag `sfOff=-1` (static fire-state không resolve; button fb/sb/cb
 vẫn đọc được fire/ads) — để mục sau. posePos foreign=97% = chains trỏ
 vị trí cũ/khác body — ring-match + col gate đang lọc đúng.
+
+---
+
+# 260 — Log 13:49–13:50 (build 259): chẩn đoán giải quyết bí ẩn — ring-match
+# quá chặt vứt oan mọi đọc "muộn nhưng đúng"
+
+## Chẩn đoán 259 NÓI RÕ nguyên nhân
+MỌI dòng hold đều là `cacheAge=-1.00 trkAge=-1.00` → cả hai nguồn đo
+TRẮNG HOÀN TOÀN (không phải evict, không phải gate): `headTrk fresh=0%
+carried=0` trên từng mục tiêu. So sánh hai session:
+- 12:17 (đánh nhau): `+0x710>+0x104 dy=1.34 lat=0.09` → fresh=88%, aim err 0.0°.
+- 13:49 (chạy quanh): `+0x710>+0x104 dy=1.32 lat=2.28` (a_chau11 —
+  ĐẦU THẬT CỦA CHÍNH NÓ, muộn ~0.9 s) → BỊ TỪ CHỐI → fresh=0%.
+  Chuỗi khác trỏ vào ĐẦU NGƯỜI CHƠI (lat 45–88 m) hoặc cũ 10+ s.
+
+## Fix 260
+1. **Ring-match gate 0.28 → 0.45 m** (cả ffTrkLateMatch + tracker):
+   điểm được so với FEET SAMPLE NÓ THUỘC VỀ — tại đó phần dư chỉ là
+   lean (0.2–0.3) + drift mẫu (≤0.15) = 0.45. Đọc "muộn nhưng đúng"
+   của body di chuyển được CREDIT thay vì vứt. Hàng xóm (≥0.9 m khỏi
+   feet sample của ta) vẫn bị chặn; cổng #221 downstream giữ latch sạch.
+2. **Two-strike teleport: thêm điều kiện Y** khi xác nhận (bug 259:
+   2 feeder lệch Y cùng XZ bị coi là "xác nhận nhảy" → giết latch oan).
+3. **Co-located credit guard** (ffHeadObserve): entity đọc feet trùng
+   vị trí người chơi (<0.6 m) bị BỎ QUA — 13:50 credit ĐẦU CỦA CHÍNH
+   MÌNH cho Hahn9S9u8L4u 49 lần vì posExt của nó trả về vị trí local.
+
+## Hồ sơ coverage
+Game cấp chuỗi per-entity LAZY (có khi trỏ shared camera = đầu local,
+có khi cũ nhiều giây). Khi chuỗi CÓ đầu thật (kể cả muộn 1–3 s) → nay
+được credit → aim chạy. Khi chuỗi foreign/cũ >3.9 s → hold ĐÚNG (cấm
+fabricate). SMR matrix probe đọc `mat=0x0` — avenue cuối cần tra offset
+trong dump.cs ở chu kỳ sau.

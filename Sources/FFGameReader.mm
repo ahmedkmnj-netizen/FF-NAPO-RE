@@ -4994,6 +4994,7 @@ static void ffTrkAppendFeet(FFHeadTrk *s, const FFVector3 *feet,
         if ((tx * tx + tz * tz > 25.0f * 25.0f) || fabsf(ty) > 4.0f) {
             if (s->pendJumpAt > 0 && now - s->pendJumpAt < 1.0 &&
                 fabsf(feet->x - s->pendJump.x) < 3.f &&
+                fabsf(feet->y - s->pendJump.y) < 2.f &&
                 fabsf(feet->z - s->pendJump.z) < 3.f) {
                 s->offOK = 0;
                 s->lastSrc = 0;
@@ -5034,7 +5035,7 @@ static BOOL ffTrkLateMatch(FFHeadTrk *s, const float v[3],
         float d2 = rx * rx + rz * rz;
         if (d2 < bd2) { bd2 = d2; bi = idx; }
     }
-    if (bi < 0 || bd2 > 0.28f * 0.28f) return NO;
+    if (bi < 0 || bd2 > 0.45f * 0.45f) return NO;
     float rdy = v[1] - s->feet[bi].y;
     float rlag = (float)(now - s->at[bi]);
     if (!(rdy > 0.30f && rdy < 2.25f)) return NO;
@@ -5112,7 +5113,17 @@ static BOOL ffTrkLateMatch(FFHeadTrk *s, const float v[3],
         // beside the body, which is the other half of "the point is not
         // on the real head". A head node is on its own column: every
         // verified hit in the device logs is dx 0.00–0.09, dz 0.00–0.02.
-        if (bestD2 > 0.28f * 0.28f) continue;
+        // #260 — 0.28 was TOO tight and threw away every "late but
+        // correct" read of a MOVING body: the 13:49 log had
+        // `+0x710>+0x104 dy=1.32 lat=2.28` for a_chau11 (its own head,
+        // ~0.9 s late) and `fresh=0% carried=0` on every target while
+        // the 12:17 session (fresh chains, lat 0.09) ran at fresh=88%.
+        // The match is against the feet sample the head BELONGS to —
+        // there the residual is just the lean (0.2–0.3 m) plus sample
+        // drift (≤0.15 m at 60 Hz) = 0.45 m. Neighbours beside the body
+        // sit ≥ 0.9 m from OUR feet samples and still fail; the #221
+        // phantom gate downstream keeps the latch clean.
+        if (bestD2 > 0.45f * 0.45f) continue;
         float dy = v[1] - s->feet[bestIdx].y;
         if (!isfinite(dy) || dy < 0.30f || dy > 2.25f) continue;
         float lag = (float)(now - s->at[bestIdx]);
@@ -5201,6 +5212,16 @@ static BOOL ffTrkLateMatch(FFHeadTrk *s, const float v[3],
     if (!ent || ent < 0x100000000ULL || ent > 0x800000000ULL) return;
     if (!isfinite(h.x) || !isfinite(h.y) || !isfinite(h.z)) return;
     if (!isfinite(f.x) || !isfinite(f.y) || !isfinite(f.z)) return;
+    // #260 — CO-LOCATED CREDIT GUARD. A freshly spawned entity whose
+    // posExt still reads the LOCAL player's position made the 13:50 log
+    // credit OUR OWN head to Hahn9S9u8L4u 49 times (its "feet" were our
+    // feet, so the local head sat perfectly on its column and dy=0.94
+    // passed the band). A real body never stands inside 0.6 m of ours —
+    // skip the observe entirely.
+    if (ent != _localPlayer &&
+        fabsf(f.x - _localPos[0]) < 0.6f && fabsf(f.z - _localPos[2]) < 0.6f &&
+        fabsf(f.y - _localPos[1]) < 1.5f)
+        return;
     float dx = h.x - f.x, dy = h.y - f.y, dz = h.z - f.z;
     if (!(dy > 0.30f && dy < 2.25f)) return;        // latch band
     if (dx * dx + dz * dz > 0.50f * 0.50f) return;  // on the body's column
