@@ -675,3 +675,41 @@ có khi cũ nhiều giây). Khi chuỗi CÓ đầu thật (kể cả muộn 1–
 được credit → aim chạy. Khi chuỗi foreign/cũ >3.9 s → hold ĐÚNG (cấm
 fabricate). SMR matrix probe đọc `mat=0x0` — avenue cuối cần tra offset
 trong dump.cs ở chu kỳ sau.
+
+---
+
+# 261 — Offset intel từ user: đường đọc MA TRẬN XƯƠNG CỦA GAME
+
+User cung cấp config offset của tool ngoài — MỌI mục đối chiếu khớp với
+offset ta đã tự chứng minh trên device (0x1C94 aim quat, 0x510 nick,
+0xD8 local, 0x148 dict, 0x18/0x20/0x10 dict walk, 0x10 node hops) →
+nguồn đáng tin. Nội dung MỚI:
+
+1. **Node xương trực tiếp trên Player**: headNode 0x720, hip 0x728,
+   shoulders 0x730/0x738, ankles 0x758/0x760, toes 0x768/0x770,
+   hands 0x798/0x7A0, elbows 0x7A8/0x7B0.
+2. **Layout transform-matrix**: node+0x10 (bodyPartTransNode) →
+   transform; transform+0x38 transformMatrix, +0x40 transformIndex;
+   matrixList +0x18, matrixIndices +0x20 — đúng layout posExt đã xác
+   minh sống (`nat+0x38/+0x40 OK`).
+3. Phụ trợ: knocked 0x13C8, playerSpeed 0x5D8, visibleObj 0xB78 +
+   isVisible flags, viewMatrix 0x80/projMatrix 0xC0 trên camera.
+
+## Build 261 — `ffBoneMatHeadFor` (đường đọc đầu thật qua ma trận xương)
+- Ứng viên CẤU TRÚC (không quét window): r0 = T+0x38 inline (layout
+  posExt); r1 = matrixList[idx*64] Matrix4x4 translation (floats 12–14);
+  r2 = matrixList[idx*12] Vector3; r3/r4 = con trỏ @T+0x38 → M44/V3;
+  r5 = managed+0x38.
+- **Xác minh trước khi phục vụ** (giống #257): ứng viên phải di chuyển
+  cùng feet ≥3 tick VÀ (đồng ý ≤0.35 m với head đo được ≥1 lần, HOẶC
+  dy ≥0.95 khi không có gì đo) → CONFIRMED → serve qua cổng chuẩn.
+- Probe `boneMatProbe:` mỗi 60 s KHÔNG BAO GIỜ câm (in node/T + từng
+  recipe + dy) — log sau tự nói recipe nào sống.
+- Gọi TRƯỚC dance capsule trong ffRealBoneFor (src=boneMatrix) —
+  đây là xương SỌ thật của game, ưu tiên cao nhất.
+
+## Ghi nhớ
+Two-strike teleport đã thêm điều kiện Y (build 260). Nếu boneMat
+CONFIRMED → aim đi theo đúng lỗ sọ do game tự tính mỗi frame — mục
+tiêu "aim đầu thật vị trí thật" hoàn tất. Nếu exhausted → giữ record
+chains như hiện tại.

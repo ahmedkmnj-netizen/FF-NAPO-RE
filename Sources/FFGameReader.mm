@@ -5606,6 +5606,233 @@ static void ffDanceScanWin(const uint8_t *buf, int len,
 }
 
 // ============================================================================
+// #261 — THE HEAD-BONE MATRIX READ (user-verified transform offsets,
+// 2026-12-22 — see FFOffsets.h #261 block). The external config
+// confirms the exact layout every working tool uses:
+//   Player+0x720 headNode -> ITransformNode
+//   node+0x10 (bodyPartTransNode/transformInner) -> transform
+//   transform+0x38 transformMatrix | +0x40 transformIndex
+//   transform+0x18 matrixList      | +0x20 matrixIndices
+// Structured candidates only — no window scanning. Each candidate must
+// PROVE itself exactly like the #257 dance path (moves with the feet
+// across >= 3 ticks AND (agrees <= 0.35 m with a measured head >= once,
+// or dy >= 0.95 with nothing measured)) before it serves. This is the
+// game's own bone matrix for bone_Head — the "toạ độ đầu thật" the
+// 13:49 session showed the record chains alone cannot cover.
+// ============================================================================
+typedef struct {
+    int      recipe;        // 0..5 — which structured read produced it
+    FFVector3 last;
+    FFVector3 lastFeet;
+    int      agree, measAgree;
+    CFAbsoluteTime at;
+} FFBoneMatCand;
+static FFBoneMatCand sBm[8];
+static int sBmN = 0;
+static int sBmRecipe = -1;
+static CFAbsoluteTime sBmDumpAt = 0, sBmSweepAt = 0, sBmLogAt = 0;
+static int sBmSweepTry = 0;
+
+static uint64_t ffBoneMatT(FFMemory *mem, uint64_t ent, uint64_t nodeOff,
+                           uint64_t *outNode, uint64_t *outManaged) {
+    uint64_t node = 0, t1 = 0, t2 = 0;
+    if (outNode) *outNode = 0;
+    if (outManaged) *outManaged = 0;
+    if (![mem read:ent + nodeOff to:&node size:8]) return 0;
+    if (node < 0x100000000ULL || node > 0x800000000ULL) return 0;
+    if (outNode) *outNode = node;
+    if ([mem read:node + OFF_NODE_TRANSFORM to:&t1 size:8] &&
+        t1 > 0x100000000ULL && t1 < 0x800000000ULL) {
+        if (outManaged) *outManaged = t1;
+        if ([mem read:t1 + OFF_MANAGED_CACHED_PTR to:&t2 size:8] &&
+            t2 > 0x100000000ULL && t2 < 0x800000000ULL)
+            return t2;
+        return t1;              // node+0x10 may already be the native
+    }
+    return 0;
+}
+
+// One structured read of a transform's world triple. 0: T+0x38 inline
+// (the posExt layout); 1: matrixList[idx*64] Matrix4x4 translation
+// (floats 12..14 = m03,m13,m23); 2: matrixList[idx*12] Vector3;
+// 3: ptr@T+0x38 -> Matrix4x4; 4: ptr@T+0x38 -> Vector3.
+static int ffBoneMatRead(FFMemory *mem, uint64_t base, int recipe,
+                         FFVector3 *out) {
+    float w[3] = {0.f, 0.f, 0.f};
+    if (!base) return 0;
+    if (recipe == 0 || recipe == 5) {
+        if (![mem read:base + OFF_XFORM_MATRIX to:w size:12]) return 0;
+    } else if (recipe == 1 || recipe == 2) {
+        uint64_t list = 0, idx = 0;
+        if (![mem read:base + OFF_XFORM_MATRIX_LIST to:&list size:8]) return 0;
+        if (![mem read:base + OFF_XFORM_INDEX to:&idx size:8]) return 0;
+        if (list < 0x100000000ULL || list > 0x800000000ULL) return 0;
+        if (idx > 16384ULL) return 0;
+        if (recipe == 1) {
+            float m[16];
+            if (![mem read:list + idx * 64ULL to:m size:64]) return 0;
+            w[0] = m[12]; w[1] = m[13]; w[2] = m[14];
+        } else {
+            if (![mem read:list + idx * 12ULL to:w size:12]) return 0;
+        }
+    } else {
+        uint64_t p = 0;
+        if (![mem read:base + OFF_XFORM_MATRIX to:&p size:8]) return 0;
+        if (p < 0x100000000ULL || p > 0x800000000ULL) return 0;
+        if (recipe == 3) {
+            float m[16];
+            if (![mem read:p to:m size:64]) return 0;
+            w[0] = m[12]; w[1] = m[13]; w[2] = m[14];
+        } else {
+            if (![mem read:p to:w size:12]) return 0;
+        }
+    }
+    if (!isfinite(w[0]) || !isfinite(w[1]) || !isfinite(w[2])) return 0;
+    if (fabsf(w[0]) < 0.01f && fabsf(w[1]) < 0.01f && fabsf(w[2]) < 0.01f) return 0;
+    if (fabsf(w[0]) > 2000.f || fabsf(w[2]) > 2000.f) return 0;
+    if (w[1] < -100.f || w[1] > 2000.f) return 0;
+    *out = (FFVector3){ w[0], w[1], w[2] };
+    return 1;
+}
+
+- (BOOL)ffBoneMatHeadFor:(uint64_t)ent feet:(FFVector3)feet out:(FFVector3 *)out {
+    if (!ent || !out) return NO;
+    FFMemory *mem = [FFMemory shared];
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+
+    uint64_t node = 0, t1 = 0;
+    uint64_t T = ffBoneMatT(mem, ent, OFF_PLAYER_HEAD_NODE, &node, &t1);
+
+    // ---- 60 s structured probe — NEVER silent --------------------
+    if (now - sBmDumpAt > 60.0) {
+        sBmDumpAt = now;
+        NSMutableString *ms = [NSMutableString stringWithFormat:
+            @"boneMatProbe: e=0x%llX node=0x%llX t1=0x%llX T=0x%llX",
+            (unsigned long long)ent, (unsigned long long)node,
+            (unsigned long long)t1, (unsigned long long)T];
+        if (T || t1) {
+            for (int r = 0; r < 6; r++) {
+                uint64_t base = (r == 5) ? t1 : T;
+                FFVector3 w;
+                if (base && ffBoneMatRead(mem, base, (r == 5) ? 0 : r, &w)) {
+                    [ms appendFormat:@" | r%d=(%.2f,%.2f,%.2f) dy=%.2f",
+                     r, (double)w.x, (double)w.y, (double)w.z,
+                     (double)(w.y - feet.y)];
+                } else {
+                    [ms appendFormat:@" | r%d=-", r];
+                }
+            }
+        }
+        [ms appendFormat:@" cand=%d conf=%d", sBmN, sBmRecipe >= 0 ? 1 : 0];
+        void (^hd)(NSString *) = self.logHandler;
+        if (hd) hd(ms);
+    }
+
+    if (!T && !t1) return NO;
+
+    // ---- CONFIRMED: straight read + the standard gates -----------
+    if (sBmRecipe >= 0) {
+        uint64_t base = (sBmRecipe == 5) ? t1 : T;
+        int rr = (sBmRecipe == 5) ? 0 : sBmRecipe;
+        FFVector3 w;
+        if (!ffBoneMatRead(mem, base, rr, &w)) return NO;
+        float dy = w.y - feet.y;
+        float dx = w.x - feet.x, dz = w.z - feet.z;
+        float lat = sqrtf(dx * dx + dz * dz);
+        if (dy < 0.28f || dy > 2.35f || lat > 0.75f) return NO;
+        *out = w;
+        if (now - sBmLogAt > 8.0) {
+            sBmLogAt = now;
+            void (^hd)(NSString *) = self.logHandler;
+            if (hd) hd([NSString stringWithFormat:
+                @"boneMat: e=0x%llX head=(%.2f,%.2f,%.2f) dy=%.2f lat=%.2f "
+                @"recipe=%d CONFIRMED",
+                (unsigned long long)ent, (double)w.x, (double)w.y, (double)w.z,
+                (double)dy, (double)lat, sBmRecipe]);
+        }
+        return YES;
+    }
+
+    // ---- PROBE / VALIDATE ---------------------------------------
+    if (sBmN == 0) {
+        if (sBmSweepTry >= 6) return NO;
+        if (now - sBmSweepAt < 0.25) return NO;
+        sBmSweepAt = now; sBmSweepTry++;
+        for (int r = 0; r < 6 && sBmN < 8; r++) {
+            uint64_t base = (r == 5) ? t1 : T;
+            FFVector3 w;
+            if (!base || !ffBoneMatRead(mem, base, (r == 5) ? 0 : r, &w)) continue;
+            float dy = w.y - feet.y;
+            float dx = w.x - feet.x, dz = w.z - feet.z;
+            if (dy < 0.35f || dy > 2.35f) continue;
+            if (dx * dx + dz * dz > 0.50f * 0.50f) continue;
+            FFBoneMatCand *cc = &sBm[sBmN++];
+            memset(cc, 0, sizeof(*cc));
+            cc->recipe = r; cc->last = w; cc->lastFeet = feet; cc->at = now;
+        }
+        void (^hd)(NSString *) = self.logHandler;
+        if (sBmN) {
+            if (hd) hd([NSString stringWithFormat:
+                @"boneMat: %d candidate recipe(s) in band (sweep %d) — "
+                @"validating against feet + measured head", sBmN, sBmSweepTry]);
+        } else if (sBmSweepTry >= 6) {
+            if (hd) hd(@"boneMat: sweep EXHAUSTED — no recipe carries a "
+                       @"feet-anchored world head triple; record chains stay "
+                       @"the head source");
+        }
+        return NO;
+    }
+
+    // ---- VALIDATE the candidates --------------------------------
+    int okIdx = -1;
+    FFVector3 mh = {0.f, 0.f, 0.f};
+    [self ffLastHeadFor:ent head:&mh ageS:NULL];
+    int haveM = (fabsf(mh.x) + fabsf(mh.y) + fabsf(mh.z)) > 0.01f;
+    for (int i = 0; i < sBmN; i++) {
+        FFBoneMatCand *cc = &sBm[i];
+        uint64_t base = (cc->recipe == 5) ? t1 : T;
+        FFVector3 w;
+        if (!base || !ffBoneMatRead(mem, base, (cc->recipe == 5) ? 0 : cc->recipe, &w))
+            continue;
+        float dfeet = sqrtf((w.x - cc->lastFeet.x) * (w.x - cc->lastFeet.x) +
+                            (w.z - cc->lastFeet.z) * (w.z - cc->lastFeet.z));
+        if (dfeet > 0.012f) {
+            cc->agree++;
+            cc->lastFeet = feet;
+            if (haveM) {
+                float g = sqrtf((w.x - mh.x) * (w.x - mh.x) +
+                                (w.y - mh.y) * (w.y - mh.y) +
+                                (w.z - mh.z) * (w.z - mh.z));
+                if (g < 0.35f) cc->measAgree++;
+            }
+        }
+        cc->last = w; cc->at = now;
+        float dy = w.y - feet.y;
+        float dx = w.x - feet.x, dz = w.z - feet.z;
+        float lat = sqrtf(dx * dx + dz * dz);
+        if (dy < 0.35f || dy > 2.35f || lat > 0.50f) continue;
+        if (cc->agree < 3) continue;
+        if (cc->measAgree < 1 && dy < 0.95f) continue;
+        if (okIdx < 0 || cc->last.y > sBm[okIdx].last.y) okIdx = i;
+    }
+    if (okIdx >= 0) {
+        FFBoneMatCand *cc = &sBm[okIdx];
+        sBmRecipe = cc->recipe;
+        *out = cc->last;
+        void (^hd)(NSString *) = self.logHandler;
+        if (hd) hd([NSString stringWithFormat:
+            @"boneMat: CONFIRMED e=0x%llX head=(%.2f,%.2f,%.2f) dy=%.2f "
+            @"recipe=%d agree=%d measAgree=%d — the game's own head-bone "
+            @"matrix now serves the aim",
+            (unsigned long long)ent, (double)cc->last.x, (double)cc->last.y,
+            (double)cc->last.z, (double)(cc->last.y - feet.y),
+            cc->recipe, cc->agree, cc->measAgree]);
+        return YES;
+    }
+    return NO;
+}
+
+// ============================================================================
 // ffDanceHeadFor: — the animated head capsule's world triple. Until the
 // recipe proves itself this runs the candidate sweep + validation; once
 // confirmed it is a straight read through the latched recipe.
@@ -6689,6 +6916,46 @@ static FFLadderCd *ffLadderCdFor(uint64_t ent) {
     // arena trio: device-proven the TransformAccess tree resolves to
     // the avatar ROOT for every bone (#166-#173 entry 0 collapse — the
     // 06:17 log REJECTs dy=0.00 distinct=0 on every body).
+    // #261 — THE HEAD-BONE MATRIX FIRST (see ffBoneMatHeadFor): the
+    // game's own matrix entry for bone_Head via the user-verified
+    // transform offsets. Structured reads, proven-valid serve; if it
+    // cannot prove itself the dance capsule below runs unchanged.
+    {
+        FFVector3 fev = { feet[0], feet[1], feet[2] };
+        FFVector3 bh;
+        if ([self ffBoneMatHeadFor:p.address feet:fev out:&bh]) {
+            float bdy = bh.y - fev.y;
+            float bdx = bh.x - fev.x, bdz = bh.z - fev.z;
+            if (bdy > 0.28f && bdy < 2.35f &&
+                sqrtf(bdx * bdx + bdz * bdz) <= 0.75f) {
+                if (h) *h = bh;
+                if (c) {
+                    float cdy = bdy * 0.72f;
+                    if (cdy > 0.15f && cdy < 2.0f) {
+                        c->x = fev.x + bdx * 0.72f;
+                        c->y = fev.y + cdy;
+                        c->z = fev.z + bdz * 0.72f;
+                    }
+                }
+                static CFAbsoluteTime sBmhAt = 0;
+                static uint64_t sBmhEnt = 0;
+                CFAbsoluteTime tBmh = CFAbsoluteTimeGetCurrent();
+                if (sBmhEnt != p.address ? (tBmh - sBmhAt > 3.0)
+                                         : (tBmh - sBmhAt > 10.0)) {
+                    sBmhEnt = p.address; sBmhAt = tBmh;
+                    [self log:[NSString stringWithFormat:
+                        @"boneHead: %@ e=0x%llX head=(%.2f,%.2f,%.2f) "
+                        @"dy=%.2f lat=%.2f src=boneMatrix (headNode matrix)",
+                        p.name.length ? p.name : @"?",
+                        (unsigned long long)p.address,
+                        (double)bh.x, (double)bh.y, (double)bh.z,
+                        (double)bdy,
+                        (double)sqrtf(bdx * bdx + bdz * bdz)]];
+                }
+                return YES;
+            }
+        }
+    }
     {
         FFVector3 fev = { feet[0], feet[1], feet[2] };
         FFVector3 dh;

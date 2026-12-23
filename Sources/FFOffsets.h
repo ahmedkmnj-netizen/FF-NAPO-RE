@@ -393,6 +393,30 @@
 #define OFF_JNH_V4                     0x74    // IDLCMKAOCBK
 #define OFF_PLAYER_COLLIDER_C          0xBC8   // JNHPMNJDKEN GFNAKGHOBJL (third wrapper)
 #define OFF_PLAYER_COLLIDER_D          0xF20   // JNHPMNJDKEN BDIDJEBPDHD (fourth wrapper)
+// ===================================================================
+// #261 — VERIFIED TRANSFORM/BONE OFFSETS (user-supplied external
+// config, 2026-12-22). Every entry cross-checks against offsets this
+// project proved ON DEVICE independently: 0x1C94 aim quat, 0x510 nick,
+// 0xD8 local player, 0x148 player dict, 0x18/0x20/0x10 dict walk,
+// 0x10 node hops. The body-part NODE pointers + the transform-matrix
+// layout are the game's own bone-matrix read path.
+// ===================================================================
+#define OFF_PLAYER_HEAD_NODE           0x720   // headNode (GetHeadTF alias)
+#define OFF_PLAYER_HIP_NODE            0x728   // hipNode
+#define OFF_PLAYER_LSHOULDER_NODE      0x730   // leftShoulderNode
+#define OFF_PLAYER_RSHOULDER_NODE      0x738   // rightShoulderNode
+#define OFF_PLAYER_LANKLE_NODE         0x758   // leftAnkleNode
+#define OFF_PLAYER_RANKLE_NODE         0x760   // rightAnkleNode
+#define OFF_PLAYER_LTOE_NODE           0x768   // leftToeNode
+#define OFF_PLAYER_RTOE_NODE           0x770   // rightToeNode
+#define OFF_PLAYER_RHAND_NODE          0x798   // rightHandNode
+#define OFF_PLAYER_LHAND_NODE          0x7A0   // leftHandNode
+#define OFF_PLAYER_RELBOW_NODE         0x7A8   // rightElbowNode
+#define OFF_PLAYER_LELBOW_NODE         0x7B0   // leftElbowNode
+#define OFF_XFORM_MATRIX               0x38    // native transform: cached world pos / matrix
+#define OFF_XFORM_INDEX                0x40    // transformIndex into the matrix buffer
+#define OFF_XFORM_MATRIX_LIST          0x18    // matrixList (shared buffer base)
+#define OFF_XFORM_MATRIX_INDICES       0x20    // matrixIndices
 #define EAIMASSIST_ALL_ON               0
 #define EAIMASSIST_OFF_ON_SIGHTING      1
 #define EAIMASSIST_ALL_OFF              2
