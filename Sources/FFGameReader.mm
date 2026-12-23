@@ -5606,23 +5606,26 @@ static void ffDanceScanWin(const uint8_t *buf, int len,
 }
 
 // ============================================================================
-// #261/#262 — THE HEAD-BONE MATRIX READ (user-verified transform
-// offsets, 2026-12-22 — FFOffsets.h #261 block). Chain: Player+0x720
-// headNode -> node+0x10 managed -> +0x10 native T. Layout under test:
-//   transform+0x38 transformMatrix  +0x40 transformIndex (u32!)
-//   transform+0x18 matrixList       +0x20 matrixIndices
-// #262: the 261 probe printed "-" because it sanity-filtered before
-// logging. Now every 60 s it dumps the RAW values at these offsets
-// for BOTH the native and managed transform — the next log shows
-// exactly where the head triple lives (row m[12..14], col m[3,7,11],
-// list[idx*12], or a pointer). Candidates still PROVE themselves
-// (move with feet >= 3 ticks AND (agree <= 0.35 m with a measured
-// head >= once, or dy >= 0.95)) before serving — no fabrication.
+// #261-#263 — THE HEAD-BONE MATRIX READ (user-verified transform
+// offsets). 262 RAW probe VERDICT (15:06:44 log):
+//   T+0x38 = POINTER (prints as 3.05e21 + 0.00 — the two 32-bit halves
+//   of e.g. 0x163256810), T+0x40 = transformIndex 42 (bone slot!),
+//   T+0x18/0x20 = small non-pointers. The struct behind T+0x38 holds
+//   POINTERS (its qword 0 is pointer-shaped) — not a flat matrix.
+// The game's read is therefore: slot = listBase + transformIndex *
+// stride. #263 sweeps the STRUCTURED combos: list source
+// (+0x18/+0x20/+0x38/+0x38 double-deref) x base (T managed t1 node)
+// x entry (M44 row m[12..14], M44 col m[3,7,11], V3 stride 12/16/48,
+// V3 @idx*64+48). Same prove-before-serve (moves with feet >= 3 ticks
+// AND (agrees <= 0.35 m with a measured head >= once, or dy >= 0.95)).
+// The probe dumps raw QWORDS +0x10..0x60 of node/t1/T AND the struct
+// behind T+0x38, plus live samples at list+idx*stride — never silent,
+// never filtered. NO fabricated coordinates, ever.
 // ============================================================================
 typedef struct {
-    int      baseSel;       // 0 = native T, 1 = managed t1
-    int      lay;           // 0 inline@0x38 1 list*M44 row 2 list*V3
-                            // 3 ptr*M44 row 4 ptr*V3 5 list*M44 col 6 ptr*M44 col
+    int      baseSel;       // 0 = native T, 1 = managed t1, 2 = node
+    int      listOff;       // 0x18, 0x20, 0x38, or 0x3838 (double deref)
+    int      entry;         // 0 M44row 1 M44col 2 V3*12 3 V3*16 4 V3*@64+48 5 V3*48
     FFVector3 last;
     FFVector3 lastFeet;
     int      agree, measAgree;
@@ -5630,7 +5633,7 @@ typedef struct {
 } FFBoneMatCand;
 static FFBoneMatCand sBm[8];
 static int sBmN = 0;
-static int sBmRecipe = -1;      // baseSel * 7 + lay
+static int sBmConfB = -1, sBmConfListOff = 0, sBmConfE = 0;
 static CFAbsoluteTime sBmDumpAt = 0, sBmSweepAt = 0, sBmLogAt = 0;
 static int sBmSweepTry = 0;
 
@@ -5648,46 +5651,54 @@ static uint64_t ffBoneMatT(FFMemory *mem, uint64_t ent, uint64_t nodeOff,
         if ([mem read:t1 + OFF_MANAGED_CACHED_PTR to:&t2 size:8] &&
             t2 > 0x100000000ULL && t2 < 0x800000000ULL)
             return t2;
-        return t1;              // node+0x10 may already be the native
+        return t1;
     }
     return 0;
 }
 
-// One structured read. lay: 0 inline@+0x38; 1 matrixList[u32 idx*64]
-// M4x4 translation ROW m[12..14]; 2 matrixList[idx*12] V3; 3 ptr@+0x38
-// -> M4x4 row; 4 ptr@+0x38 -> V3; 5/6 = M4x4 translation COL m[3,7,11].
-static int ffBoneMatLayout(FFMemory *mem, uint64_t base, int lay, FFVector3 *out) {
-    float w[3] = {0.f, 0.f, 0.f};
+// One structured read: slot = listBase + idx * stride, then the triple.
+static int ffBoneMatTry(FFMemory *mem, uint64_t base, int listOff, int entry,
+                        FFVector3 *out) {
     if (!base) return 0;
-    if (lay == 0) {
-        if (![mem read:base + OFF_XFORM_MATRIX to:w size:12]) return 0;
-    } else if (lay == 1 || lay == 2 || lay == 5) {
-        uint64_t list = 0;
-        uint32_t idx = 0;
-        if (![mem read:base + OFF_XFORM_MATRIX_LIST to:&list size:8]) return 0;
-        if (![mem read:base + OFF_XFORM_INDEX to:&idx size:4]) return 0;
-        if (list < 0x100000000ULL || list > 0x800000000ULL) return 0;
-        if (idx > 16384u) return 0;
-        if (lay == 2) {
-            if (![mem read:list + (uint64_t)idx * 12ULL to:w size:12]) return 0;
-        } else {
-            float m[16];
-            if (![mem read:list + (uint64_t)idx * 64ULL to:m size:64]) return 0;
-            if (lay == 1) { w[0] = m[12]; w[1] = m[13]; w[2] = m[14]; }
-            else          { w[0] = m[3];  w[1] = m[7];  w[2] = m[11]; }
-        }
-    } else {
+    uint64_t list = 0;
+    uint32_t idx = 0;
+    if (listOff == 0x3838) {
         uint64_t p = 0;
         if (![mem read:base + OFF_XFORM_MATRIX to:&p size:8]) return 0;
         if (p < 0x100000000ULL || p > 0x800000000ULL) return 0;
-        if (lay == 4) {
-            if (![mem read:p to:w size:12]) return 0;
-        } else {
+        if (![mem read:p to:&list size:8]) return 0;
+    } else {
+        if (![mem read:base + (uint64_t)listOff to:&list size:8]) return 0;
+    }
+    if (![mem read:base + OFF_XFORM_INDEX to:&idx size:4]) return 0;
+    if (list < 0x100000000ULL || list > 0x800000000ULL) return 0;
+    if (idx > 4096u) return 0;
+    float w[3] = {0.f, 0.f, 0.f};
+    switch (entry) {
+        case 0: {
             float m[16];
-            if (![mem read:p to:m size:64]) return 0;
-            if (lay == 3) { w[0] = m[12]; w[1] = m[13]; w[2] = m[14]; }
-            else          { w[0] = m[3];  w[1] = m[7];  w[2] = m[11]; }
+            if (![mem read:list + (uint64_t)idx * 64ULL to:m size:64]) return 0;
+            w[0] = m[12]; w[1] = m[13]; w[2] = m[14];
+            break;
         }
+        case 1: {
+            float m[16];
+            if (![mem read:list + (uint64_t)idx * 64ULL to:m size:64]) return 0;
+            w[0] = m[3]; w[1] = m[7]; w[2] = m[11];
+            break;
+        }
+        case 2:
+            if (![mem read:list + (uint64_t)idx * 12ULL to:w size:12]) return 0;
+            break;
+        case 3:
+            if (![mem read:list + (uint64_t)idx * 16ULL to:w size:12]) return 0;
+            break;
+        case 4:
+            if (![mem read:list + (uint64_t)idx * 64ULL + 48ULL to:w size:12]) return 0;
+            break;
+        default:
+            if (![mem read:list + (uint64_t)idx * 48ULL to:w size:12]) return 0;
+            break;
     }
     if (!isfinite(w[0]) || !isfinite(w[1]) || !isfinite(w[2])) return 0;
     if (fabsf(w[0]) < 0.01f && fabsf(w[1]) < 0.01f && fabsf(w[2]) < 0.01f) return 0;
@@ -5697,42 +5708,42 @@ static int ffBoneMatLayout(FFMemory *mem, uint64_t base, int lay, FFVector3 *out
     return 1;
 }
 
-// RAW dump — NEVER filters. Shows exactly what lives at the offsets.
-static NSString *ffBoneMatRaw(FFMemory *mem, uint64_t base) {
+// RAW qword dump — never filtered.
+static NSString *ffBoneMatQ(FFMemory *mem, uint64_t base) {
     if (!base) return @"-";
-    float f[6] = {0};
-    uint64_t list = 0, inds = 0;
-    uint32_t idx = 0;
-    [mem read:base + OFF_XFORM_MATRIX to:f size:24];
-    [mem read:base + OFF_XFORM_INDEX to:&idx size:4];
-    [mem read:base + OFF_XFORM_MATRIX_LIST to:&list size:8];
-    [mem read:base + OFF_XFORM_MATRIX_INDICES to:&inds size:8];
-    NSMutableString *s = [NSMutableString stringWithFormat:
-        @"+38=(%.2f,%.2f,%.2f|%.2f,%.2f,%.2f) +40idx=%u list=0x%llX +20=0x%llX",
-        (double)f[0], (double)f[1], (double)f[2],
-        (double)f[3], (double)f[4], (double)f[5],
-        (unsigned)idx, (unsigned long long)list, (unsigned long long)inds];
-    if (list > 0x100000000ULL && list < 0x800000000ULL && idx < 16384u) {
-        float e[16], v[3];
-        if ([mem read:list + (uint64_t)idx * 64ULL to:e size:64])
-            [s appendFormat:@" | M44r=(%.2f,%.2f,%.2f) M44c=(%.2f,%.2f,%.2f)",
-             (double)e[12], (double)e[13], (double)e[14],
-             (double)e[3], (double)e[7], (double)e[11]];
-        if ([mem read:list + (uint64_t)idx * 12ULL to:v size:12])
-            [s appendFormat:@" | v12=(%.2f,%.2f,%.2f)",
-             (double)v[0], (double)v[1], (double)v[2]];
-    }
-    uint64_t p = 0;
-    if ([mem read:base + OFF_XFORM_MATRIX to:&p size:8] &&
-        p > 0x100000000ULL && p < 0x800000000ULL && p != list) {
-        float e[16];
-        if ([mem read:p to:e size:64])
-            [s appendFormat:@" | ptr=0x%llX r=(%.2f,%.2f,%.2f) c=(%.2f,%.2f,%.2f)",
-             (unsigned long long)p,
-             (double)e[12], (double)e[13], (double)e[14],
-             (double)e[3], (double)e[7], (double)e[11]];
+    NSMutableString *s = [NSMutableString new];
+    for (int off = 0x10; off <= 0x60; off += 8) {
+        uint64_t q = 0;
+        [mem read:base + (uint64_t)off to:&q size:8];
+        [s appendFormat:@" %X=0x%llX", off, (unsigned long long)q];
     }
     return s;
+}
+
+static NSString *ffBoneMatSamp(FFMemory *mem, uint64_t base) {
+    if (!base) return @"-";
+    uint64_t list = 0, p = 0;
+    uint32_t idx = 0;
+    [mem read:base + OFF_XFORM_MATRIX to:&p size:8];
+    [mem read:base + OFF_XFORM_INDEX to:&idx size:4];
+    list = p;
+    if (list < 0x100000000ULL || list > 0x800000000ULL || idx > 4096u)
+        return [NSString stringWithFormat:@"idx=%u ptr=0x%llX (no list)",
+                (unsigned)idx, (unsigned long long)p];
+    float a[3] = {0}, b[3] = {0}, c[3] = {0}, d[3] = {0};
+    uint64_t s64 = list + (uint64_t)idx * 64ULL;
+    [mem read:s64 + 48ULL to:a size:12];
+    [mem read:s64 + 12ULL to:b size:12];
+    [mem read:list + (uint64_t)idx * 12ULL to:c size:12];
+    [mem read:list + (uint64_t)idx * 16ULL to:d size:12];
+    return [NSString stringWithFormat:
+        @"idx=%u list=0x%llX s64+48=(%.1f,%.1f,%.1f) s64+12=(%.1f,%.1f,%.1f) "
+        @"s12=(%.1f,%.1f,%.1f) s16=(%.1f,%.1f,%.1f)",
+        (unsigned)idx, (unsigned long long)list,
+        (double)a[0], (double)a[1], (double)a[2],
+        (double)b[0], (double)b[1], (double)b[2],
+        (double)c[0], (double)c[1], (double)c[2],
+        (double)d[0], (double)d[1], (double)d[2]];
 }
 
 - (BOOL)ffBoneMatHeadFor:(uint64_t)ent feet:(FFVector3)feet out:(FFVector3 *)out {
@@ -5750,9 +5761,17 @@ static NSString *ffBoneMatRaw(FFMemory *mem, uint64_t base) {
             @"boneMatProbe: e=0x%llX node=0x%llX t1=0x%llX T=0x%llX",
             (unsigned long long)ent, (unsigned long long)node,
             (unsigned long long)t1, (unsigned long long)T];
-        [ms appendFormat:@" | T: %@", ffBoneMatRaw(mem, T)];
-        [ms appendFormat:@" | t1: %@", ffBoneMatRaw(mem, t1)];
-        [ms appendFormat:@" cand=%d conf=%d", sBmN, sBmRecipe >= 0 ? 1 : 0];
+        [ms appendFormat:@" | node:%@", ffBoneMatQ(mem, node)];
+        [ms appendFormat:@" | t1:%@", ffBoneMatQ(mem, t1)];
+        [ms appendFormat:@" | T:%@", ffBoneMatQ(mem, T)];
+        uint64_t s38 = 0;
+        if ([mem read:T + OFF_XFORM_MATRIX to:&s38 size:8] &&
+            s38 > 0x100000000ULL && s38 < 0x800000000ULL) {
+            [ms appendFormat:@" | S=*(T+38) 0x%llX:%@",
+             (unsigned long long)s38, ffBoneMatQ(mem, s38)];
+        }
+        [ms appendFormat:@" | T samp: %@", ffBoneMatSamp(mem, T)];
+        [ms appendFormat:@" cand=%d conf=%d", sBmN, sBmConfB >= 0 ? 1 : 0];
         void (^hd)(NSString *) = self.logHandler;
         if (hd) hd(ms);
     }
@@ -5760,11 +5779,10 @@ static NSString *ffBoneMatRaw(FFMemory *mem, uint64_t base) {
     if (!T && !t1) return NO;
 
     // ---- CONFIRMED: straight read + the standard gates -----------
-    if (sBmRecipe >= 0) {
-        uint64_t base = (sBmRecipe / 7) ? t1 : T;
-        int lay = sBmRecipe % 7;
+    if (sBmConfB >= 0) {
+        uint64_t base = (sBmConfB == 0) ? T : (sBmConfB == 1 ? t1 : node);
         FFVector3 w;
-        if (!ffBoneMatLayout(mem, base, lay, &w)) return NO;
+        if (!ffBoneMatTry(mem, base, sBmConfListOff, sBmConfE, &w)) return NO;
         float dy = w.y - feet.y;
         float dx = w.x - feet.x, dz = w.z - feet.z;
         float lat = sqrtf(dx * dx + dz * dz);
@@ -5775,10 +5793,9 @@ static NSString *ffBoneMatRaw(FFMemory *mem, uint64_t base) {
             void (^hd)(NSString *) = self.logHandler;
             if (hd) hd([NSString stringWithFormat:
                 @"boneMat: e=0x%llX head=(%.2f,%.2f,%.2f) dy=%.2f lat=%.2f "
-                @"base=%s lay=%d CONFIRMED",
+                @"b=%d listOff=%X entry=%d CONFIRMED",
                 (unsigned long long)ent, (double)w.x, (double)w.y, (double)w.z,
-                (double)dy, (double)lat,
-                (sBmRecipe / 7) ? "t1" : "T", lay]);
+                (double)dy, (double)lat, sBmConfB, sBmConfListOff, sBmConfE]);
         }
         return YES;
     }
@@ -5788,31 +5805,34 @@ static NSString *ffBoneMatRaw(FFMemory *mem, uint64_t base) {
         if (sBmSweepTry >= 6) return NO;
         if (now - sBmSweepAt < 0.25) return NO;
         sBmSweepAt = now; sBmSweepTry++;
-        for (int b = 0; b < 2 && sBmN < 8; b++) {
-            uint64_t base = b ? t1 : T;
+        static const int kListOff[4] = { 0x38, 0x3838, 0x18, 0x20 };
+        for (int b = 0; b < 3 && sBmN < 8; b++) {
+            uint64_t base = (b == 0) ? T : (b == 1 ? t1 : node);
             if (!base) continue;
-            for (int lay = 0; lay < 7 && sBmN < 8; lay++) {
-                FFVector3 w;
-                if (!ffBoneMatLayout(mem, base, lay, &w)) continue;
-                float dy = w.y - feet.y;
-                float dx = w.x - feet.x, dz = w.z - feet.z;
-                if (dy < 0.35f || dy > 2.35f) continue;
-                if (dx * dx + dz * dz > 0.50f * 0.50f) continue;
-                FFBoneMatCand *cc = &sBm[sBmN++];
-                memset(cc, 0, sizeof(*cc));
-                cc->baseSel = b; cc->lay = lay;
-                cc->last = w; cc->lastFeet = feet; cc->at = now;
+            for (int li = 0; li < 4 && sBmN < 8; li++) {
+                for (int e = 0; e < 6 && sBmN < 8; e++) {
+                    FFVector3 w;
+                    if (!ffBoneMatTry(mem, base, kListOff[li], e, &w)) continue;
+                    float dy = w.y - feet.y;
+                    float dx = w.x - feet.x, dz = w.z - feet.z;
+                    if (dy < 0.35f || dy > 2.35f) continue;
+                    if (dx * dx + dz * dz > 0.50f * 0.50f) continue;
+                    FFBoneMatCand *cc = &sBm[sBmN++];
+                    memset(cc, 0, sizeof(*cc));
+                    cc->baseSel = b; cc->listOff = kListOff[li]; cc->entry = e;
+                    cc->last = w; cc->lastFeet = feet; cc->at = now;
+                }
             }
         }
         void (^hd)(NSString *) = self.logHandler;
         if (sBmN) {
             if (hd) hd([NSString stringWithFormat:
-                @"boneMat: %d candidate layout(s) in band (sweep %d) — "
+                @"boneMat: %d candidate combo(s) in band (sweep %d) — "
                 @"validating against feet + measured head", sBmN, sBmSweepTry]);
         } else if (sBmSweepTry >= 6) {
-            if (hd) hd(@"boneMat: sweep EXHAUSTED — no layout carries a "
-                       @"feet-anchored world head triple; record chains stay "
-                       @"the head source");
+            if (hd) hd(@"boneMat: sweep EXHAUSTED — no list+idx*stride combo "
+                       @"carries a feet-anchored world head triple; record "
+                       @"chains stay the head source");
         }
         return NO;
     }
@@ -5824,9 +5844,9 @@ static NSString *ffBoneMatRaw(FFMemory *mem, uint64_t base) {
     int haveM = (fabsf(mh.x) + fabsf(mh.y) + fabsf(mh.z)) > 0.01f;
     for (int i = 0; i < sBmN; i++) {
         FFBoneMatCand *cc = &sBm[i];
-        uint64_t base = cc->baseSel ? t1 : T;
+        uint64_t base = (cc->baseSel == 0) ? T : (cc->baseSel == 1 ? t1 : node);
         FFVector3 w;
-        if (!base || !ffBoneMatLayout(mem, base, cc->lay, &w))
+        if (!base || !ffBoneMatTry(mem, base, cc->listOff, cc->entry, &w))
             continue;
         float dfeet = sqrtf((w.x - cc->lastFeet.x) * (w.x - cc->lastFeet.x) +
                             (w.z - cc->lastFeet.z) * (w.z - cc->lastFeet.z));
@@ -5851,16 +5871,18 @@ static NSString *ffBoneMatRaw(FFMemory *mem, uint64_t base) {
     }
     if (okIdx >= 0) {
         FFBoneMatCand *cc = &sBm[okIdx];
-        sBmRecipe = cc->baseSel * 7 + cc->lay;
+        sBmConfB = cc->baseSel;
+        sBmConfListOff = cc->listOff;
+        sBmConfE = cc->entry;
         *out = cc->last;
         void (^hd)(NSString *) = self.logHandler;
         if (hd) hd([NSString stringWithFormat:
             @"boneMat: CONFIRMED e=0x%llX head=(%.2f,%.2f,%.2f) dy=%.2f "
-            @"base=%s lay=%d agree=%d measAgree=%d — the game's own "
-            @"head-bone matrix now serves the aim",
+            @"b=%d listOff=%X entry=%d agree=%d measAgree=%d — the game's "
+            @"own head-bone matrix now serves the aim",
             (unsigned long long)ent, (double)cc->last.x, (double)cc->last.y,
             (double)cc->last.z, (double)(cc->last.y - feet.y),
-            cc->baseSel ? "t1" : "T", cc->lay, cc->agree, cc->measAgree]);
+            cc->baseSel, cc->listOff, cc->entry, cc->agree, cc->measAgree]);
         return YES;
     }
     return NO;

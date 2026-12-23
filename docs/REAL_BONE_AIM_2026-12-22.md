@@ -739,3 +739,33 @@ thô, không biết 0x38/0x40/0x18/0x20 chứa gì.
 
 ## Ghi nhớ
 `ffBoneMatRaw` output trong log sau = bằng chứng quyết định follow-up.
+
+---
+
+# 263 — boneMatProbe 262 LỘ DIỆN layout: +0x38 = CON TRỎ, +0x40 = IDX 42
+
+Raw dump 15:06:44 (build 262):
+- `T+0x38` in ra 3.05e21 + 0.00 = hai nửa 32-bit của CON TRỎ
+  (0x163256810) — KHÔNG phải float. `ptr=… r=(3.05e21,0,nan)`:
+  vật đằng sau là struct CON TRỎ, không phải ma trận phẳng.
+- **`T+0x40 = idx 42`** — transformIndex THẬT (slot xương).
+- `T+0x18=0x4F0AC, +0x20=0x2` nhỏ; `t1+0x20=0x15AAD2300` (con trỏ khác).
+
+Công thức game: **slot = listBase + transformIndex × stride**.
+
+## Build 263
+- Combo cấu trúc: list source (+0x18/+0x20/+0x38/**+0x38 kép**) ×
+  base (T/t1/node) × entry (M44 hàng m[12..14], M44 cột m[3,7,11],
+  V3 stride 12/16/48, V3 @idx*64+48) — địa chỉ đúng `list+idx*stride`
+  (sửa 1 bug tự bắt: `list+idx` rồi `*64`).
+- Probe 263: QWORD thô +0x10..0x60 của node/t1/T + struct sau T+0x38
+  + mẫu sống `list+idx*stride` (s64+48/s64+12/s12/s16) — log sau chỉ
+  chính xác entry nào chứa toạ độ đầu.
+- Xác minh trước khi phục vụ giữ nguyên (di chuyển cùng feet ≥3 tick,
+  đồng ý ≤0.35 m với head đo HOẶC dy ≥0.95).
+
+## Ghi nhớ
+Aim 15:06–15:07 đã lock thật nhiều (hSrc=track, err 0.1–5°, wrote=1:
+☂ViệtAnh05, Wl qthai, bí bon,'၄၃ʄ) — coverage khi có chuỗi là TỐT.
+boneMat CONFIRMED sẽ lấp các mục hold[none] (cache >15 s / chuỗi
+foreign 8178/9597 tick).
