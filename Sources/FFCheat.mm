@@ -525,13 +525,34 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
         float holdS = cfg.aimHoldSecs > 0.f ? cfg.aimHoldSecs : 0.15f;
         BOOL holdFire = (sLastFireAt > 0.0 &&
                          (nowT - sLastFireAt) <= (CFAbsoluteTime)holdS);
-        // #273 — THE ENGAGE DECISION IS MADE *AFTER* THE CANDIDATE SCAN
-        // (below). The old gate here required the fire/ADS trigger, and
-        // the trigger source dies whenever the match scene changes
-        // (sf/scene bad → fire=0 forever) — exactly the user's "mất aim
-        // không ăn nữa luôn". The user's spec now: an enemy INSIDE the
-        // FOV ring engages the aim by itself; fire/ADS still engage too.
-        BOOL engageTrig = trigFire || holdFire || (cfg.aimOnAds && trigAim != 0);
+        // #274 — AIM ONLY WHILE FIRING OR SCOPED (user order: "Sửa aim
+        // aim chỉ bắn hoặc mở scope thì mới aim"). Build-273's engage-
+        // on-FOV-presence steered the crosshair all the time while
+        // running around (22:13 log: `f=0 a=0 wrote=1` on every lock
+        // line) — rejected. The trigger source is healthy again (273's
+        // self-heal: fireDiag reads fb/cb=1 whenever the user actually
+        // shoots, adsEdge ads=1 when the scope opens), so the gate is
+        // simply:
+        //   firing (incl. the 0.15 s semi-auto burst hold) → AIM
+        //   scope / ADS open (trigAim)                     → AIM
+        //   neither → NO lock, NO steering, and the game's own aim
+        //   catch is handed straight back (the watchdog sees the
+        //   released lock and restores it within 0.4 s).
+        // Scope engages UNCONDITIONALLY (not behind aimOnAds) — the
+        // user's order makes "mở scope thì aim" a hard rule.
+        BOOL engageTrig = trigFire || holdFire || (trigAim != 0);
+        if (!engageTrig) {
+            [reader ffSetAimLock:0];   // release the lock → game's catch returns
+            if (nowT - sAimIdleLog > 4.0) {
+                sAimIdleLog = nowT;
+                void (^h)(NSString *) = reader.logHandler;
+                if (h) h([NSString stringWithFormat:
+                    @"aim(254) idle: fire=%d ads=%d hold=%d — aim runs only "
+                    @"while firing or scoped",
+                    trigFire, trigAim, holdFire ? 1 : 0]);
+            }
+            return;
+        }
 
         // ---- screen geometry ------------------------------------------
         // #99: landscape-locked app → centre is (MAX/2, MIN/2). The old
@@ -821,27 +842,10 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
             if (!sAimLockAd) sLockInConeAt = 0;
             else if (sAimLockAd != prevLock) sLockInConeAt = nowT;
         }
-        // #273 — ENGAGE ON FOV PRESENCE. best != nil = a real, measured,
-        // in-cone enemy exists RIGHT NOW; lockP != nil = the current
-        // lock is still being tracked (incl. the 0.75 s cone-grace).
-        // Only when NEITHER the trigger NOR an in-FOV enemy is present
-        // does the aim idle — and then the lock is released cleanly.
-        // This is what makes "địch có trong vòng fov là bắt tâm vào đầu"
-        // true regardless of the trigger source's health.
-        if (!(engageTrig || best != nil || lockP != nil)) {
-            sAimLockAd = 0;
-            sLockInConeAt = 0;
-            [reader ffSetAimLock:0];
-            if (nowT - sAimIdleLog > 4.0) {
-                sAimIdleLog = nowT;
-                void (^h)(NSString *) = reader.logHandler;
-                if (h) h([NSString stringWithFormat:
-                    @"aim(254) idle: fire=%d ads=%d hold=%d inFov=%d — no "
-                    @"trigger and no enemy inside the FOV ring",
-                    trigFire, trigAim, holdFire ? 1 : 0, rOK]);
-            }
-            return;
-        }
+        // #274 — the engage decision already happened BEFORE the scan
+        // (trigger-only: firing or scoped). Reaching this line means the
+        // aim is engaged; an empty cone simply falls into the existing
+        // hold[none] handling below.
         // #155: head-position refresh — the aim tick re-reads the CHOSEN
         // target's world position at ~30 Hz on the aim queue (the same
         // queue the aim write rides), decoupled from the ESP pump's 30 Hz

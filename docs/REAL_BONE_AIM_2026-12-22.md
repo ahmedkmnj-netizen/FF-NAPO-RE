@@ -1248,3 +1248,31 @@ remain for verification.
    "sweep done, 0 candidates" ×2 / "sw=closed … fa=closed") replaced by a
    one-liner; boneHead/bones: nodeDict/danceProbe/posePos-MISS/camLoop logs
    gated behind FFDiagVerbose; eye line 8/2 s→30/12 s; posePos summary 20→45 s.
+
+## Log 22:13–22:14 (build 273) — verified + one rejected behaviour
+
+- Working as designed: FOV ring constant (`fovPx=85`, `foc=359` the whole
+  session), `deathLatch CLEARED by movement` lines, `round change: 2 bodies
+  teleported — death latches + stale caches cleared`, trigger healthy
+  (`fireDiag: fb=1 … cb=1 → fire=1` on real shots, `adsEdge ads=1` on scope),
+  aim locking real heads err 0.1–2.9°, `perf: up=0.35–5.43ms reads=41–75k/s`.
+- REJECTED by the user: build-273's engage-on-FOV-presence — the log shows
+  `f=0 a=0 wrote=1` on every lock line (the aim steering the crosshair while
+  simply running around). User order 22:15: "Sửa aim aim chỉ bắn hoặc mở
+  scope thì mới aim".
+
+## Build 274 — aim engages ONLY while firing or scoped
+
+- Engage gate restored BEFORE the candidate scan, trigger-only:
+  `engageTrig = trigFire || holdFire || (trigAim != 0)` — firing (incl. the
+  0.15 s semi-auto burst hold) OR scope/ADS open (trigAim: m_bSighting /
+  aim-button-held), scope UNCONDITIONAL (not behind aimOnAds — the user's
+  order makes it a hard rule).
+- When neither: `[reader ffSetAimLock:0]` releases the lock → the assist
+  watchdog hands the game's own aim catch straight back (≤0.4 s) → no
+  steering, no lock dot, no assist-yield while running around.
+- Build-273's post-scan engage gate deleted (dead code under the trigger-only
+  early return); 273's trigger self-heal, FOV latch, death-latch movement
+  self-heal, round-change reset and eye bounds all retained.
+- Idle line: `aim(254) idle: fire=%d ads=%d hold=%d — aim runs only while
+  firing or scoped` (4 s cadence).
